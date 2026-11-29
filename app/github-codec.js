@@ -3,6 +3,17 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal: true});
 const entryPath = /^entries\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.md$/;
 const fallbackDate = '1970-01-01T00:00:00Z';
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const forbiddenSettingsKeys = new Set([
+  'grants', 'acls', 'acl', 'public_links', 'publicLinks', 'agents',
+  'receipts', 'activity', 'pending_op', 'pendingOp', 'privateRegistry',
+  'private_registry', 'credentials', 'credential', 'tokens', 'token',
+  'token_hash', 'tokenHash', 'access', 'sidecar',
+]);
+const knownSettingsKeys = new Set([
+  'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
+  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds',
+]);
 const has = (value, key) => Object.hasOwn(value, key);
 
 function scalar(value) {
@@ -93,14 +104,36 @@ function itemFrom(path, files, archive) {
 function readSettings(files) {
   const settings = files.has('collections.json') ? JSON.parse(decoder.decode(files.get('collections.json'))) : {};
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Invalid collection settings.');
-  return {version: 1, parents: {}, icons: {}, appearance: {}, pinned: [], order: [], ...settings};
+  const cleaned = Object.create(null);
+  for (const [k, v] of Object.entries(settings)) {
+    if (!forbiddenSettingsKeys.has(k)) cleaned[k] = v;
+  }
+  if (has(cleaned, 'collectionIds') && cleaned.collectionIds !== undefined) {
+    if (!cleaned.collectionIds || typeof cleaned.collectionIds !== 'object' || Array.isArray(cleaned.collectionIds)) {
+      throw new Error('Invalid collectionIds in collection settings.');
+    }
+    const validIds = Object.create(null);
+    const seen = new Set();
+    for (const [colName, colId] of Object.entries(cleaned.collectionIds)) {
+      if (typeof colName !== 'string' || !colName.trim() || colName.trim() !== colName || colName.length > 100 || /[\u0000-\u001f\u007f]/.test(colName)) {
+        throw new Error('Invalid collection name in collectionIds.');
+      }
+      if (typeof colId !== 'string' || !uuidPattern.test(colId) || seen.has(colId)) {
+        throw new Error('Invalid or duplicate collection ID in collectionIds.');
+      }
+      seen.add(colId);
+      validIds[colName] = colId;
+    }
+    cleaned.collectionIds = validIds;
+  }
+  return {version: 1, parents: {}, icons: {}, appearance: {}, pinned: [], order: [], ...cleaned};
 }
 
 export function decodeWorkspace(files, archive = false) {
   const settings = readSettings(files);
   const items = [...files.keys()].filter(path => entryPath.test(path)).sort().map(path => itemFrom(path, files, archive).item);
   const collections = [...new Set([...Object.keys(settings.parents), ...Object.values(settings.parents).filter(Boolean),
-    ...Object.keys(settings.icons), ...Object.keys(settings.appearance), ...settings.order, ...settings.pinned,
+    ...Object.keys(settings.icons), ...Object.keys(settings.appearance), ...Object.keys(settings.collectionIds || {}), ...settings.order, ...settings.pinned,
     ...items.flatMap(item => item.collections)])];
   settings.parents = Object.assign(Object.create(null), Object.fromEntries(collections.map(name => [name, null])), settings.parents);
   return {version: 1, collections, settings, items};
@@ -171,6 +204,20 @@ export function encodeWorkspace(library, files) {
   for (const key of ['youtubeRequests', 'youtubePlaylists']) {
     if (!equal(original.settings[key] || [], library.settings[key] || [])) {
       settings[key] = library.settings[key] || [];
+      changed = true;
+    }
+  }
+  const origIds = original.settings.collectionIds || {};
+  const nextIds = library.settings.collectionIds || {};
+  if (!equal(origIds, nextIds)) {
+    if (Object.keys(nextIds).length) settings.collectionIds = nextIds;
+    else delete settings.collectionIds;
+    changed = true;
+  }
+  for (const [key, value] of Object.entries(library.settings || {})) {
+    if (knownSettingsKeys.has(key) || forbiddenSettingsKeys.has(key)) continue;
+    if (!equal(original.settings[key], value)) {
+      settings[key] = value;
       changed = true;
     }
   }

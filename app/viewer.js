@@ -1,5 +1,73 @@
 const browserLocalViewer = document.documentElement.hasAttribute('data-browser-local');
-const libraryFetch = browserLocalViewer ? window.inntakeLocalFetch : window.fetch.bind(window);
+const nativeFetch = window.fetch.bind(window);
+let serverCapabilities = null;
+let serverCapabilitiesPromise = null;
+
+async function ensureServerCapabilities(refreshSession = false) {
+  if (browserLocalViewer) return { accessServer: false, csrfToken: null, health: null };
+  if (serverCapabilities && !refreshSession) return serverCapabilities;
+  if (!serverCapabilitiesPromise || refreshSession) {
+    serverCapabilitiesPromise = (async () => {
+      let health = null;
+      let accessServer = false;
+      let csrfToken = null;
+      try {
+        const res = await nativeFetch('/api/health', { cache: 'no-store', credentials: 'same-origin' });
+        if (res.ok) {
+          health = await res.json().catch(() => null);
+          accessServer = health?.app === 'inntake-library-access';
+        }
+      } catch {}
+      if (accessServer) {
+        try {
+          const sess = await nativeFetch('/api/auth/session', { cache: 'no-store', credentials: 'same-origin' });
+          if (sess.ok) {
+            const data = await sess.json().catch(() => null);
+            csrfToken = data?.csrfToken || null;
+          }
+        } catch {}
+      }
+      serverCapabilities = { accessServer, csrfToken, health };
+      return serverCapabilities;
+    })();
+  }
+  return serverCapabilitiesPromise;
+}
+
+async function canonicalFetch(input, init = {}) {
+  const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
+  if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) {
+    return nativeFetch(input, init);
+  }
+  const method = (init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+  const caps = await ensureServerCapabilities();
+  if (!caps.accessServer) return nativeFetch(input, init);
+  const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+  const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+  if (mutating) {
+    if (!caps.csrfToken) await ensureServerCapabilities(true);
+    if (serverCapabilities?.csrfToken && !headers.has('X-CSRF-Token')) {
+      headers.set('X-CSRF-Token', serverCapabilities.csrfToken);
+    }
+  }
+  let response = await nativeFetch(input, { ...init, headers, credentials: 'same-origin' });
+  if (mutating && response.status === 403) {
+    const err = await response.clone().json().catch(() => null);
+    if (err?.code === 'csrf_failed') {
+      const refreshed = await ensureServerCapabilities(true);
+      if (refreshed.csrfToken) {
+        headers.set('X-CSRF-Token', refreshed.csrfToken);
+        response = await nativeFetch(input, { ...init, headers, credentials: 'same-origin' });
+      }
+    }
+  }
+  if (mutating && response.ok && !url.pathname.startsWith('/api/github/') && !url.pathname.startsWith('/api/auth/')) {
+    window.dispatchEvent(new Event('inntake-local-edit'));
+  }
+  return response;
+}
+
+const libraryFetch = browserLocalViewer ? window.inntakeLocalFetch : canonicalFetch;
 const categories = [
   ['idea', 'Ideas', 'Ideas'],
   ['consideration', 'Important', 'Important notes / considerations'],
@@ -29,7 +97,19 @@ const editor = $('#editor');
 const fields = Object.fromEntries(['category', 'collections', 'body', 'core'].map(key => [key, $(`#edit-${key}`)]));
 let sources = [];
 let annotations = {};
+let collectionIds = {};
+let currentSharedRepositories = {};
 let activeCategory = '';
+let shareModulePromise = null;
+let browserSharingAvailable = !browserLocalViewer;
+window.addEventListener('inntake-service-capabilities', event => {
+  browserSharingAvailable = event.detail?.collectionSharing === true;
+  if (browserSharingAvailable) maybeResumePendingShare();
+});
+let canonicalConnectController = null;
+function loadShareModule() {
+  return shareModulePromise ??= import('./shared-collections.js');
+}
 let view = 'cards';
 let cardSize = window.matchMedia('(max-width: 700px)').matches ? 'compact' : 'medium';
 let preferenceCollection = null;
@@ -769,7 +849,8 @@ function collectionMenu(name, inHeader = false) {
   const options = element('div', 'collection-menu-options');
   const actions = name ? [
     ['New subcollection', () => openCollectionDialog(true, name)],
-    ['Edit collection', () => openCollectionDialog(false, null, name)]
+    ['Edit collection', () => openCollectionDialog(false, null, name)],
+    ...(browserSharingAvailable ? [['Share…', () => openShareDialog(name)]] : []),
   ] : [];
   if (name) actions.push(['Link playlist…', () => openPlaylistLink(name)]);
   if (inHeader) {
@@ -809,17 +890,61 @@ function applyCollectionSettings(result) {
   collectionIcons = result.settings.icons; collectionIconRevision = result.revision;
   updateFilters(); render();
 }
+async function maybeConfirmServiceReparent(name, oldParent, newParent) {
+  if ((oldParent || null) === (newParent || null)) return {handled: false, proceed: true};
+  if (!browserSharingAvailable) return {handled: false, proceed: true};
+  try {
+    const mod = await loadShareModule();
+    const client = mod.createShareClient({
+      getOwnerCsrfToken: () => serverCapabilities?.csrfToken || null,
+      setOwnerCsrfToken: token => { if (serverCapabilities && token) serverCapabilities.csrfToken = token; },
+    });
+    const health = await client.probeHealth();
+    if (!health.available) return {handled: false, proceed: true};
+    const status = await client.getOwnerStatus();
+    if (browserLocalViewer && (!status?.binding?.bound || !status?.binding?.verified)) return {handled: false, proceed: true};
+    const listed = await client.listOwnerCollections();
+    const cols = listed?.collections || [];
+    const col = (collectionIds[name] && cols.find(c => c.collection_id === collectionIds[name])) || cols.find(c => c.name === name);
+    if (!col) return {handled: false, proceed: true};
+    const newParentObj = newParent ? ((collectionIds[newParent] && cols.find(c => c.collection_id === collectionIds[newParent])) || cols.find(c => c.name === newParent)) : null;
+    if (newParent && !newParentObj) return {handled: false, proceed: true};
+    const res = await mod.confirmOwnerReparent({
+      collectionId: col.collection_id,
+      collectionName: name,
+      oldParentName: oldParent || null,
+      newParentId: newParentObj ? newParentObj.collection_id : null,
+      newParentName: newParent || null,
+      shareClient: client,
+    });
+    return {handled: true, proceed: !res.cancelled};
+  } catch (err) {
+    actionStatus(err.message || 'Could not preview collection move.');
+    return {handled: true, proceed: false};
+  }
+}
+
 async function moveCollection(name, target, position, restore = null) {
   if (organizing || name === target || (target && inCollection(target, name))) return;
   const before = {parent: collectionParents[name] || null, order: flattenedCollections()};
   const placement = restore || placedOrder(name, target, position);
+  const reparentCheck = await maybeConfirmServiceReparent(name, before.parent, placement.parent);
+  if (!reparentCheck.proceed) return;
   organizing = true; actionStatus('Moving collection…');
   try {
+    if (reparentCheck.handled && !browserLocalViewer) {
+      await loadCatalog(true);
+      actionStatus('Collection moved.');
+      return;
+    }
     const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name, parent: placement.parent, order: placement.order, pinned: pinnedCollections.includes(name), create: false, revision: collectionIconRevision})});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not move this collection.');
     if (target && position === 'inside') { collapsedCollections.delete(target); persistCollapsedCollections(); }
     applyCollectionSettings(result);
+    if (reparentCheck.handled && browserLocalViewer) {
+      await window.__inntakeSyncBoundWorkspace?.().catch(() => {});
+    }
     actionStatus('Collection moved.');
     const undo = element('button', 'secondary-action', 'Undo');
     undo.addEventListener('click', () => moveCollection(name, null, 'inside', before));
@@ -1244,14 +1369,32 @@ $('#collection-save').addEventListener('click', async () => {
   }
   organizing = true; $('#collection-save').disabled = true;
   try {
+    const nextParent = $('#collection-parent').value || null;
+    const oldParent = selected ? (collectionParents[selected] || null) : null;
+    let reparentHandled = false;
+    if (selected && nextParent !== oldParent) {
+      const check = await maybeConfirmServiceReparent(selected, oldParent, nextParent);
+      if (!check.proceed) { organizing = false; $('#collection-save').disabled = false; return; }
+      reparentHandled = check.handled;
+    }
     const appearance = $('#collection-theme').value ? {theme: $('#collection-theme').value, motion: $('#collection-motion').value !== 'off', motionOverride: $('#collection-motion').value === 'on', colors: [0, 1, 2].map(i => $('#theme-color-' + i).value)} : null;
-    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, parent: $('#collection-parent').value || null, pinned: $('#collection-pinned').checked, appearance, icon: pickerIcon, create: !selected, revision: treeRevision })});
+    if (reparentHandled && !browserLocalViewer) {
+      await loadCatalog(true);
+      updateFilters(); $('#collection-filter').value = name; render(); $('#collection-dialog').close();
+      successStatus('Collection saved.');
+      return;
+    }
+    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, parent: nextParent, pinned: $('#collection-pinned').checked, appearance, icon: pickerIcon, create: !selected, revision: treeRevision })});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not save this collection.');
     collectionParents = result.settings.parents; pinnedCollections = result.settings.pinned;
     collectionAppearance = result.settings.appearance || {};
     collectionOrder = result.settings.order || [];
     collectionIcons = result.settings.icons; collectionIconRevision = result.revision;
+    if (result.settings.collectionIds) collectionIds = result.settings.collectionIds;
+    if (reparentHandled && browserLocalViewer) {
+      await window.__inntakeSyncBoundWorkspace?.().catch(() => {});
+    }
     updateFilters(); $('#collection-filter').value = name; render(); $('#collection-dialog').close();
     successStatus('Collection saved.');
   } catch (error) { $('#collection-save-status').textContent = error.message; }
@@ -1325,6 +1468,23 @@ function renderSharedRepositories(repositories) {
     link.prepend(marker);
     nav.append(link);
   }
+  loadShareModule().then(mod => {
+    const mounts = mod.readLocalMounts();
+    for (const mount of mounts) {
+      const targetBase = new URL('./shared.html', location.href).href;
+      const link = element('a', '', mount.collection_name);
+      link.href = mod.buildMountOpenUrl(targetBase, mount.collection_id, mount.source_endpoint);
+      const parentName = mount.local_parent_id
+        ? (Object.entries(collectionIds).find(([, cid]) => cid === mount.local_parent_id)?.[0] || mount.local_parent_id)
+        : '';
+      link.title = `Mounted shared collection (${mount.collection_id})${parentName ? ` · under ${parentName}` : ''}`;
+      const marker = element('span', '', '↗');
+      marker.setAttribute('aria-hidden', 'true');
+      link.prepend(marker);
+      nav.append(link);
+    }
+    nav.hidden = !nav.childElementCount;
+  }).catch(() => {});
   nav.hidden = !nav.childElementCount;
 }
 let requestedCollection = browserLocalViewer && new URLSearchParams(location.search).get('library')
@@ -3079,7 +3239,7 @@ async function loadCatalog(manual = false) {
       ? (await response.json()).error || 'Could not read your browser library.'
       : 'Could not load the library. Keep the launcher window open and try Refresh.');
     const catalog = await response.json();
-    if (!browserLocalViewer) showSyncState(catalog.syncStatus);
+    if (!browserLocalViewer && catalog.syncStatus !== undefined) showSyncState(catalog.syncStatus);
     libraryId = catalog.libraryId;
     updateCaptureButtons();
     if (!draftsLoaded) {
@@ -3094,7 +3254,9 @@ async function loadCatalog(manual = false) {
     // A save can begin while the fetch is in flight. Let its result win.
     if (saving || captureSaving || iconSaving || organizing || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
     catalogVersion = catalog.version;
-    renderSharedRepositories(catalog.sharedRepositories);
+    collectionIds = catalog.collectionIds || {};
+    currentSharedRepositories = catalog.sharedRepositories || {};
+    renderSharedRepositories(currentSharedRepositories);
     sources = catalog.sources;
     annotations = catalog.items;
     collectionParents = catalog.collectionParents || {};
@@ -3215,16 +3377,25 @@ enableBackdropDismiss(settingsDialog);
 
 const macSync = $('#mac-sync');
 if (macSync) {
-  $('#settings-open').addEventListener('click', async () => {
+  async function refreshMacSync() {
     try {
       const response = await libraryFetch('/api/workspace-sync');
-      if (!response.ok) return;
+      if (!response.ok) { macSync.hidden = true; return; }
       const {remote, connected, status, conflict} = await response.json();
       const states = {conflict, waiting: 'Changes saved locally. Sync will retry.', syncing: 'Syncing…'};
       $('#mac-sync-status').textContent = connected ? (states[status] || 'Automatic sync is on.') : '';
       macSync.hidden = !remote;
+      if (serverCapabilities?.accessServer) macSync.querySelector('summary').textContent = 'Existing GitHub sync';
       if (remote) $('#mac-sync-repo').textContent = new URL(remote).pathname.slice(1).replace(/\.git$/, '') + ' · inntake-library';
     } catch { macSync.hidden = true; }
+  }
+  $('#settings-open').addEventListener('click', refreshMacSync);
+  let appBound = false;
+  window.addEventListener('inntake-sync-state', () => {
+    const bound = Boolean(canonicalConnectController?.getStatus()?.binding?.bound);
+    if (bound === appBound) return;
+    appBound = bound;
+    if (settingsDialog.open) refreshMacSync();
   });
   $('#mac-sync-now').addEventListener('click', async event => {
     const button = event.currentTarget;
@@ -3387,8 +3558,105 @@ if (browserLocalViewer) {
     if (event.key === null || event.key === 'inntake-local-library-v1') queueLocalRefresh();
   });
   window.addEventListener('inntake-metadata-saved', queueLocalRefresh);
-  window.addEventListener('inntake-library-imported', () => loadCatalog(true));
 } else {
   setInterval(() => { if (!document.hidden) loadCatalog(); }, 3500);
+  ensureServerCapabilities().then(caps => {
+    if (!caps.accessServer) return;
+    import('./github-connect.js').then(mod => mod.initCanonicalGitHubConnect({
+      onSyncImported: () => loadCatalog(true),
+      getCsrfToken: () => serverCapabilities?.csrfToken || null,
+      setCsrfToken: token => { if (serverCapabilities && token) serverCapabilities.csrfToken = token; },
+    })).then(ctrl => { canonicalConnectController = ctrl; maybeResumePendingShare(); }).catch(() => {});
+  });
 }
+$('#share-dialog-close')?.addEventListener('click', () => $('#share-dialog')?.close());
+
+async function openShareDialog(collectionName) {
+  if (!browserSharingAvailable) { actionStatus('Collection sharing is not available on this connection.'); return; }
+  const mod = await loadShareModule();
+  const client = mod.createShareClient({
+    getOwnerCsrfToken: () => serverCapabilities?.csrfToken || null,
+    setOwnerCsrfToken: token => { if (serverCapabilities && token) serverCapabilities.csrfToken = token; },
+  });
+  await mod.openShareModal({
+    collectionName,
+    collectionId: collectionIds[collectionName] || null,
+    shareClient: client,
+    isBrowserLocal: browserLocalViewer,
+    syncBoundWorkspace: browserLocalViewer
+      ? () => window.__inntakeSyncBoundWorkspace?.()
+      : async () => {
+          try { await client.syncShareWorkspace({direction: 'both'}); }
+          catch (err) {
+            if (err.status === 409) throw err;
+            if (err.status && err.status !== 404) throw err;
+          }
+          await loadCatalog(true);
+        },
+    onNeedConnect: async ({collectionName: colName, collectionId: colId}) => {
+      const shareRef = colId || colName;
+      mod.savePendingShareIntent({collectionName: colName, collectionId: colId});
+      try { await client.updateOnboarding({shareCollectionId: shareRef}); } catch {}
+      try {
+        const u = new URL(location.href);
+        u.searchParams.set('shareCollectionId', shareRef);
+        history.replaceState(null, '', u.pathname + u.search + u.hash);
+      } catch {}
+      window.dispatchEvent(new Event('inntake-connection-changed'));
+      canonicalConnectController?.refresh?.().catch(() => {});
+      const settings = $('#settings-dialog');
+      if (settings && !settings.open) settings.showModal();
+      const panel = $(browserLocalViewer ? '#github-sync-panel' : '#github-connect-panel');
+      if (panel) {
+        panel.hidden = false;
+        panel.open = true;
+        panel.scrollIntoView?.({block: 'nearest'});
+      }
+    },
+    onOpenSettings: () => {
+      const settings = $('#settings-dialog');
+      if (settings && !settings.open) settings.showModal();
+    },
+  });
+}
+
+let resumingShare = false;
+async function maybeResumePendingShare() {
+  if (!browserSharingAvailable) return;
+  if (resumingShare) return;
+  const mod = await loadShareModule().catch(() => null);
+  const pending = mod?.readPendingShareIntent();
+  if (!pending) return;
+  resumingShare = true;
+  try {
+    const client = mod.createShareClient({
+      getOwnerCsrfToken: () => serverCapabilities?.csrfToken || null,
+      setOwnerCsrfToken: token => { if (serverCapabilities && token) serverCapabilities.csrfToken = token; },
+    });
+    const health = await client.probeHealth();
+    if (!health.available) return;
+    const status = await client.getOwnerStatus();
+    if (status?.binding?.bound && status?.binding?.verified) {
+      mod.clearPendingShareIntent();
+      try {
+        const u = new URL(location.href);
+        if (u.searchParams.has('shareCollectionId')) {
+          u.searchParams.delete('shareCollectionId');
+          history.replaceState(null, '', u.pathname + u.search + u.hash);
+        }
+      } catch {}
+      const settings = $('#settings-dialog');
+      if (settings?.open) settings.close();
+      await openShareDialog(pending.collectionName);
+    }
+  } catch {}
+  finally { resumingShare = false; }
+}
+
+window.addEventListener('inntake-connection-changed', () => { maybeResumePendingShare(); });
+window.addEventListener('inntake-mounts-changed', () => { renderSharedRepositories(currentSharedRepositories); });
+window.addEventListener('inntake-library-imported', () => { loadCatalog(true); maybeResumePendingShare(); });
+window.addEventListener('inntake-sync-state', event => {
+  if (event.detail === 'synced' || event.detail === 'pending') maybeResumePendingShare();
+});
 window.addEventListener('focus', () => loadCatalog());

@@ -10,10 +10,7 @@
   <meta name="description" content="Save links and notes in your own Inntake library.">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: https://www.youtube.com/oembed https://www.reddit.com/oembed https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; frame-src https://www.youtube.com; object-src 'none'; base-uri 'none'; form-action 'none'">
-  <style>#settings-open[data-sync-attention="true"]::after { content: ""; display:inline-block; width:0.45em; height:0.45em; margin-left:0.35em; border-radius:50%; background:var(--accent); }
-    #github-sync-panel .check { display:flex; align-items:center; gap:10px; min-height:44px; color:var(--ink); cursor:pointer; }
-    #github-sync-panel .check input { appearance:auto; width:20px; height:20px; flex:none; margin:0; padding:0; accent-color:var(--accent); }
-  </style>
+  <style>#settings-open[data-sync-attention="true"]::after { content: ""; display:inline-block; width:0.45em; height:0.45em; margin-left:0.35em; border-radius:50%; background:var(--accent); }</style>
   <link rel="icon" href="./icon-192.png">
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="manifest" href="./manifest.webmanifest">
@@ -185,8 +182,17 @@
     .delete-action { color: #ffb4ac; }
     #collection-breadcrumbs { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 12px; }
     #collection-breadcrumbs button { border: 0; padding: 3px; background: transparent; font-size: 12px; }
-    #collection-dialog, #move-dialog, #settings-dialog, #capture-dialog, #link-playlist-dialog { width: min(440px, calc(100vw - 32px)); background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
-    #collection-dialog::backdrop, #move-dialog::backdrop, #settings-dialog::backdrop, #link-playlist-dialog::backdrop { background: #0009; }
+    #collection-dialog, #move-dialog, #settings-dialog, #capture-dialog, #link-playlist-dialog, #share-dialog, #reparent-confirm-dialog { width: min(440px, calc(100vw - 32px)); background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; padding: 24px; }
+    #collection-dialog::backdrop, #move-dialog::backdrop, #settings-dialog::backdrop, #link-playlist-dialog::backdrop, #share-dialog::backdrop, #reparent-confirm-dialog::backdrop { background: #0009; }
+    .share-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+    .share-row input { flex: 1 1 200px; min-width: 0; }
+    .share-list { list-style: none; padding: 0; margin: 8px 0 16px; display: grid; gap: 8px; }
+    .share-list-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
+    .share-created-link { margin: 10px 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; display: grid; gap: 8px; }
+    .share-created-link[hidden] { display: none; }
+    #shared-auth-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+    #shared-access-prompt { margin: 14px 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+    #shared-access-prompt[hidden] { display: none; }
     #settings-dialog { padding-top: 0; }
     .settings-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 16px; background: var(--card); }
     #settings-title { margin: 0; outline: none; }
@@ -207,7 +213,17 @@
     #backup-download:hover { border-color: var(--muted); }
     .settings-sections { display: grid; gap: 12px; margin-top: 16px; }
     .settings-sections summary { min-height: 44px; padding: 10px 0; align-content: center; font: inherit; color: var(--ink); cursor: pointer; }
-    .settings-sections summary:focus-visible, #settings-report a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .settings-sections summary:focus-visible, .sync-guide-link:focus-visible, #settings-report a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .sync-guide-link { display: inline-flex; align-items: center; gap: .3em; min-height: 36px; color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+    .github-sync-identity { display: grid; gap: 2px; margin-block: 4px 6px; overflow-wrap: anywhere; }
+    .github-sync-identity strong { font-size: 14px; }
+    .github-sync-identity .hint { margin: 0; }
+    :is(.github-connect-root, .github-token-fallback) .check { display: flex; align-items: center; gap: 10px; min-height: 44px; color: var(--ink); cursor: pointer; }
+    :is(.github-connect-root, .github-token-fallback) .check input { appearance: auto; width: 20px; height: 20px; flex: none; margin: 0; padding: 0; accent-color: var(--accent); }
+    .github-sync-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-start: 4px; }
+    .github-sync-actions button { min-height: 44px; }
+    .github-connect-root > button { margin-block-start: 12px; margin-inline-end: 8px; }
+    .github-sync-status:empty { display: none; }
     #settings-report a { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
     #backup-status:empty { margin: 0; }
     .collection-count { font-size: 11px; color: var(--muted); margin-left: 3px; font-variant-numeric: tabular-nums; }
@@ -1120,14 +1136,19 @@ body.compact-navigation .ambient div { width: 120vw; }
         <label class="field">Add missing items from a ZIP or JSON backup<input id="backup-restore" type="file" accept=".zip,.json,application/zip,application/json"></label>
       </details>
     <details id="github-sync-panel"><summary>Private GitHub sync</summary>
-      <label class="field">Repository<input name="repository" placeholder="owner/repository" autocapitalize="none" spellcheck="false" autocomplete="off"></label>
-      <label class="field">Data branch<input name="branch" value="inntake-library" autocapitalize="none" spellcheck="false" autocomplete="off"></label>
-      <label class="field">Access token<input name="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-      <label class="check"><input name="remember" type="checkbox"> Remember token on this device</label>
-      <p class="hint">Sync all items in this library. Use a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">fine-grained token</a> for this repository. Choose Contents read and write to save changes.</p>
-      <div class="github-conflicts"></div>
-      <label class="check"><input name="automatic" type="checkbox" checked> Sync automatically</label>
-      <button type="button" id="github-sync-now">Sync now</button><button type="button" id="github-forget" hidden>Disconnect</button><p class="hint" role="status" aria-live="polite"></p>
+      <a class="sync-guide-link" href="./sync-guide.html" target="_blank" rel="noopener noreferrer" aria-label="GitHub sync setup guide (opens in a new tab)">Setup guide <span aria-hidden="true">↗</span></a>
+      <div class="github-connect-root"></div>
+      <details class="github-token-fallback">
+        <summary>Personal access token</summary>
+        <label class="field">Repository<input name="repository" placeholder="owner/repository" autocapitalize="none" spellcheck="false" autocomplete="off"></label>
+        <label class="field">Data branch<input name="branch" value="inntake-library" autocapitalize="none" spellcheck="false" autocomplete="off"></label>
+        <label class="field">Access token<input name="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label class="check"><input name="remember" type="checkbox"> Remember token on this device</label>
+        <div class="github-conflicts"></div>
+        <label class="check"><input name="automatic" type="checkbox" checked> Sync automatically</label>
+        <div class="github-sync-actions"><button type="button" id="github-sync-now">Sync now</button><button type="button" class="secondary-action" id="github-forget" hidden>Disconnect</button></div>
+        <p class="hint github-sync-status" role="status" aria-live="polite"></p>
+      </details>
     </details>
     <div id="github-mounts"></div>
       <details id="settings-report">
@@ -1165,6 +1186,22 @@ body.compact-navigation .ambient div { width: 120vw; }
     <p id="move-item-title" class="hint"></p>
     <label class="field">Destination collection<select id="move-collection"></select></label>
     <div class="dialog-footer"><button id="move-save">Move here</button><span id="move-status" role="status"></span></div>
+  </dialog>
+  <dialog id="share-dialog" aria-labelledby="share-dialog-title" closedby="any">
+    <button id="share-dialog-close" class="close" aria-label="Close share dialog">×</button>
+    <h2 id="share-dialog-title">Share collection</h2>
+    <div id="share-dialog-body"></div>
+    <p id="share-dialog-status" class="hint" role="status" aria-live="polite"></p>
+  </dialog>
+  <dialog id="reparent-confirm-dialog" aria-labelledby="reparent-confirm-title">
+    <button id="reparent-confirm-close" class="close" aria-label="Close reparent confirmation">×</button>
+    <h2 id="reparent-confirm-title">Confirm collection move</h2>
+    <div id="reparent-confirm-body"></div>
+    <div class="dialog-footer">
+      <button id="reparent-confirm-save" type="button">Confirm move</button>
+      <button id="reparent-confirm-cancel" class="secondary-action" type="button">Cancel</button>
+      <span id="reparent-confirm-status" class="hint" role="status"></span>
+    </div>
   </dialog>
   <script type="module" src="./app.js"></script>
 </body>

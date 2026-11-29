@@ -1,8 +1,12 @@
 import {mounted, notifyConnectionChange, notifySyncOptions, readValue, writeValues} from './browser-store.js';
-import {syncWorkspace} from './github-sync.js';
+import {syncWorkspace, syncWorkspaceViaService} from './github-sync.js';
 import {autoSync} from './github-schedule.js';
+import {createServiceClient, mountGitHubConnect} from './github-connect.js';
+import {createConnectionUpgrade} from './github-upgrade.js';
 
 const panel = document.querySelector('#github-sync-panel');
+const connectRoot = panel.querySelector('.github-connect-root');
+const tokenFallback = panel.querySelector('.github-token-fallback');
 const repo = panel.querySelector('[name=repository]');
 const branch = panel.querySelector('[name=branch]');
 const token = panel.querySelector('[name=token]');
@@ -15,7 +19,50 @@ const choices = panel.querySelector('.github-conflicts');
 let resolutions = Object.create(null);
 let connected = false, sessionToken = '', busy = false;
 let bound = false, dirty = false, issue = '', transferring = false;
+let serviceModeActive = false, serviceAvailable = false, upgrading = false, upgradeReady = false;
+const upgradeActions = document.createElement('div');
+upgradeActions.className = 'github-sync-actions';
+upgradeActions.hidden = true;
+const upgradeButton = document.createElement('button');
+upgradeButton.type = 'button';
+upgradeButton.textContent = 'Switch to GitHub sign-in';
+const cancelUpgrade = document.createElement('button');
+cancelUpgrade.type = 'button';
+cancelUpgrade.className = 'secondary-action';
+cancelUpgrade.textContent = 'Cancel switch';
+const downloadUpgrade = document.createElement('button');
+downloadUpgrade.type = 'button';
+downloadUpgrade.className = 'secondary-action';
+downloadUpgrade.textContent = 'Download backup';
+const confirmUpgrade = document.createElement('button');
+confirmUpgrade.type = 'button';
+confirmUpgrade.textContent = 'Connect this device';
+upgradeActions.append(upgradeButton, confirmUpgrade, cancelUpgrade, downloadUpgrade);
+connectRoot?.before(upgradeActions);
+const upgrade = createConnectionUpgrade({
+  read: key => readValue('state', key),
+  write: entries => writeValues('state', entries),
+  backup: async () => {
+    const response = await window.inntakeLocalFetch('/api/backup.zip');
+    if (!response.ok) throw new Error('Could not back up this device. Nothing changed.');
+    return response.blob();
+  },
+});
+function renderUpgrade() {
+  upgradeActions.hidden = !serviceAvailable || (!bound && !upgrading);
+  connectRoot.hidden = !serviceModeActive;
+  confirmUpgrade.hidden = !upgrading || upgradeReady || !serviceController?.getStatus()?.binding?.verified;
+  upgradeButton.hidden = upgrading;
+  upgradeButton.disabled = busy;
+  cancelUpgrade.disabled = Boolean(serviceController?.isBusy());
+  confirmUpgrade.disabled = Boolean(serviceController?.isBusy());
+  cancelUpgrade.hidden = !upgrading;
+  downloadUpgrade.hidden = !upgrading;
+  if (tokenFallback) tokenFallback.open = !upgrading && (connected || bound);
+}
+
 function renderSyncState() {
+  if (serviceModeActive && !connected) return;
   let state = '';
   if (issue) state = issue;
   else if (!bound) state = dirty ? 'local' : '';
@@ -44,21 +91,32 @@ async function saveCredential(secret) {
 }
 async function restoreConnection() {
   const [state, credential, options, pending] = await Promise.all(['sync','githubCredential','githubOptions','syncDirty'].map(key => readValue('state',key)));
-  bound = !!state; dirty = pending !== false && (bound || !!pending); issue = '';
-  if (state) {
+  const upgradeState = await upgrade.pending();
+  upgrading = Boolean(upgradeState);
+  upgradeReady = Boolean(upgradeState?.readyTarget);
+  const isPatBinding = Boolean(state && state.mode !== 'service');
+  bound = isPatBinding;
+  dirty = pending !== false && (bound || !!pending);
+  issue = '';
+  if (isPatBinding) {
     repo.value = state.repo; repo.readOnly = true;
     branch.value = state.branch; branch.readOnly = true;
     report('Last synced ' + showTime(state.timestamp));
+  } else if (mounted === null) {
+    repo.readOnly = false;
+    branch.readOnly = false;
   }
   automatic.checked = options?.automatic !== false;
   remember.checked = !!credential;
   if (credential) {
     sessionToken = new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:credential.iv}, credential.key, credential.ciphertext));
   } else sessionToken = '';
-  connected = !!state && !!sessionToken;
+  connected = isPatBinding && !!sessionToken && !upgrading;
+  serviceModeActive = state?.mode === 'service' || (serviceAvailable && (upgrading || (!connected && !bound)));
   forget.hidden = !connected;
+  renderUpgrade();
   renderSyncState();
-  if (connected) scheduler.resume();
+  if (connected) scheduler.resume(); else scheduler.stop();
 }
 function showConflicts(conflicts) {
   issue = 'conflict';
@@ -84,6 +142,11 @@ async function perform(manual) {
   if (!navigator.onLine) { report('Offline · changes saved on this device'); return; }
   busy = true; run.disabled = true;
   try {
+    const currentState = await readValue('state', 'sync');
+    if (currentState?.mode === 'service') {
+      report('Disconnect the GitHub App repository above before syncing with a personal access token.');
+      return {pause: true};
+    }
     const secret = (manual && token.value.trim()) || sessionToken;
     const progress = message => { transferring = true; renderSyncState(); report(message); };
     const result = await syncWorkspace({repo:repo.value, branch:branch.value.trim(), token:secret, report:progress, resolutions, automatic:!manual});
@@ -117,7 +180,7 @@ async function perform(manual) {
     if (manual) report(err.message || 'Could not sync. Your edits are saved.');
     else report('Changes saved on this device · retrying sync');
     throw err;
-  } finally { busy = false; transferring = false; run.disabled = false; renderSyncState(); }
+  } finally { busy = false; transferring = false; run.disabled = false; renderSyncState(); renderUpgrade(); }
 }
 const scheduler = autoSync({
   available:() => connected && automatic.checked && navigator.onLine && !document.hidden,
@@ -159,3 +222,97 @@ forget.addEventListener('click', async () => {
   issue = ''; renderSyncState(); attention(''); forget.hidden = true; report('Disconnected on this device.');
 });
 window.addEventListener('inntake-connection-changed', () => { scheduler.stop(); restoreConnection().catch(() => {}); });
+
+let serviceController;
+async function refreshConnection() {
+  await restoreConnection();
+  await serviceController?.refresh();
+  renderUpgrade();
+}
+upgradeButton.addEventListener('click', async () => {
+  if (busy) return;
+  scheduler.stop();
+  upgradeButton.disabled = true;
+  try {
+    await upgrade.begin();
+    notifyConnectionChange();
+    await refreshConnection();
+  } catch (error) {
+    report(error.message || 'Could not back up this device. Nothing changed.');
+    if (connected) scheduler.resume();
+  } finally { upgradeButton.disabled = false; }
+});
+cancelUpgrade.addEventListener('click', async () => {
+  if (serviceController?.isBusy()) return;
+  try {
+    await upgrade.cancel();
+    notifyConnectionChange();
+    await refreshConnection();
+  } catch (error) { report(error.message || 'Could not cancel the switch.'); }
+});
+downloadUpgrade.addEventListener('click', async () => {
+  const record = await upgrade.pending();
+  if (!record?.zip) return;
+  const url = URL.createObjectURL(record.zip);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'inntake-before-sign-in.zip';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+});
+confirmUpgrade.addEventListener('click', async () => {
+  try {
+    await upgrade.prepare(serviceController.getStatus()?.binding, true);
+    await restoreConnection();
+    await serviceController.manualSync();
+  } catch (error) { report(error.message || 'Could not connect this device.'); }
+});
+const serviceClient = createServiceClient();
+if (connectRoot) {
+  serviceController = mountGitHubConnect(connectRoot, {
+    client: serviceClient,
+    mode: 'browser',
+    isEnabled: () => serviceModeActive && !connected && (!upgrading || upgradeReady),
+    syncBrowserLibrary: syncWorkspaceViaService,
+    onSyncImported: () => window.dispatchEvent(new Event('inntake-library-imported')),
+    readLocalBinding: () => readValue('state', 'sync'),
+    writeLocalBinding: async value => {
+      if (value === null && await upgrade.pending()) await upgrade.cancel();
+      else await writeValues('state', [['sync', value]]);
+      serviceModeActive = value?.mode === 'service' || (serviceAvailable && !connected && !bound);
+      notifyConnectionChange();
+    },
+    readAutoOption: async () => (await readValue('state', 'githubOptions'))?.automatic !== false,
+    writeAutoOption: async value => {
+      await writeValues('state', [['githubOptions', {automatic: value}]]);
+      notifySyncOptions();
+    },
+    readSyncDirty: () => readValue('state', 'syncDirty'),
+    prepareBrowserBinding: async (binding, confirmed) => {
+      await upgrade.prepare(binding, confirmed);
+      await restoreConnection();
+    },
+    canReplaceLocalBinding: async () => Boolean(await upgrade.pending()),
+    onStatusChange: () => renderUpgrade(),
+    onConnectionChanged: notifyConnectionChange,
+    onSyncComplete: async () => {
+      const wasUpgrading = Boolean(await upgrade.pending());
+      await upgrade.complete();
+      await restoreConnection();
+      if (wasUpgrading) notifyConnectionChange();
+    },
+    onSetupCancelled: async () => {
+      await upgrade.cancel();
+      await restoreConnection();
+      notifyConnectionChange();
+    },
+    onServiceAvailability: (available, health) => {
+      serviceAvailable = available;
+      window.dispatchEvent(new CustomEvent('inntake-service-capabilities', {detail: {collectionSharing: available && health?.collectionSharing !== false}}));
+      serviceModeActive = available && (upgrading || (!connected && !bound));
+      renderUpgrade();
+    },
+  });
+  serviceController?.refresh().catch(() => {});
+  window.addEventListener('inntake-connection-changed', () => { serviceController?.refresh().catch(() => {}); });
+}

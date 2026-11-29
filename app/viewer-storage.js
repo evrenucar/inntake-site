@@ -13,6 +13,16 @@ const has = (record, key) => Object.hasOwn(record, key);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const dictionary = value => Object.assign(Object.create(null), value);
 const unique = values => [...new Set(values)];
+const forbiddenSettingsKeys = new Set([
+  'grants', 'acls', 'acl', 'public_links', 'publicLinks', 'agents',
+  'receipts', 'activity', 'pending_op', 'pendingOp', 'privateRegistry',
+  'private_registry', 'credentials', 'credential', 'tokens', 'token',
+  'token_hash', 'tokenHash', 'access', 'sidecar',
+]);
+const knownSettingsKeys = new Set([
+  'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
+  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds',
+]);
 
 class LocalError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -181,6 +191,22 @@ function normalizeRecord(value) {
   return record;
 }
 
+function validatedCollectionIds(value, validCollections = null) {
+  if (value === undefined || value === null) return dictionary();
+  if (!object(value)) throw new LocalError('Invalid collection IDs in settings.');
+  const result = dictionary();
+  const seenIds = new Set();
+  for (const [rawName, rawId] of Object.entries(value)) {
+    const colName = name(rawName);
+    if (rawName !== colName) throw new LocalError('Invalid collection name in collectionIds.');
+    if (typeof rawId !== 'string' || !uuid.test(rawId)) throw new LocalError('Invalid collection UUID in collectionIds.');
+    if (seenIds.has(rawId)) throw new LocalError('Duplicate collection UUID in collectionIds.');
+    seenIds.add(rawId);
+    if (!validCollections || validCollections.has(colName)) result[colName] = rawId;
+  }
+  return result;
+}
+
 export function normalizeLibrary(value, backup = false) {
   if (!object(value) || value.version !== 1 || !Array.isArray(value.items) || (backup && value.format !== backupFormat)) {
     throw new LocalError('Choose a JSON backup exported from the browser library.');
@@ -201,9 +227,14 @@ export function normalizeLibrary(value, backup = false) {
     if (object(settings.appearance) && has(settings.appearance, collection)) appearance[collection] = validatedAppearance(settings.appearance[collection]);
   }
   assertHierarchy(parents);
+  const collectionIds = validatedCollectionIds(settings.collectionIds, new Set(collections));
   const pinned = names(settings.pinned ?? []).filter(collection => has(parents, collection));
   const order = names(settings.order ?? []).filter(collection => has(parents, collection));
-  return {version: 1, collections, items, settings: {version: 1, youtubePlaylists:settings.youtubePlaylists || [], youtubeRequests:settings.youtubeRequests || [], sharedRepositories, parents, icons, appearance, pinned, order},
+  const extra = dictionary();
+  for (const [k, v] of Object.entries(settings)) {
+    if (!knownSettingsKeys.has(k) && !forbiddenSettingsKeys.has(k) && v !== undefined) extra[k] = v;
+  }
+  return {version: 1, collections, items, settings: {...extra, version: 1, youtubePlaylists:settings.youtubePlaylists || [], youtubeRequests:settings.youtubeRequests || [], sharedRepositories, parents, icons, appearance, pinned, order, collectionIds},
     revision: typeof value.revision === 'string' ? value.revision : 'legacy',
     settingsRevision: typeof value.settingsRevision === 'string' ? value.settingsRevision : null};
 }
@@ -261,7 +292,8 @@ function display(record) {
 function catalog(data) {
   const records = data.items.map(display);
   return {sources: records.map(record => record.source), items: Object.fromEntries(records.map(record => [record.source.id, record.item])),
-    errors: [], version: data.revision, libraryId, sharedRepositories:data.settings.sharedRepositories, collectionIcons: data.settings.icons, collectionIconsRevision: data.settingsRevision,
+    errors: [], version: data.revision, libraryId, sharedRepositories:data.settings.sharedRepositories, collectionIds: data.settings.collectionIds || {},
+    collectionIcons: data.settings.icons, collectionIconsRevision: data.settingsRevision,
     collectionParents: data.settings.parents, pinnedCollections: data.settings.pinned, collectionAppearance: data.settings.appearance, collectionOrder: data.settings.order, youtubePlaylists: playlistRows(data.settings)};
 }
 
@@ -405,12 +437,31 @@ function saveCollection(storage, input, iconOnly) {
     if (input.icon === null) delete settings.icons[collection];
     else settings.icons[collection] = validatedIcon(input.icon);
   }
+  if (!iconOnly && !exists && has(input, 'collectionId') && input.collectionId !== null) {
+    if (typeof input.collectionId !== 'string' || !uuid.test(input.collectionId)) throw new LocalError('Invalid collection ID.');
+    if (Object.values(settings.collectionIds || {}).includes(input.collectionId)) {
+      throw new LocalError('Collection ID is already assigned to another collection.', 409);
+    }
+    (settings.collectionIds ??= dictionary())[collection] = input.collectionId;
+  }
   save(storage, data, true);
   return iconOnly ? {icons: settings.icons, revision: data.settingsRevision} : {settings, revision: data.settingsRevision};
 }
 
 async function restore(storage, {backup,files}) {
   const data = load(storage);
+  const existingIds = data.settings.collectionIds || dictionary();
+  const incomingIds = backup.settings.collectionIds || dictionary();
+  const usedByOther = new Map(Object.entries(existingIds).map(([k, v]) => [v, k]));
+  for (const [col, cid] of Object.entries(incomingIds)) {
+    if (has(existingIds, col) && existingIds[col] !== cid) {
+      throw new LocalError(`Collection ID conflict for "${col}".`, 409);
+    }
+    const ownerCol = usedByOther.get(cid);
+    if (ownerCol && ownerCol !== col) {
+      throw new LocalError(`Collection ID conflict: "${cid}" already belongs to "${ownerCol}".`, 409);
+    }
+  }
   const ids = new Set(data.items.map(item => item.id));
   const added = backup.items.filter(item => !ids.has(item.id));
   const newCollections = backup.collections.filter(collection => !data.collections.includes(collection));
@@ -425,6 +476,7 @@ async function restore(storage, {backup,files}) {
   data.settings.order.push(...backup.settings.order.filter(collection => newCollections.includes(collection)));
   assertHierarchy(data.settings.parents);
   const linkCount = data.settings.youtubePlaylists.length;
+  let settingsUpdated = false;
   if (empty) data.settings = {...backup.settings, youtubeRequests:[]};
   else {
     const existing = new Set(data.settings.youtubePlaylists.map(row=>JSON.stringify([row.collection,row.id])));
@@ -432,11 +484,24 @@ async function restore(storage, {backup,files}) {
     for (const name of newCollections) {
       if (Object.hasOwn(backup.settings.sharedRepositories,name)) data.settings.sharedRepositories[name] = backup.settings.sharedRepositories[name];
     }
+    data.settings.collectionIds ??= dictionary();
+    for (const [col, cid] of Object.entries(incomingIds)) {
+      if (data.collections.includes(col) && !has(data.settings.collectionIds, col)) {
+        data.settings.collectionIds[col] = cid;
+        settingsUpdated = true;
+      }
+    }
+    for (const [k, v] of Object.entries(backup.settings)) {
+      if (!knownSettingsKeys.has(k) && !forbiddenSettingsKeys.has(k) && !has(data.settings, k)) {
+        data.settings[k] = v;
+        settingsUpdated = true;
+      }
+    }
   }
   const fileCount = await prepareFiles(storage,files,added,empty);
-  if (added.length || newCollections.length || fileCount || data.settings.youtubePlaylists.length !== linkCount) {
+  if (added.length || newCollections.length || fileCount || data.settings.youtubePlaylists.length !== linkCount || settingsUpdated) {
     data.items.push(...added);
-    save(storage, data, newCollections.length > 0);
+    save(storage, data, newCollections.length > 0 || settingsUpdated);
   }
   return {added: added.length, skipped:backup.items.length-added.length};
 }
@@ -451,6 +516,9 @@ export function createLocalFetch(storage, nativeFetch, base = appBase) {
     const method = (init.method ?? input.method ?? 'GET').toUpperCase();
     const route = url.pathname;
     if (!route.startsWith('/api/') && !route.startsWith('/files/')) return nativeFetch(input, init);
+    if (route.startsWith('/api/auth/') || route.startsWith('/api/github/') || route.startsWith('/api/share/')) {
+      return nativeFetch(input, init);
+    }
     try {
       if (method === 'GET' && route === '/api/health') return json({app: 'personal-reference-library', libraryId});
       if (method === 'GET' && route === '/api/catalog') {
@@ -490,7 +558,7 @@ export function createLocalFetch(storage, nativeFetch, base = appBase) {
           const parsed = await parseArchive(raw,normalizeLibrary);
           return json(await writeLibrary(storage, () => restore(storage, parsed)));
         } catch (err) {
-          if (err.name === 'QuotaExceededError') throw err;
+          if (err instanceof LocalError || err.name === 'QuotaExceededError') throw err;
           throw new LocalError(err.message);
         }
       }

@@ -10,10 +10,12 @@ if (changes) changes.onmessage = event => {
   if (event.data === 'edit') window.dispatchEvent(new Event('inntake-local-edit'));
   if (event.data === 'options') window.dispatchEvent(new Event('inntake-sync-options'));
   if (event.data === 'connection') window.dispatchEvent(new Event('inntake-connection-changed'));
+  if (event.data === 'mounts') window.dispatchEvent(new Event('inntake-mounts-changed'));
 };
 
 export function notifyConnectionChange() { changes?.postMessage('connection'); }
 export function notifySyncOptions() { changes?.postMessage('options'); }
+export function notifyMountsChanged() { changes?.postMessage('mounts'); }
 
 function db() {
   if (!opening) opening = new Promise((resolve, reject) => {
