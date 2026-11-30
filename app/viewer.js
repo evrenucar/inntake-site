@@ -3557,11 +3557,12 @@ function renderLinkedPlaylists(collection) {
     row.dataset.playlistKey = JSON.stringify([link.id, link.collection]);
     const menu = element('details', 'collection-menu playlist-menu');
     const summary = element('summary');
-    summary.setAttribute('aria-label', `${link.title}, ${playlistVideoCount(link.count)}`);
-    summary.title = link.title;
+    const savedCount = `${link.count} saved ${link.count === 1 ? 'video' : 'videos'}`;
+    summary.setAttribute('aria-label', `${link.title}, ${savedCount}`);
+    summary.title = `${link.title} · ${savedCount}`;
     const pendingLabel = link.phase === 'paused' ? (navigator.onLine === false ? 'Offline' : 'Paused') :
       link.completed ? `${link.completed}/${link.total ?? '…'}` : 'Importing';
-    summary.append(element('span', 'playlist-name', link.title), element('span', 'playlist-size', link.error ? 'Retry' : link.queued ? pendingLabel : link.count.toString()));
+    summary.append(element('span', 'playlist-name', link.title), element('span', 'playlist-size', link.error ? 'Retry' : link.queued ? pendingLabel : `${link.count} saved`));
     const options = element('div', 'collection-menu-options');
     const original = sourceLink({url: 'https://www.youtube.com/playlist?list=' + link.id}, link.title);
     original.setAttribute('aria-label', `Open ${link.title} on YouTube`);
@@ -3621,6 +3622,10 @@ playlistLinkForm.addEventListener('submit', async event => {
 
 window.addEventListener('inntake-playlist-progress', event => {
   const detail = event.detail;
+  if (detail?.phase === 'unavailable') {
+    actionStatus(detail.message || 'Playlist imports are paused. Your library is still available.');
+    return;
+  }
   if (!detail || typeof detail.id !== 'string' || typeof detail.collection !== 'string') return;
   const key = JSON.stringify([detail.id, detail.collection]);
   const row = Array.from($('#linked-playlists').children).find(node => node.dataset.playlistKey === key);
@@ -3630,10 +3635,15 @@ window.addEventListener('inntake-playlist-progress', event => {
   if (detail.phase === 'saving') actionStatus(`Adding ${playlistVideoCount(detail.total || 0)}…`);
   if (detail.phase === 'paused') { actionStatus(detail.reason === 'offline' ? 'Playlist paused · offline.' : 'Playlist paused. Resume when ready.'); void loadCatalog(true); }
   if (detail.phase === 'error') { actionStatus(detail.message || 'Could not read this playlist. Retry on this device.'); void loadCatalog(true); }
+  if (detail.phase === 'cancelled') { actionStatus(detail.message || 'Playlist import cancelled.'); void loadCatalog(true); }
   if (detail.phase === 'complete') {
     const result = detail.result || {};
     const unavailable = result.unavailableCount ? ` ${result.unavailableCount} unavailable skipped.` : '';
-    successStatus((result.changed ? `Added ${playlistVideoCount(result.changed)}.` : 'Playlist is up to date.') + unavailable);
+    const message = detail.action === 'import' ? playlistImportMessage(result, detail.collection) :
+      result.availableCount === 0 ? 'No available videos to add.' :
+      detail.action === 'link' ? `Playlist linked · ${playlistVideoCount(result.total)}.` :
+      result.changed ? `Added ${playlistVideoCount(result.changed)}.` : 'Playlist is up to date.';
+    successStatus(message + unavailable);
     void loadCatalog(true);
   }
 });

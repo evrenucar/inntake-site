@@ -39,6 +39,36 @@ export function playlistRows(settings, jobs = []) {
   return rows;
 }
 
+// A stored UUID is authoritative. Legacy jobs without one remain name-bound.
+export function resolvePlaylistTarget(data, job) {
+  if (!job.collection && job.action === 'import') return '';
+  if (job.targetId) {
+    const found = Object.entries(data.settings?.collectionIds || {}).find(([, id]) => id === job.targetId)?.[0];
+    return found && data.collections.includes(found) ? found : null;
+  }
+  return data.collections.includes(job.collection) ? job.collection : null;
+}
+
+function queueState(value) {
+  if (value === undefined || value === null) return {version: 1, jobs: [], checked: {}};
+  if (value.version !== 1 || !Array.isArray(value.jobs) || value.jobs.length > 64 || value.jobs.some(job =>
+      !job || !validKey.test(job.key) || !/^[A-Za-z0-9_-]{2,150}$/.test(job.id) ||
+      !['import', 'link', 'refresh'].includes(job.action) || !['pending', 'running', 'paused', 'error'].includes(job.status) ||
+      typeof job.collection !== 'string' || job.collection.trim() !== job.collection || job.collection.length > 100 ||
+      (!job.collection && job.action !== 'import') || (job.targetId !== undefined && !validKey.test(job.targetId)) ||
+      (job.nextAt !== undefined && (typeof job.nextAt !== 'number' || !Number.isFinite(job.nextAt) || job.nextAt < 0)))) {
+    throw Error('Saved playlist imports could not be read. Your library is still available.');
+  }
+  return value;
+}
+
+function infrastructureError(error) {
+  if (error?.playlistInfrastructure) return error;
+  const wrapped = new Error(error?.message || 'Browser storage is unavailable.');
+  wrapped.playlistInfrastructure = true;
+  return wrapped;
+}
+
 export function createDevicePlaylistQueue({
   client, readState, patchState, readLibrary, applySnapshot, unlink, migrateLegacy, claim = async () => {},
   report = () => {}, now = Date.now, uuid = () => crypto.randomUUID(),
@@ -52,39 +82,73 @@ export function createDevicePlaylistQueue({
   setTimer = setTimeout, clearTimer = clearTimeout,
 } = {}) {
   if (!client?.read || !readState || !patchState || !readLibrary || !applySnapshot || !unlink) throw Error('Device playlist storage and client callbacks are required.');
-  let state = {version: 1, jobs: [], checked: {}}, busy = false, disposed = false, active = null, wake, initialError;
+  let state = {version: 1, jobs: [], checked: {}}, busy = false, disposed = false, active = null, wake;
+  let problem = null, failures = 0, retryAt = 0, lastNotice = '';
   const foreign = new Map();
-  const ready = Promise.resolve().then(async () => {
-    state = await readState() || state;
-    if (migrateLegacy) state = await migrateLegacy(state);
-    if (state.version !== 1 || !Array.isArray(state.jobs)) throw Error('The saved device playlist queue is invalid.');
-  }).catch(error => { initialError = error; });
   const usable = () => !disposed && online() && visible();
-  const emit = (job, detail) => { try { report({key: job.key, id: job.id, collection: job.collection, ...detail}); } catch {} };
-  async function patch(value) { state = await patchState(value); return state; }
+  const emit = (job, detail) => { try { report({...job && {key: job.key, id: job.id, collection: job.collection, action: job.action}, ...detail}); } catch {} };
+  function blocked(error) {
+    problem = infrastructureError(error);
+    retryAt = now() + Math.min(30000, 5000 * 2 ** Math.min(failures++, 3));
+    clearTimer(wake); wake = undefined;
+    if (lastNotice !== problem.message) {
+      lastNotice = problem.message;
+      emit(null, {phase: 'unavailable', message: 'Playlist imports paused. ' + problem.message});
+    }
+  }
+  function recovered() { problem = null; failures = 0; retryAt = 0; lastNotice = ''; }
+  async function storageWork(operation, signal) {
+    try { return await operation(); } catch (error) {
+      if (error?.playlistInput || signal?.aborted && error?.name === 'AbortError') throw error;
+      throw infrastructureError(error);
+    }
+  }
+  async function patch(value) { state = queueState(await storageWork(() => patchState(value))); return state; }
   async function refresh(adopt = false) {
-    state = await readState() || {version: 1, jobs: [], checked: {}};
-    // Sync and restore may bring legacy intent after this queue was created.
-    // Its owner persists device jobs and exact acknowledgments atomically.
-    if (adopt && migrateLegacy) state = await migrateLegacy(state);
+    let next = queueState(await storageWork(readState));
+    if (adopt && migrateLegacy) next = queueState(await storageWork(() => migrateLegacy(next)));
+    state = next;
     for (const key of foreign.keys()) if (!state.jobs.some(job => job.key === key)) foreign.delete(key);
     return state;
   }
+  const ready = Promise.resolve().then(() => refresh(true)).catch(blocked);
   function schedule() {
     clearTimer(wake); wake = undefined;
     if (!usable() || busy) return;
     const jobs = state.jobs.filter(job => job.status !== 'error');
     if (!jobs.length) return;
-    const delay = Math.max(1, Math.min(...jobs.map(job => Math.max(job.nextAt || 0, foreign.get(job.key) || 0))) - now());
-    wake = setTimer(() => { void pump(); }, delay); wake?.unref?.();
+    const due = Math.min(...jobs.map(job => Math.max(job.nextAt || 0, foreign.get(job.key) || 0)));
+    const delay = Math.min(2147483647, Math.max(1, Math.max(due, problem ? retryAt : 0) - now()));
+    wake = setTimer(start, delay); wake?.unref?.();
   }
-  async function run(job) {
-    const controller = new AbortController(); active = {job, controller};
-    const running = {...job, status: 'running', error: ''};
-    await patch({update: [running]});
-    if (!state.jobs.some(row => row.key === job.key)) return;
-    emit(job, {phase: 'reading', completed: job.checkpoint?.videos?.length || 0, total: job.checkpoint?.total ?? null});
+  const cancelledMessage = reason => reason === 'collection' ? 'Playlist import cancelled: the collection was removed.' : 'Playlist unlinked. Videos kept.';
+  async function cancelMissing(job, reason = 'collection') {
+    await patch({remove: [job.key]});
+    emit(job, {phase: 'cancelled', reason, message: cancelledMessage(reason)});
+  }
+  async function currentTarget(job) {
+    const data = await storageWork(readLibrary), collection = resolvePlaylistTarget(data, job);
+    if (collection === null) { await cancelMissing(job); return null; }
+    if (job.action === 'refresh' && !(data.settings.youtubePlaylists || []).some(row => row.id === job.id && row.collection === collection)) {
+      await cancelMissing(job, 'unlinked'); return null;
+    }
+    if (collection !== job.collection) {
+      job = {...job, collection};
+      await patch({update: [job]});
+    }
+    return job;
+  }
+  async function run(original) {
+    const controller = new AbortController(); active = {job: original, controller};
+    let job = original, running;
     try {
+      job = await currentTarget(job);
+      if (!job) return;
+      active.job = job;
+      running = {...job, status: 'running', error: ''};
+      await patch({update: [running]});
+      if (!state.jobs.some(row => row.key === job.key)) return;
+      emit(job, {phase: 'reading', completed: job.checkpoint?.videos?.length || 0, total: job.checkpoint?.total ?? null});
       const snapshot = await client.read(job.id, {checkpoint: job.checkpoint, signal: controller.signal,
         report: detail => emit(job, detail),
         async persist(checkpoint) {
@@ -94,80 +158,92 @@ export function createDevicePlaylistQueue({
         },
       });
       if (controller.signal.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
+      job = await currentTarget({...running});
+      if (!job) return;
+      if (controller.signal.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
       emit(job, {phase: 'saving', completed: snapshot.videos.length, total: snapshot.videos.length});
       const itemIds = await preparePlaylistItemIds(snapshot.videos.map(video => video.video_id));
       if (controller.signal.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
-      const result = await applySnapshot(job, snapshot, itemIds, controller.signal);
-      await patch({remove: [job.key], checked: {[linkedKey(job.id, job.collection)]: now()}});
-      if (!result?.cancelled) emit(job, {phase: 'complete', result});
+      const result = await storageWork(() => applySnapshot(job, snapshot, itemIds, controller.signal), controller.signal);
+      await patch({remove: [job.key], ...!result?.cancelled && {checked: {[linkedKey(job.id, result.collection ?? job.collection)]: now()}}});
+      if (result?.cancelled && result.reason) emit(job, {phase: 'cancelled', reason: result.reason, message: cancelledMessage(result.reason)});
+      else if (!result?.cancelled) emit(job, {phase: 'complete', collection: result.collection ?? job.collection, result});
     } catch (error) {
+      if (error?.playlistInfrastructure) throw error;
       await refresh();
-      const current = state.jobs.find(row => row.key === job.key);
+      const current = state.jobs.find(row => row.key === original.key);
       if (!current) return;
       if (!usable() || error?.name === 'AbortError' && controller.signal.aborted) {
         await patch({update: [{...current, status: 'paused', nextAt: 0, error: ''}]});
-        emit(job, {phase: 'paused', reason: online() ? 'background' : 'offline'});
+        emit(current, {phase: 'paused', reason: online() ? 'background' : 'offline'});
       } else {
         const attempts = (current.attempts || 0) + 1;
         const retry = error?.status === 429 || error instanceof TypeError || error?.status >= 500 || error?.name === 'AbortError';
         const nextAt = now() + Math.max(error?.retryAfter || 0, Math.min(10 * 60 * 1000, 3000 * 2 ** (attempts - 1)));
         const updated = {...current, attempts, nextAt, status: retry && attempts < 3 ? 'paused' : 'error', error: error.message || 'Could not read this playlist. Retry on this device.'};
         if (!retry) delete updated.checkpoint;
-        await patch({update: [updated]}); emit(job, {phase: 'error', message: updated.error, retryAt: nextAt});
+        await patch({update: [updated]}); emit(current, {phase: 'error', message: updated.error, retryAt: nextAt});
       }
-    } finally { if (active?.job.key === job.key) active = null; }
+    } finally { if (active?.job.key === original.key) active = null; }
   }
   async function pump() {
     await ready;
-    if (initialError || !usable() || busy) return;
+    if (!usable() || busy || problem && retryAt > now()) return;
     busy = true;
     try {
       await refresh(true);
       const job = state.jobs.find(row => row.status !== 'error' && (foreign.get(row.key) || 0) <= now() && (row.nextAt || 0) <= now());
-      if (!job) return;
-      const acquired = await lock(job.key, async () => {
-        await refresh(); const latest = state.jobs.find(row => row.key === job.key);
-        if (latest) await run(latest);
-      });
-      // Another tab can close or pause after refusing this lock. Recheck at a
-      // bounded foreground cadence instead of excluding the job indefinitely.
-      if (!acquired) foreign.set(job.key, now() + 3000);
-      else foreign.delete(job.key);
-    } finally { busy = false; schedule(); }
+      if (job) {
+        const acquired = await lock(job.key, async () => {
+          await refresh(); const latest = state.jobs.find(row => row.key === job.key);
+          if (latest) await run(latest);
+        });
+        if (!acquired) foreign.set(job.key, now() + 3000);
+        else foreign.delete(job.key);
+      }
+      recovered();
+    } catch (error) { blocked(error); }
+    finally { busy = false; schedule(); }
   }
+  function start() { void pump().catch(blocked); }
+  const sameTarget = (data, row, request) => row.id === request.id && resolvePlaylistTarget(data, row) === request.collection;
+  const pendingResult = job => ({total: job.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: Math.max(job.nextAt || 0, problem ? retryAt : 0)});
   return {
     async enqueue(input) {
-      await ready; if (initialError) throw initialError;
+      await ready;
       await refresh(true);
-      const data = await readLibrary(), request = validatePlaylistRequest(data, input);
-      const previous = state.jobs.filter(row => matches(row, request.id, request.collection));
+      const data = await storageWork(readLibrary), request = validatePlaylistRequest(data, input);
+      const previous = state.jobs.filter(row => sameTarget(data, row, request));
       if (request.action === 'unlink') {
-        if (active && matches(active.job, request.id, request.collection)) active.controller.abort();
+        if (active && sameTarget(data, active.job, request)) active.controller.abort();
         await patch({remove: previous.map(row => row.key), checked: {[linkedKey(request.id, request.collection)]: null}});
         return unlink(request);
       }
       if (request.action === 'refresh' && !(data.settings.youtubePlaylists || []).some(row => matches(row, request.id, request.collection))) throw Error('This playlist is no longer linked.');
-      const pending = previous.find(row => row.action === request.action && row.status !== 'error');
-      if (pending) {
-        // This request may have just been adopted from sync while the queue
-        // was idle. Enqueue must start it without requiring another catalog.
-        void pump();
-        return {total: pending.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: pending.nextAt || 0};
-      }
-      if (active && matches(active.job, request.id, request.collection)) active.controller.abort();
+      // A one-time import must not discard an earlier request to keep a link.
+      const pending = previous.find(row => row.status !== 'error' && (row.action === request.action || request.action === 'import'));
+      if (pending) { start(); return pendingResult(pending); }
+      if (active && sameTarget(data, active.job, request)) active.controller.abort();
       const key = uuid(); if (!validKey.test(key)) throw Error('Could not create an on-device playlist request.');
-      const job = {key, id: request.id, collection: request.collection, action: request.action, status: usable() ? 'pending' : 'paused', attempts: 0, nextAt: 0, createdAt: now()};
+      const targetId = data.settings.collectionIds?.[request.collection];
+      const job = {key, id: request.id, collection: request.collection, action: request.action,
+        status: usable() ? 'pending' : 'paused', attempts: 0, nextAt: 0, createdAt: now(), ...targetId && {targetId}};
       if (previous[0]?.checkpoint) job.checkpoint = previous[0].checkpoint;
       await patch({remove: previous.map(row => row.key), add: [job]});
       await claim(request);
+      recovered();
       emit(job, {phase: usable() ? 'queued' : 'paused', reason: online() ? 'background' : 'offline'});
-      void pump();
-      return {total: job.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device'};
+      start();
+      return pendingResult(job);
     },
-    async snapshot() { await ready; if (initialError) throw initialError; await refresh(true); return state; },
-    resume() { void pump(); },
+    async snapshot() {
+      await ready;
+      if (!problem || retryAt <= now()) { try { await refresh(true); } catch (error) { blocked(error); } }
+      return {...state, ...problem && {error: problem.message}};
+    },
+    resume: start,
     pause() { active?.controller.abort(); clearTimer(wake); },
     dispose() { disposed = true; active?.controller.abort(); clearTimer(wake); },
-    async flush() { await pump(); while (busy) await new Promise(resolve => setTimer(resolve, 1)); },
+    async flush() { await pump(); while (busy) await new Promise(resolve => setTimer(resolve, 1)); if (problem) throw problem; },
   };
 }

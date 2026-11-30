@@ -181,7 +181,7 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
     data.settings.youtubeRequests = nextRequests;
   }
   return {total: action === 'import' ? checked.videos.length : nextLinks.find(matches).video_ids.length,
-    changed: created + filed, created, filed, updatedTitles, settingsChanged, unavailableCount: checked.unavailableCount};
+    changed: created + filed, created, filed, updatedTitles, settingsChanged, availableCount: checked.videos.length, unavailableCount: checked.unavailableCount};
 }
 
 export function applyPlaylistSnapshot(data, input, snapshot, options = {}) {

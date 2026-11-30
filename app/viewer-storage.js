@@ -1,5 +1,5 @@
 import {gitBlobId, makeArchive, parseArchive, prepareFiles} from './library-archive.js';
-import {playlistRows, createDevicePlaylistQueue, mergeDevicePlaylistState} from './playlist-requests.js';
+import {playlistRows, createDevicePlaylistQueue, mergeDevicePlaylistState, resolvePlaylistTarget} from './playlist-requests.js';
 import {applyPlaylistSnapshot, applyPlaylistSnapshotAsync, createPublicPlaylistClient, planLegacyPlaylistMigration} from './youtube-playlist.js';
 import {exclusive, libraryView, mounted, readThumbnail, readValue, writeThumbnail, writeValues} from './browser-store.js';
 import {createThumbnailCache} from './image-tools.js';
@@ -388,10 +388,16 @@ export function localPlaylistQueue(storage, nativeFetch, base = appBase, options
       const current = await readState();
       if (!current?.jobs?.some(row => row.key === job.key)) return {cancelled: true};
       const data = load(storage);
-      const result = await applyPlaylistSnapshotAsync(data, {action: job.action, playlist: job.id, collection: job.collection}, snapshot,
-        {itemIds, signal, legacyRequestKey: job.legacyKey});
+      const collection = resolvePlaylistTarget(data, job);
+      if (collection === null) return {cancelled: true, reason: 'collection'};
+      if (job.action === 'refresh' && !data.settings.youtubePlaylists.some(row => row.id === job.id && row.collection === collection)) return {cancelled: true, reason: 'unlinked'};
+      let result;
+      try {
+        result = await applyPlaylistSnapshotAsync(data, {action: job.action, playlist: job.id, collection}, snapshot,
+          {itemIds, signal, legacyRequestKey: job.legacyKey});
+      } catch (error) { error.playlistInput = true; throw error; }
       if (result.changed || result.updatedTitles || result.settingsChanged) save(storage, data, result.settingsChanged);
-      return result;
+      return {...result, collection};
     }),
     unlink: request => writeLibrary(storage, () => {
       const data = load(storage), result = applyPlaylistSnapshot(data, {action: 'unlink', playlist: request.id, collection: request.collection});
