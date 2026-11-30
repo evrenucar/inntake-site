@@ -23,7 +23,12 @@ export function mergeDevicePlaylistState(saved, patch, now = Date.now()) {
 }
 
 export function playlistRows(settings, jobs = []) {
-  const rows = (settings.youtubePlaylists || []).map(link => ({...link, count: link.video_ids?.length || 0}));
+  const rows = (settings.youtubePlaylists || []).map(link => {
+    const {queued, ...saved} = link;
+    // A shared legacy marker is not evidence of work running on this device.
+    // Only the device jobs below may disable Refresh or display progress.
+    return {...saved, count: link.video_ids?.length || 0};
+  });
   for (const job of jobs) {
     const existing = rows.find(row => matches(row, job.id, job.collection));
     const pending = {request: job.action, error: job.error || '', queued: true, executor: 'device',
@@ -48,7 +53,7 @@ export function createDevicePlaylistQueue({
 } = {}) {
   if (!client?.read || !readState || !patchState || !readLibrary || !applySnapshot || !unlink) throw Error('Device playlist storage and client callbacks are required.');
   let state = {version: 1, jobs: [], checked: {}}, busy = false, disposed = false, active = null, wake, initialError;
-  const foreign = new Set();
+  const foreign = new Map();
   const ready = Promise.resolve().then(async () => {
     state = await readState() || state;
     if (migrateLegacy) state = await migrateLegacy(state);
@@ -57,13 +62,20 @@ export function createDevicePlaylistQueue({
   const usable = () => !disposed && online() && visible();
   const emit = (job, detail) => { try { report({key: job.key, id: job.id, collection: job.collection, ...detail}); } catch {} };
   async function patch(value) { state = await patchState(value); return state; }
-  async function refresh() { state = await readState() || {version: 1, jobs: [], checked: {}}; return state; }
+  async function refresh(adopt = false) {
+    state = await readState() || {version: 1, jobs: [], checked: {}};
+    // Sync and restore may bring legacy intent after this queue was created.
+    // Its owner persists device jobs and exact acknowledgments atomically.
+    if (adopt && migrateLegacy) state = await migrateLegacy(state);
+    for (const key of foreign.keys()) if (!state.jobs.some(job => job.key === key)) foreign.delete(key);
+    return state;
+  }
   function schedule() {
     clearTimer(wake); wake = undefined;
     if (!usable() || busy) return;
-    const jobs = state.jobs.filter(job => job.status !== 'error' && !foreign.has(job.key));
+    const jobs = state.jobs.filter(job => job.status !== 'error');
     if (!jobs.length) return;
-    const delay = Math.max(1, Math.min(...jobs.map(job => job.nextAt || 0)) - now());
+    const delay = Math.max(1, Math.min(...jobs.map(job => Math.max(job.nextAt || 0, foreign.get(job.key) || 0))) - now());
     wake = setTimer(() => { void pump(); }, delay); wake?.unref?.();
   }
   async function run(job) {
@@ -110,20 +122,23 @@ export function createDevicePlaylistQueue({
     if (initialError || !usable() || busy) return;
     busy = true;
     try {
-      await refresh();
-      const job = state.jobs.find(row => row.status !== 'error' && !foreign.has(row.key) && (row.nextAt || 0) <= now());
+      await refresh(true);
+      const job = state.jobs.find(row => row.status !== 'error' && (foreign.get(row.key) || 0) <= now() && (row.nextAt || 0) <= now());
       if (!job) return;
       const acquired = await lock(job.key, async () => {
         await refresh(); const latest = state.jobs.find(row => row.key === job.key);
         if (latest) await run(latest);
       });
-      if (!acquired) foreign.add(job.key);
+      // Another tab can close or pause after refusing this lock. Recheck at a
+      // bounded foreground cadence instead of excluding the job indefinitely.
+      if (!acquired) foreign.set(job.key, now() + 3000);
+      else foreign.delete(job.key);
     } finally { busy = false; schedule(); }
   }
   return {
     async enqueue(input) {
       await ready; if (initialError) throw initialError;
-      await refresh();
+      await refresh(true);
       const data = await readLibrary(), request = validatePlaylistRequest(data, input);
       const previous = state.jobs.filter(row => matches(row, request.id, request.collection));
       if (request.action === 'unlink') {
@@ -133,7 +148,12 @@ export function createDevicePlaylistQueue({
       }
       if (request.action === 'refresh' && !(data.settings.youtubePlaylists || []).some(row => matches(row, request.id, request.collection))) throw Error('This playlist is no longer linked.');
       const pending = previous.find(row => row.action === request.action && row.status !== 'error');
-      if (pending) return {total: pending.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: pending.nextAt || 0};
+      if (pending) {
+        // This request may have just been adopted from sync while the queue
+        // was idle. Enqueue must start it without requiring another catalog.
+        void pump();
+        return {total: pending.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: pending.nextAt || 0};
+      }
       if (active && matches(active.job, request.id, request.collection)) active.controller.abort();
       const key = uuid(); if (!validKey.test(key)) throw Error('Could not create an on-device playlist request.');
       const job = {key, id: request.id, collection: request.collection, action: request.action, status: usable() ? 'pending' : 'paused', attempts: 0, nextAt: 0, createdAt: now()};
@@ -144,8 +164,8 @@ export function createDevicePlaylistQueue({
       void pump();
       return {total: job.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device'};
     },
-    async snapshot() { await ready; await refresh(); return state; },
-    resume() { foreign.clear(); void pump(); },
+    async snapshot() { await ready; if (initialError) throw initialError; await refresh(true); return state; },
+    resume() { void pump(); },
     pause() { active?.controller.abort(); clearTimer(wake); },
     dispose() { disposed = true; active?.controller.abort(); clearTimer(wake); },
     async flush() { await pump(); while (busy) await new Promise(resolve => setTimer(resolve, 1)); },

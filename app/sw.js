@@ -1,6 +1,6 @@
 const scope = new URL(self.registration.scope);
 const cachePrefix = 'inntake-library-shell:' + scope.href + ':';
-const cacheName = cachePrefix + 'viewer-78a0c81a42e129ff';
+const cacheName = cachePrefix + 'viewer-39bd29606031eda3';
 const files = ['index.html', 'shared.html', 'navigation.css', 'navigation.js', 'release.js', 'app.js', 'viewer.js', 'viewer-storage.js', 'shared-collections.js', 'link-cleanup.js', 'browser-store.js', 'github-codec.js', 'github-sync.js', 'github-schedule.js', 'github-connect.js', 'github-ui.js', 'github-upgrade.js', 'github-mounts.js', 'playlist-requests.js', 'lucide-icons.json',
   'backup-zip.js', 'library-archive.js', 'github-direct.js', 'image-tools.js', 'link-metadata.js', 'youtube-playlist.js', 'youtube-playlist-parser.js', 'remote-thumbnails.js', 'sync-guide.html', 'sync-guide-inntake.jpg', 'sync-guide-mac.jpg',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];

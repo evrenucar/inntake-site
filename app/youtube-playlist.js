@@ -168,7 +168,7 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
   if (action !== 'import') {
     const videoIds = [...new Set([...(linked?.video_ids || []), ...checked.videos.map(video => video.video_id)])];
     const nextLink = {id, collection, title: checked.title, video_ids: videoIds, executor: 'device'};
-    linkChanged = !linked || linked.executor !== 'device' || linked.title !== nextLink.title || linked.video_ids.length !== videoIds.length ||
+    linkChanged = !linked || linked.queued === true || linked.executor !== 'device' || linked.title !== nextLink.title || linked.video_ids.length !== videoIds.length ||
       linked.video_ids.some((video, index) => video !== videoIds[index]);
     if (linkChanged) nextLinks = linked ? links.map(row => row === linked ? nextLink : row) : [...links, nextLink];
   }
