@@ -148,7 +148,10 @@ async function perform(manual) {
       return {pause: true};
     }
     const secret = (manual && token.value.trim()) || sessionToken;
-    const progress = message => { transferring = true; renderSyncState(); report(message); };
+    const progress = (message, detail) => {
+      transferring = true; renderSyncState(); report(message);
+      if (detail) window.dispatchEvent(new CustomEvent('inntake-sync-progress', {detail}));
+    };
     const result = await syncWorkspace({repo:repo.value, branch:branch.value.trim(), token:secret, report:progress, resolutions, automatic:!manual});
     choices.replaceChildren();
     if (result.conflicts) { showConflicts(result.conflicts); return {pause:true}; }

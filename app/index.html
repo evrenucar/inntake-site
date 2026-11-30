@@ -9,7 +9,7 @@
   <meta name="theme-color" content="#1b1b1a">
   <meta name="description" content="Save links and notes in your own Inntake library.">
   <meta name="referrer" content="strict-origin-when-cross-origin">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: https://www.youtube.com/oembed https://www.reddit.com/oembed https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; frame-src https://www.youtube.com; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: https://www.youtube.com/oembed https://www.reddit.com/oembed https://i.ytimg.com https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; frame-src https://www.youtube.com; object-src 'none'; base-uri 'none'; form-action 'none'">
   <style>#settings-open[data-sync-attention="true"]::after { content: ""; display:inline-block; width:0.45em; height:0.45em; margin-left:0.35em; border-radius:50%; background:var(--accent); }</style>
   <link rel="icon" href="./icon-192.png">
   <link rel="apple-touch-icon" href="./icon-192.png">
@@ -195,6 +195,7 @@
     #shared-access-prompt[hidden] { display: none; }
     #settings-dialog { padding-top: 0; }
     .settings-heading { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 16px; background: var(--card); }
+    .app-version { margin-left: 8px; color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; vertical-align: middle; }
     #settings-title { margin: 0; outline: none; }
     #settings-close { display: grid; place-items: center; flex: 0 0 44px; height: 44px; padding: 0; user-select: none; }
     #settings-close svg { pointer-events: none; }
@@ -1119,7 +1120,7 @@ body.compact-navigation .ambient div { width: 120vw; }
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title" closedby="any">
     <div class="settings-heading">
-      <h2 id="settings-title" tabindex="-1" autofocus>Settings</h2>
+      <h2 id="settings-title" tabindex="-1" autofocus>Settings <small class="app-version" data-app-version></small></h2>
       <button id="settings-close" type="button" aria-label="Close settings">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>
       </button>
@@ -1203,6 +1204,7 @@ body.compact-navigation .ambient div { width: 120vw; }
       <span id="reparent-confirm-status" class="hint" role="status"></span>
     </div>
   </dialog>
+  <script src="release.js" defer></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

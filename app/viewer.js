@@ -1,5 +1,7 @@
 const browserLocalViewer = document.documentElement.hasAttribute('data-browser-local');
 const nativeFetch = window.fetch.bind(window);
+let imageToolsPromise;
+const imageTools = () => imageToolsPromise ||= import('./image-tools.js');
 let serverCapabilities = null;
 let serverCapabilitiesPromise = null;
 
@@ -144,6 +146,62 @@ function localPath(path) {
   if (path.split('/').some(part => !part || part === '.' || part === '..') || /[\\?#:]/.test(path)) return null;
   if (browserLocalViewer) return window.inntakeLocalMarkdownUrl(path);
   return '/files/' + path.split('/').map(encodeURIComponent).join('/');
+}
+
+async function resolvedLocalPath(path, thumbnail = false) {
+  if (browserLocalViewer && typeof window.inntakeImageUrl === 'function') {
+    const url = await window.inntakeImageUrl(path, {thumbnail});
+    if (url) return url;
+  }
+  return localPath(path);
+}
+
+const pendingImageLoads = new WeakMap();
+const offlineImageRetries = new Map();
+window.addEventListener('online', () => {
+  for (const [image, start] of offlineImageRetries) {
+    offlineImageRetries.delete(image);
+    if (image.isConnected) start();
+  }
+});
+const lazyPreviewObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  for (const entry of entries) if (entry.isIntersecting) {
+    lazyPreviewObserver.unobserve(entry.target);
+    pendingImageLoads.get(entry.target)?.();
+  }
+}, {rootMargin: '240px'}) : null;
+
+function setSavedImage(image, path, {thumbnail = true, lazy = true, fallback = null} = {}) {
+  offlineImageRetries.delete(image);
+  const request = {};
+  image._savedImageRequest = request;
+  image.decoding = 'async';
+  image.loading = lazy ? 'lazy' : 'eager';
+  image.style.aspectRatio = '16 / 9';
+  const start = async () => {
+    pendingImageLoads.delete(image);
+    let url;
+    try { url = path ? await resolvedLocalPath(path, thumbnail) : null; } catch {}
+    if (!url && fallback && typeof window.inntakeRemoteThumbnailUrl === 'function') {
+      try { url = await window.inntakeRemoteThumbnailUrl(fallback); } catch {}
+    }
+    if (!url && fallback && navigator.onLine !== false) url = fallback;
+    if (image._savedImageRequest !== request) return;
+    if (!url) {
+      if (fallback && navigator.onLine === false) {
+        for (const pending of offlineImageRetries.keys()) if (!pending.isConnected) offlineImageRetries.delete(pending);
+        offlineImageRetries.set(image, start);
+      }
+      image.alt ||= 'Image unavailable on this device'; return;
+    }
+    offlineImageRetries.delete(image);
+    image.addEventListener('load', () => { image.style.aspectRatio = ''; }, {once: true});
+    image.src = url;
+  };
+  if (lazy && lazyPreviewObserver) {
+    pendingImageLoads.set(image, start);
+    lazyPreviewObserver.observe(image);
+  } else start();
 }
 
 function webLink(value) {
@@ -300,12 +358,29 @@ function dot(category) {
 
 function sourceLink(source, text) {
   const url = webLink(source.url);
-  const path = localPath(source.path);
-  const link = element(url || path ? 'a' : 'span', '', text);
-  if (url || path) {
-    link.href = url ? url.href : path;
+  // A card's web link must not parse the saved library or decode an image.
+  // Browser-local files are resolved only when the user opens them.
+  const path = !url && !browserLocalViewer ? localPath(source.path) : null;
+  const pendingPath = browserLocalViewer && typeof source.path === 'string' && /^(entries|sources)\//.test(source.path);
+  const link = element(url || path || pendingPath ? 'a' : 'span', '', text);
+  if (url || path || pendingPath) {
+    link.href = url ? url.href : path || '#';
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
+    if (!url && !path && pendingPath) link.addEventListener('click', async event => {
+      if (link.getAttribute('href') !== '#') return;
+      event.preventDefault();
+      // Open while the click gesture is active; IndexedDB resolution happens next.
+      const opened = window.open('about:blank', '_blank');
+      if (opened) opened.opener = null;
+      try {
+        const full = await resolvedLocalPath(source.path);
+        if (!full) throw Error('This file has not downloaded yet.');
+        link.href = full;
+        if (opened) opened.location.href = full;
+        else actionStatus('File ready. Tap again to open it.');
+      } catch (error) { opened?.close(); actionStatus(error.message || 'Could not open this file.'); }
+    });
   }
   return link;
 }
@@ -1624,7 +1699,7 @@ function genericLinkPreview(source) {
   return {
     title: typeof preview.title === 'string' ? preview.title.trim() : '',
     description: typeof preview.description === 'string' ? preview.description.trim() : '',
-    image: path.startsWith('sources/') ? localPath(path) : null
+    image: path.startsWith('sources/') ? path : null
   };
 }
 
@@ -1633,7 +1708,8 @@ function linkPreviewImage(url) {
   image.alt = '';
   image.loading = 'lazy';
   image.addEventListener('error', () => image.hidden = true, { once: true });
-  image.src = url;
+  if (url.startsWith('sources/')) setSavedImage(image, url);
+  else image.src = url;
   return image;
 }
 
@@ -1645,27 +1721,28 @@ function showOverview(source) {
     const preview = element('div', 'image-preview');
     const open = element('button'), image = element('img');
     let selected = 0;
-    image.src = localPath(images[0].path); image.alt = source.title;
+    image.alt = source.title; setSavedImage(image, images[0].path, {thumbnail: false, lazy: false});
     open.setAttribute('aria-label', `View image: ${source.title}`);
     open.append(image); open.addEventListener('click', () => openImageViewer(source, selected));
     const caption = element('div', 'preview-caption'); caption.append(element('span', '', 'Click to zoom & pan'));
     const expand = element('button', '', '⛶'); expand.title = 'Open image viewer'; expand.setAttribute('aria-label', 'Open image viewer'); expand.addEventListener('click', () => openImageViewer(source, selected));
     caption.append(expand); preview.append(open, caption); overview.append(preview);
     const actions = element('div', 'panel-actions');
-    const original = sourceLink(images[0], 'Open image ↗');
+    let original = sourceLink(images[0], 'Open image ↗');
     const copySlot = element('span');
     function updateImageActions() {
       const copy = contextCopyButton({...source, url: null, images: [images[selected]]}); copy.textContent = 'Copy image'; copySlot.replaceChildren(copy);
-      original.href = localPath(images[selected].path);
+      const next = sourceLink(images[selected], 'Open image ↗');
+      original.replaceWith(next); original = next;
     }
     updateImageActions(); actions.append(original, copySlot); overview.append(actions);
     if (images.length > 1) {
       const thumbnails = element('div', 'preview-thumbnails');
       images.forEach((attachment, index) => {
-        const button = element('button'), thumb = element('img'); thumb.src = localPath(attachment.path); thumb.alt = `Image ${index + 1}`;
+        const button = element('button'), thumb = element('img'); thumb.alt = `Image ${index + 1}`; setSavedImage(thumb, attachment.path, {lazy: false});
         button.setAttribute('aria-label', `Preview image ${index + 1} of ${images.length}`); button.setAttribute('aria-pressed', String(index === selected));
         button.append(thumb); button.addEventListener('click', () => {
-          selected = index; image.src = localPath(attachment.path); updateImageActions();
+          selected = index; setSavedImage(image, attachment.path, {thumbnail: false, lazy: false}); updateImageActions();
           for (const [i, sibling] of [...thumbnails.children].entries()) sibling.setAttribute('aria-pressed', String(i === selected));
         }); thumbnails.append(button);
       }); overview.append(thumbnails);
@@ -1802,10 +1879,11 @@ function contextCopyButton(source, className = '') {
   button.addEventListener('click', async () => {
     try {
       if (kind === 'image') {
-        const path = localPath(source.images[0].path);
-        if (!path || typeof ClipboardItem === 'undefined') throw new Error('Image clipboard unavailable');
+        if (typeof ClipboardItem === 'undefined') throw new Error('Image clipboard unavailable');
         // Supply the promise immediately so clipboard permission retains the click gesture.
         const png = (async () => {
+          const path = await resolvedLocalPath(source.images[0].path);
+          if (!path) throw new Error('Image unavailable');
           const response = await fetch(path);
           if (!response.ok) throw new Error('Image unavailable');
           const blob = await response.blob();
@@ -1848,7 +1926,9 @@ function renderCard(source) {
   if (videoId || source.images?.length) {
     const media = element('div', 'card-media');
     const image = element('img', 'photo' + (videoId ? ' video-thumbnail' : ''));
-    image.src = videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : localPath(source.images[0].path);
+    const savedPreview = source.images?.[0]?.path || source.linkPreview?.image?.replace(/^\/files\//, '');
+    setSavedImage(image, savedPreview?.startsWith('sources/') ? savedPreview : null,
+      {fallback: videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null});
     image.alt = videoId ? `YouTube video: ${source.title}` : source.images[0].title;
     image.loading = 'lazy';
     image.referrerPolicy = 'no-referrer';
@@ -1940,13 +2020,24 @@ function copyLinkButton(source) {
   icon.append(path);
   button.append(icon);
   const url = webLink(source.url);
-  const pathValue = localPath(source.path);
+  const pathValue = !url && !browserLocalViewer ? localPath(source.path) : null;
   const target = url?.href || (pathValue ? new URL(pathValue, location.href).href : null);
-  button.disabled = !target;
+  const pendingPath = browserLocalViewer && typeof source.path === 'string' && /^(entries|sources)\//.test(source.path);
+  button.disabled = !target && !pendingPath;
   button.addEventListener('click', async () => {
-    if (!target) return;
     try {
-      await navigator.clipboard.writeText(target);
+      if (target) await navigator.clipboard.writeText(target);
+      else if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
+        const ready = resolvedLocalPath(source.path).then(value => {
+          if (!value) throw Error('File unavailable');
+          return new Blob([value], {type: 'text/plain'});
+        });
+        await navigator.clipboard.write([new ClipboardItem({'text/plain': ready})]);
+      } else {
+        const ready = await resolvedLocalPath(source.path);
+        if (!ready) throw Error('File unavailable');
+        await navigator.clipboard.writeText(ready);
+      }
       button.title = 'Link copied';
       button.setAttribute('aria-label', `Link copied for ${source.title}`);
       setTimeout(() => {
@@ -2016,6 +2107,7 @@ function restoreViewPreference() {
   } catch {}
 }
 function render() {
+  lazyPreviewObserver?.disconnect();
   restoreViewPreference();
   document.body.dataset.cardSize = cardSize;
   $('#card-size').value = cardSize; $('#card-size').disabled = view === 'table';
@@ -2104,18 +2196,34 @@ function zoomViewerImage(scale, clientX = null, clientY = null) {
   imageOffset = {x: point.x - (point.x - imageOffset.x) * ratio, y: point.y - (point.y - imageOffset.y) * ratio};
   imageScale = next; imageFits = false; drawViewerImage();
 }
-function showViewerImage(index) {
+let viewerImageRequest = 0;
+async function showViewerImage(index) {
+  const request = ++viewerImageRequest, source = viewerSource;
+  if (!source) return;
   viewerIndex = index; imagePointers.clear(); imageGesture = null; imageStage.classList.remove('panning');
   const attachment = viewerSource.images[index];
+  viewerImage.onload = null; viewerImage.onerror = null; viewerImage.removeAttribute('src');
   viewerImage.hidden = true; viewerImage.alt = viewerSource.title;
   $('#viewer-caption').textContent = `${viewerSource.images.length > 1 ? `${index + 1} / ${viewerSource.images.length} · ` : ''}${viewerSource.title}`;
-  $('#viewer-original').href = localPath(attachment.path);
+  $('#viewer-original').removeAttribute('href');
   const copy = contextCopyButton({...viewerSource, url: null, images: [attachment]}); copy.textContent = 'Copy image'; $('#viewer-copy-slot').replaceChildren(copy);
   $('#viewer-previous').hidden = $('#viewer-next').hidden = viewerSource.images.length < 2;
   $('#viewer-previous').disabled = index === 0; $('#viewer-next').disabled = index === viewerSource.images.length - 1;
-  viewerImage.onload = () => { viewerImage.hidden = false; fitViewerImage(); };
-  viewerImage.onerror = () => { $('#viewer-caption').textContent = 'This image could not be loaded. Open the original file to check it.'; };
-  viewerImage.src = localPath(attachment.path);
+  try {
+    const url = await resolvedLocalPath(attachment.path);
+    if (viewerSource !== source || request !== viewerImageRequest) return;
+    if (!url) throw Error('This image has not downloaded yet.');
+    $('#viewer-original').href = url;
+    viewerImage.onload = () => {
+      if (viewerSource === source && request === viewerImageRequest) { viewerImage.hidden = false; fitViewerImage(); }
+    };
+    viewerImage.onerror = () => {
+      if (viewerSource === source && request === viewerImageRequest) $('#viewer-caption').textContent = 'This image could not be loaded. Open the original file to check it.';
+    };
+    viewerImage.src = url;
+  } catch (error) {
+    if (viewerSource === source && request === viewerImageRequest) $('#viewer-caption').textContent = error.message || 'This image could not be loaded.';
+  }
 }
 function openImageViewer(source, index = 0) {
   if (!source.images?.length) return;
@@ -3117,25 +3225,14 @@ captureForm.addEventListener('submit', event => {
 });
 
 async function readCaptureImage(file) {
-  // Keep large photos practical within browser storage. Preserve animation in GIFs.
-  if (browserLocalViewer && typeof createImageBitmap === 'function' && file.size > 600000 && ['image/png','image/jpeg'].includes(file.type)) {
-    const bitmap = await createImageBitmap(file);
-    try {
-      const scale = Math.min(1, 1800 / Math.max(bitmap.width, bitmap.height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1,Math.round(bitmap.width*scale));
-      canvas.height = Math.max(1,Math.round(bitmap.height*scale));
-      canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);
-      const compact = canvas.toDataURL('image/webp',.88);
-      if (compact.length < file.size*4/3) return compact;
-    } finally { bitmap.close(); }
-  }
-  if (file.size > 12*1024*1024) throw new Error('Choose an image smaller than 12 MB.');
+  // Compact only new captures; canonical originals already saved stay untouched.
+  const compact = browserLocalViewer ? await (await imageTools()).compactCaptureImage(file) : file;
+  if (compact.size > 12*1024*1024) throw new Error('Choose an image smaller than 12 MB.');
   return new Promise((resolve,reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
     reader.onerror = () => reject(new Error('Could not read this image.'));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(compact);
   });
 }
 async function captureImages(files, collection) {
@@ -3220,16 +3317,28 @@ $('#capture-paste').addEventListener('click', async () => {
 });
 
 let requestedItem = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
+let visibleSyncState = '', visibleSyncProgress = null;
 function showSyncState(state) {
+  visibleSyncState = state;
+  if (!['syncing', 'checking'].includes(state)) visibleSyncProgress = null;
   const indicator = $('#sync-indicator');
   const labels = {local:'On device', pending:'Pending sync', syncing:'Syncing…', synced:'Synced', offline:'Offline · on device',
     waiting:'Will retry', conflict:'Review sync', auth:'Reconnect GitHub', paused:'Sync paused', checking:'Checking sync…'};
-  const label = labels[state];
+  const label = state === 'syncing' && visibleSyncProgress
+    ? `${visibleSyncProgress.phase === 'uploading' ? 'Saving' : 'Syncing'} ${visibleSyncProgress.completed}/${visibleSyncProgress.total}`
+    : labels[state];
   indicator.hidden = !label;
   indicator.dataset.state = state || '';
   if (indicator.textContent !== (label || '')) indicator.textContent = label || '';
 }
 window.addEventListener('inntake-sync-state', event => showSyncState(event.detail));
+window.addEventListener('inntake-sync-progress', event => {
+  const progress = event.detail;
+  if (!progress || !Number.isInteger(progress.completed) || !Number.isInteger(progress.total) ||
+      progress.total < 1 || progress.completed < 0 || progress.completed > progress.total) return;
+  visibleSyncProgress = {phase: progress.phase, completed: progress.completed, total: progress.total};
+  showSyncState(['syncing', 'checking'].includes(visibleSyncState) ? 'syncing' : visibleSyncState);
+});
 async function loadCatalog(manual = false) {
   if (loading || saving || captureSaving || iconSaving || organizing || draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') || pendingArchives.size || pendingImpacts.size) return false;
   loading = true;
@@ -3431,10 +3540,11 @@ async function requestPlaylistChange(action, playlist, collection) {
 }
 
 function playlistVideoCount(count) { return `${count} ${count === 1 ? 'video' : 'videos'}`; }
+function playlistPendingMessage(result) { return navigator.onLine === false ? 'Will resume when online.' : result?.retryAt > Date.now() ? 'Playlist paused. Will retry later.' : 'Importing playlist…'; }
 function playlistImportMessage(result, collection) {
-  if (result.queued) return 'Queued for your connected Mac.';
+  if (result.queued) return playlistPendingMessage(result);
   if (result.changed) return `Added ${playlistVideoCount(result.changed)}${collection ? ` to ${collection}` : ''}.`;
-  return result.total ? 'All feed videos are already saved here.' : 'YouTube’s feed has no videos to import.';
+  return result.total ? 'These videos are already saved here.' : 'This playlist has no available videos to import.';
 }
 
 function renderLinkedPlaylists(collection) {
@@ -3444,11 +3554,14 @@ function renderLinkedPlaylists(collection) {
   list.hidden = !items.length;
   for (const link of items) {
     const row = element('li');
+    row.dataset.playlistKey = JSON.stringify([link.id, link.collection]);
     const menu = element('details', 'collection-menu playlist-menu');
     const summary = element('summary');
     summary.setAttribute('aria-label', `${link.title}, ${playlistVideoCount(link.count)}`);
     summary.title = link.title;
-    summary.append(element('span', 'playlist-name', link.title), element('span', 'playlist-size', link.error ? 'Retry' : link.queued ? 'Queued' : link.count.toString()));
+    const pendingLabel = link.phase === 'paused' ? (navigator.onLine === false ? 'Offline' : 'Paused') :
+      link.completed ? `${link.completed}/${link.total ?? '…'}` : 'Importing';
+    summary.append(element('span', 'playlist-name', link.title), element('span', 'playlist-size', link.error ? 'Retry' : link.queued ? pendingLabel : link.count.toString()));
     const options = element('div', 'collection-menu-options');
     const original = sourceLink({url: 'https://www.youtube.com/playlist?list=' + link.id}, link.title);
     original.setAttribute('aria-label', `Open ${link.title} on YouTube`);
@@ -3466,7 +3579,7 @@ function renderLinkedPlaylists(collection) {
         try {
           const result = await requestPlaylistChange(action, link.id, collection);
           await loadCatalog(true);
-          successStatus(result.queued ? 'Queued for your connected Mac.' : action === 'unlink' ? 'Playlist unlinked. Videos kept.' : result.changed ? `Added ${playlistVideoCount(result.changed)}.` : 'Playlist is up to date.');
+          successStatus(result.queued ? playlistPendingMessage(result) : action === 'unlink' ? 'Playlist unlinked. Videos kept.' : result.changed ? `Added ${playlistVideoCount(result.changed)}.` : 'Playlist is up to date.');
         } catch (error) { actionStatus(error.message); }
         finally { refresh.disabled = unlink.disabled = false; }
       });
@@ -3501,9 +3614,28 @@ playlistLinkForm.addEventListener('submit', async event => {
     await loadCatalog(true);
     playlistLinkDialog.close();
     chooseCollection(collection);
-    successStatus(result.queued ? 'Queued for your connected Mac.' : `Playlist linked · ${playlistVideoCount(result.total)}.`);
+    successStatus(result.queued ? playlistPendingMessage(result) : `Playlist linked · ${playlistVideoCount(result.total)}.`);
   } catch (error) { status.textContent = error.message; }
   finally { playlistLinkSubmit.disabled = input.readOnly = false; }
+});
+
+window.addEventListener('inntake-playlist-progress', event => {
+  const detail = event.detail;
+  if (!detail || typeof detail.id !== 'string' || typeof detail.collection !== 'string') return;
+  const key = JSON.stringify([detail.id, detail.collection]);
+  const row = Array.from($('#linked-playlists').children).find(node => node.dataset.playlistKey === key);
+  const count = row?.querySelector('.playlist-size');
+  if (count && Number.isInteger(detail.completed)) count.textContent = `${detail.completed}/${detail.total ?? '…'}`;
+  if (detail.phase === 'reading') actionStatus(`Reading playlist · ${detail.completed || 0}${detail.total === null || detail.total === undefined ? '' : '/' + detail.total}`);
+  if (detail.phase === 'saving') actionStatus(`Adding ${playlistVideoCount(detail.total || 0)}…`);
+  if (detail.phase === 'paused') { actionStatus(detail.reason === 'offline' ? 'Playlist paused · offline.' : 'Playlist paused. Resume when ready.'); void loadCatalog(true); }
+  if (detail.phase === 'error') { actionStatus(detail.message || 'Could not read this playlist. Retry on this device.'); void loadCatalog(true); }
+  if (detail.phase === 'complete') {
+    const result = detail.result || {};
+    const unavailable = result.unavailableCount ? ` ${result.unavailableCount} unavailable skipped.` : '';
+    successStatus((result.changed ? `Added ${playlistVideoCount(result.changed)}.` : 'Playlist is up to date.') + unavailable);
+    void loadCatalog(true);
+  }
 });
 
 $('#copy-draft').addEventListener('click', async () => {

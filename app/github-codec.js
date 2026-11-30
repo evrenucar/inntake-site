@@ -16,6 +16,19 @@ const knownSettingsKeys = new Set([
 ]);
 const has = (value, key) => Object.hasOwn(value, key);
 
+// A resolved promise only yields to other microtasks, not to scrolling or paint.
+// Share one budget across a sync so a page of small files also gives input time.
+export function createSyncCheckpoint(budget = 8) {
+  let deadline = performance.now() + budget;
+  return async (force = false) => {
+    if (!force && performance.now() < deadline) return;
+    // A normal task also lets timers run; prioritized scheduler continuations
+    // can repeatedly jump ahead of them during a long initial import.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    deadline = performance.now() + budget;
+  };
+}
+
 function scalar(value) {
   try { return JSON.parse(value); } catch {}
   if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replaceAll("''", "'");
@@ -66,7 +79,42 @@ function base64(bytes) {
   return btoa(parts.join(''));
 }
 
-function itemFrom(path, files, archive) {
+async function base64Async(bytes, checkpoint) {
+  const parts = [];
+  // Multiples of three keep padding confined to the last chunk. In particular,
+  // a single large photo must not monopolize the thread until its file is done.
+  for (let i = 0; i < bytes.length; i += 49152) {
+    const end = Math.min(i + 49152, bytes.length), binary = [];
+    for (let j = i; j < end; j += 16384) binary.push(String.fromCharCode(...bytes.subarray(j, Math.min(j + 16384, end))));
+    parts.push(btoa(binary.join('')));
+    await checkpoint();
+  }
+  return parts.join('');
+}
+
+async function imageBytesAsync(content, checkpoint) {
+  const chunks = [];
+  let length = 0;
+  for (let start = 0; start < content.length; start += 65536) {
+    const binary = atob(content.slice(start, start + 65536)), bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    chunks.push(bytes); length += bytes.length;
+    await checkpoint();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
+
+function imageSource(item, files) {
+  const prefix = 'sources/' + item.id + '/image.';
+  const path = item.sourcePaths.find(p => p.startsWith(prefix) && /\.(jpe?g|png|webp|gif)$/i.test(p));
+  return !item.urls.length && path && files.has(path)
+    ? {path, type: path.slice(prefix.length).replace(/^jpg$/, 'jpeg'), bytes: files.get(path)} : null;
+}
+
+function itemFrom(path, files, archive, skipImage = false) {
   const {meta, body} = parse(files.get(path));
   if (entryPath.exec(path)?.[1] !== meta.id || typeof meta.title !== 'string' || !meta.title.trim()) throw new Error('Invalid Markdown entry at ' + path);
   if (archive) {
@@ -90,14 +138,11 @@ function itemFrom(path, files, archive) {
     category: meta.category ?? 'reference', impact: meta.impact ?? null, core: meta.core === true,
     archived: meta.status === 'archived', trashed: meta.trashed === true, body,
   };
-  const prefix = 'sources/' + meta.id + '/image.';
-  const pathToImage = sourcePaths.find(p => p.startsWith(prefix) && /\.(jpe?g|png|webp|gif)$/i.test(p));
-  if (!urls.length && pathToImage && files.has(pathToImage)) {
-    const type = pathToImage.slice(prefix.length).replace(/^jpg$/, 'jpeg');
-    item.image = 'data:image/' + type + ';base64,' + base64(files.get(pathToImage));
-  }
+  const image = !skipImage && imageSource(item, files);
+  if (image) item.image = 'data:image/' + image.type + ';base64,' + base64(image.bytes);
   if (meta.browser_capture_hash) item.captureHash = meta.browser_capture_hash;
   if (meta.youtube_author) item.youtubeAuthor = meta.youtube_author;
+  if (['manual', 'automatic', 'metadata'].includes(meta.browser_title_source)) item.titleSource = meta.browser_title_source;
   return {meta, item};
 }
 
@@ -129,14 +174,37 @@ function readSettings(files) {
   return {version: 1, parents: {}, icons: {}, appearance: {}, pinned: [], order: [], ...cleaned};
 }
 
-export function decodeWorkspace(files, archive = false) {
-  const settings = readSettings(files);
-  const items = [...files.keys()].filter(path => entryPath.test(path)).sort().map(path => itemFrom(path, files, archive).item);
+function workspace(settings, items) {
   const collections = [...new Set([...Object.keys(settings.parents), ...Object.values(settings.parents).filter(Boolean),
     ...Object.keys(settings.icons), ...Object.keys(settings.appearance), ...Object.keys(settings.collectionIds || {}), ...settings.order, ...settings.pinned,
     ...items.flatMap(item => item.collections)])];
   settings.parents = Object.assign(Object.create(null), Object.fromEntries(collections.map(name => [name, null])), settings.parents);
   return {version: 1, collections, settings, items};
+}
+
+export function decodeWorkspace(files, archive = false) {
+  const settings = readSettings(files);
+  const items = [...files.keys()].filter(path => entryPath.test(path)).sort().map(path => itemFrom(path, files, archive).item);
+  return workspace(settings, items);
+}
+
+export async function decodeWorkspaceAsync(files, {archive = false, checkpoint = createSyncCheckpoint(), imageCache, blobShas} = {}) {
+  const settings = readSettings(files), items = [];
+  for (const path of [...files.keys()].filter(path => entryPath.test(path)).sort()) {
+    const {item} = itemFrom(path, files, archive, true);
+    const image = imageSource(item, files);
+    if (image) {
+      const id = blobShas?.get(image.path), key = id && image.type + ':' + id;
+      item.image = key && imageCache?.get(key);
+      if (!item.image) {
+        item.image = 'data:image/' + image.type + ';base64,' + await base64Async(image.bytes, checkpoint);
+        if (key) imageCache?.set(key, item.image);
+      }
+    }
+    items.push(item);
+    await checkpoint();
+  }
+  return workspace(settings, items);
 }
 
 function equal(a, b) {
@@ -147,9 +215,8 @@ function equal(a, b) {
 }
 
 // Encode only edits. Untouched entries (including hand formatting) and assets keep their original Git blobs.
-export function encodeWorkspace(library, files) {
+function* encodeWorkspaceSteps(library, files, original) {
   const changes = new Map();
-  const original = decodeWorkspace(files);
   const previous = new Map(original.items.map(item => [item.id, item]));
   for (const item of library.items) {
     const path = 'entries/' + item.id + '.md';
@@ -183,15 +250,18 @@ export function encodeWorkspace(library, files) {
     if (!before && item.url && !meta.source_urls.length) meta.source_urls = [item.url];
     if (item.captureHash && before?.captureHash !== item.captureHash) { meta.browser_capture_hash = item.captureHash; changed = true; }
     if (item.youtubeAuthor && before?.youtubeAuthor !== item.youtubeAuthor) { meta.youtube_author = item.youtubeAuthor; changed = true; }
+    if (item.titleSource && before?.titleSource !== item.titleSource) { meta.browser_title_source = item.titleSource; changed = true; }
     if (item.image && item.image !== before?.image) {
       const image = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]+=*)$/.exec(item.image);
       if (!image) throw new Error('Invalid captured image.');
       const asset = 'sources/' + item.id + '/image.' + (image[1] === 'jpeg' ? 'jpg' : image[1]);
-      changes.set(asset, Uint8Array.from(atob(image[2]), c => c.charCodeAt(0)));
+      const bytes = yield {imageContent: image[2]};
+      changes.set(asset, bytes);
       meta.source_paths = [...new Set([...(meta.source_paths || []), asset])];
       changed = true;
     }
     if (changed) changes.set(path, serialize(meta, item.body));
+    yield;
   }
   const settings = readSettings(files);
   let changed = false;
@@ -226,4 +296,26 @@ export function encodeWorkspace(library, files) {
   }
   if (changed || !files.has('collections.json')) changes.set('collections.json', encoder.encode(JSON.stringify(settings, null, 2) + '\n'));
   return changes;
+}
+
+export function encodeWorkspace(library, files, original = decodeWorkspace(files)) {
+  const steps = encodeWorkspaceSteps(library, files, original);
+  let next = steps.next();
+  while (!next.done) {
+    const bytes = next.value ? Uint8Array.from(atob(next.value.imageContent), c => c.charCodeAt(0)) : undefined;
+    next = steps.next(bytes);
+  }
+  return next.value;
+}
+
+export async function encodeWorkspaceAsync(library, files, {original, checkpoint = createSyncCheckpoint()} = {}) {
+  original ??= await decodeWorkspaceAsync(files, {checkpoint});
+  const steps = encodeWorkspaceSteps(library, files, original);
+  let next = steps.next();
+  while (!next.done) {
+    const bytes = next.value ? await imageBytesAsync(next.value.imageContent, checkpoint) : undefined;
+    await checkpoint();
+    next = steps.next(bytes);
+  }
+  return next.value;
 }

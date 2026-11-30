@@ -3,16 +3,39 @@
 const oid = /^[a-f\d]{40}$/;
 const repoPattern = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
 const maxFile = 16 * 1024 * 1024;
+const maximumInlineFile = 64 * 1024;
+const maximumTreeBytes = 512 * 1024;
+const maximumTreeEntries = 200;
 const utf8 = new TextEncoder();
+const strictUtf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const dataPath = path => typeof path === 'string' && (path === 'collections.json' || /^entries\/[0-9a-f-]{36}\.md$/.test(path) ||
   (path.startsWith('sources/') && !/^sources\/migrations(?:\/|$)/i.test(path) && !/[\\\x00-\x1f]/.test(path) && path.split('/').every(part => part && !part.startsWith('.'))));
 const hash = value => { if (!oid.test(value)) throw Error('GitHub returned an invalid revision.'); return value; };
 const conflict = () => Object.assign(Error('GitHub changed during sync. Your edits are saved; checking again.'), {status: 409, code: 'remote_head_changed'});
-const decode = content => Uint8Array.from(atob(content.replace(/\s/g, '')), char => char.charCodeAt(0));
-function base64(bytes) {
-  let value = '';
-  for (let i = 0; i < bytes.length; i += 16384) value += String.fromCharCode(...bytes.subarray(i, i + 16384));
-  return btoa(value);
+async function decode(content, checkpoint) {
+  const input = content.replace(/\s/g, ''), chunks = [];
+  let length = 0;
+  for (let start = 0; start < input.length; start += 65536) {
+    const binary = atob(input.slice(start, start + 65536));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    chunks.push(bytes); length += bytes.length;
+    await checkpoint();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
+async function base64(bytes, checkpoint) {
+  const chunks = [];
+  for (let start = 0; start < bytes.length; start += 49152) {
+    const end = Math.min(start + 49152, bytes.length), binary = [];
+    for (let i = start; i < end; i += 16384) binary.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + 16384, end))));
+    chunks.push(btoa(binary.join('')));
+    await checkpoint();
+  }
+  return chunks.join('');
 }
 async function digest(bytes, algorithm = 'SHA-256') {
   return [...new Uint8Array(await crypto.subtle.digest(algorithm, bytes))].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -22,6 +45,14 @@ async function blobHash(bytes) {
   const data = new Uint8Array(prefix.length + bytes.length);
   data.set(prefix); data.set(bytes, prefix.length);
   return digest(data, 'SHA-1');
+}
+
+function inlineMetadata(path, bytes) {
+  if (bytes.length > maximumInlineFile || !(path === 'collections.json' || /^entries\/[0-9a-f-]{36}\.md$/.test(path))) return null;
+  try {
+    const content = strictUtf8.decode(bytes), encoded = utf8.encode(content);
+    return encoded.length === bytes.length && encoded.every((byte, i) => byte === bytes[i]) ? content : null;
+  } catch { return null; }
 }
 
 export function createDirectArchiveClient({broker, binding, store, network = globalThis.fetch?.bind(globalThis), clock = Date.now,
@@ -36,6 +67,12 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
   const repoUrl = 'https://api.github.com/repos/' + repo;
   const bindingKey = binding.ownerId + ':' + binding.bindingId + ':' + binding.repoId + ':' + repo + '#' + branch;
   let token = null, issuing = null, epoch, manifest, defaultBranch, generation = 0, lastMutation = -Infinity;
+  let yieldAt = performance.now() + 8;
+  async function yieldForInput() {
+    if (performance.now() < yieldAt) return;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    yieldAt = performance.now() + 8;
+  }
   function clearCredential() { generation++; token = null; manifest = null; }
   broker.onCredentialsChanged?.(clearCredential);
 
@@ -56,9 +93,24 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
     if (url.startsWith(repoUrl) && (epoch !== broker.credentialEpoch || token?.value !== secret)) {
       throw Object.assign(Error('Connection changed. Your edits are saved.'), {code: 'binding_changed', authRequired: true});
     }
-    return network(url, {method, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(20000), headers: {...headers(secret), ...(body === undefined ? {} : {'Content-Type': 'application/json'})},
-      ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+    const controller = new AbortController();
+    const abortOffline = () => controller.abort();
+    const abortHidden = () => { if (globalThis.document?.hidden) controller.abort(); };
+    const timer = setTimeout(() => controller.abort(), 20000);
+    globalThis.window?.addEventListener?.('offline', abortOffline);
+    globalThis.document?.addEventListener?.('visibilitychange', abortHidden);
+    try {
+      return await network(url, {method, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+        signal: controller.signal, headers: {...headers(secret), ...(body === undefined ? {} : {'Content-Type': 'application/json'})},
+        ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+    } catch (error) {
+      checkOnline();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      globalThis.window?.removeEventListener?.('offline', abortOffline);
+      globalThis.document?.removeEventListener?.('visibilitychange', abortHidden);
+    }
   }
   function denied(response) {
     const limited = response.status === 429 || response.headers?.has?.('retry-after') || response.headers?.get?.('x-ratelimit-remaining') === '0';
@@ -143,30 +195,68 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
     }
     return manifest = {head: current, tree, blobShas};
   }
+  async function verifyTree(tree, expected) {
+    const listing = await request('/git/trees/' + tree + '?recursive=1');
+    if (listing.sha !== tree || listing.truncated !== false || !Array.isArray(listing.tree)) throw Error('GitHub returned an incomplete or different upload tree. Your library is unchanged.');
+    const seen = new Set(), files = new Set();
+    for (const entry of listing.tree) {
+      if (typeof entry.path !== 'string' || seen.has(entry.path)) throw Error('GitHub returned a duplicate or invalid upload path. Your library is unchanged.');
+      seen.add(entry.path);
+      if (entry.type === 'tree') {
+        if (entry.mode !== '040000' || !oid.test(entry.sha) || !(entry.path === 'entries' || entry.path === 'sources' ||
+            entry.path.startsWith('sources/') && dataPath(entry.path))) throw Error('GitHub returned an unexpected upload directory. Your library is unchanged.');
+        continue;
+      }
+      if (entry.type !== 'blob' || entry.mode !== '100644' || !dataPath(entry.path) || !expected.has(entry.path) ||
+          expected.get(entry.path) !== entry.sha || entry.size > maxFile) throw Error('GitHub returned different uploaded file checksums. Your library is unchanged.');
+      files.add(entry.path);
+      await yieldForInput();
+    }
+    if (files.size !== expected.size) throw Error('GitHub returned an incomplete upload tree. Your library is unchanged.');
+  }
 
   return {
     setReport(callback) { report = callback; },
     clearCredential,
     async pullArchive({ifHeadNot, knownBlobs = {}, limit = 25} = {}) {
+      if (!manifest) report?.('Checking GitHub…', {phase: 'checking', completed: 0, total: 0});
       const remote = await readManifest();
       if (ifHeadNot && remote.head === ifHeadNot) return {unchanged: true, head: remote.head, tree: remote.tree};
       const missing = Object.entries(remote.blobShas).filter(([path, id]) => knownBlobs[path] !== id);
       const selected = missing.slice(0, Math.max(1, Math.min(25, limit)));
       const files = new Array(selected.length);
+      const total = Object.keys(remote.blobShas).length;
+      let completed = total - missing.length, lastReport = -Infinity;
+      const progress = force => {
+        if (!force && clock() - lastReport < 150) return;
+        lastReport = clock();
+        report?.('Downloading library · ' + completed + '/' + total, {phase: 'downloading', completed, total});
+      };
+      progress(true);
       let next = 0, failure;
       await Promise.all(Array.from({length: Math.min(4, selected.length)}, async () => {
         while (next < selected.length && !failure) {
           const index = next++, [path, id] = selected[index];
           try {
-            const blob = await request('/git/blobs/' + id);
-            if (blob.sha !== id || blob.encoding !== 'base64' || typeof blob.content !== 'string' || blob.size > maxFile || blob.content.length > maxFile * 1.5) throw Error('GitHub returned an unreadable or oversized file.');
-            const bytes = decode(blob.content);
-            if (bytes.length !== blob.size || bytes.length > maxFile || await blobHash(bytes) !== id) throw Error('Git blob verification failed for ' + path);
-            files[index] = {path, encoding: 'base64', content: blob.content, sha256: await digest(bytes)};
+            let bytes = await store.readValue('blobs', id);
+            if (!bytes) {
+              const blob = await request('/git/blobs/' + id);
+              if (blob.sha !== id || blob.encoding !== 'base64' || typeof blob.content !== 'string' || blob.size > maxFile || blob.content.length > maxFile * 1.5) throw Error('GitHub returned an unreadable or oversized file.');
+              bytes = await decode(blob.content, yieldForInput);
+              if (bytes.length !== blob.size || bytes.length > maxFile || await blobHash(bytes) !== id) throw Error('Git blob verification failed for ' + path);
+              // A failed page must not discard already verified downloads. The
+              // visible library is still committed only after the whole snapshot.
+              await store.writeValues('blobs', [[id, bytes]]);
+            }
+            // This adapter runs in the same browser as its consumer. Keep the
+            // verified bytes instead of encoding and decoding every image again.
+            files[index] = {path, bytes, sha256: await digest(bytes), persisted: true};
+            completed++; progress(false);
           } catch (error) { failure = error; }
         }
       }));
       if (failure) throw failure;
+      progress(true);
       return {...remote, files, partial: missing.length > files.length};
     },
     async pushArchive({expectedHead, changes = [], deletions = [], message = 'Sync Inntake library'}) {
@@ -175,11 +265,11 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       const records = [];
       const seen = new Set();
       for (const record of changes) {
-        if (!dataPath(record.path) || seen.has(record.path) || typeof record.content !== 'string') throw Error('Refused an invalid library file.');
+        if (!dataPath(record.path) || seen.has(record.path) || !(record.bytes instanceof Uint8Array) && typeof record.content !== 'string') throw Error('Refused an invalid library file.');
         seen.add(record.path);
-        const bytes = record.encoding === 'utf-8' ? utf8.encode(record.content) : record.encoding === 'base64' ? decode(record.content) : null;
+        const bytes = record.bytes instanceof Uint8Array ? record.bytes : record.encoding === 'utf-8' ? utf8.encode(record.content) : record.encoding === 'base64' ? await decode(record.content, yieldForInput) : null;
         if (!bytes || bytes.length > maxFile || await digest(bytes) !== record.sha256) throw Error('File checksum verification failed for ' + record.path);
-        records.push({path: record.path, bytes, id: await blobHash(bytes)});
+        records.push({path: record.path, bytes, id: await blobHash(bytes), content: inlineMetadata(record.path, bytes)});
       }
       for (const path of deletions) {
         if (!/^entries\/[0-9a-f-]{36}\.md$/.test(path) || seen.has(path)) throw Error('Refused an invalid library deletion.');
@@ -196,7 +286,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         } catch (error) { if (error.status !== 409) throw error; empty = true; }
         if (empty) {
           const seed = await request('/contents/collections.json', 'PUT', {
-            message: 'Initialize Inntake library', content: base64(utf8.encode('{"version":1,"parents":{}}\n')),
+            message: 'Initialize Inntake library', content: await base64(utf8.encode('{"version":1,"parents":{}}\n'), yieldForInput),
           }, null);
           expectedHead = branch === defaultBranch ? hash(seed.commit?.sha) : null;
           manifest = null;
@@ -206,23 +296,57 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       }
       let checkpoint = await store.readValue('state', 'directUpload');
       if (checkpoint?.binding !== bindingKey) checkpoint = {binding: bindingKey, blobs: {}};
-      const tree = [];
-      let completed = 0;
-      for (const {path, bytes, id} of records) {
-        if (current.blobShas[path] !== id && checkpoint.blobs[id] !== true) {
-          const result = await request('/git/blobs', 'POST', {encoding: 'base64', content: base64(bytes)}, expectedHead);
+      const tree = [], expected = new Map(Object.entries(current.blobShas)), staged = new Set();
+      let lastReport = -Infinity;
+      const progress = force => {
+        if (!force && clock() - lastReport < 150) return;
+        lastReport = clock();
+        report?.('Uploading library · ' + staged.size + '/' + records.length, {phase: 'uploading', completed: staged.size, total: records.length});
+      };
+      progress(true);
+      for (const {path, bytes, id, content} of records) {
+        expected.set(path, id);
+        const alreadyStored = current.blobShas[path] === id || checkpoint.blobs[id] === true;
+        if (!alreadyStored && content !== null) {
+          // GitHub creates these tiny UTF-8 blobs as part of a bounded tree
+          // request. Large/binary/source files retain resumable blob uploads.
+          tree.push({path, mode: '100644', type: 'blob', content});
+          continue;
+        }
+        if (!alreadyStored) {
+          const result = await request('/git/blobs', 'POST', {encoding: 'base64', content: await base64(bytes, yieldForInput)}, expectedHead);
           if (hash(result.sha) !== id) throw Error('GitHub returned a different file checksum.');
           checkpoint.blobs[id] = true;
           await store.writeValues('state', [['directUpload', checkpoint]]);
         }
         tree.push({path, mode: '100644', type: 'blob', sha: id});
-        if (++completed % 20 === 0) report?.('Saving library files · ' + completed + '/' + records.length);
+        staged.add(path); progress(false);
       }
-      for (const path of deletions) tree.push({path, mode: '100644', type: 'blob', sha: null});
+      for (const path of deletions) { tree.push({path, mode: '100644', type: 'blob', sha: null}); expected.delete(path); }
       if (await head() !== expectedHead) throw conflict();
-      const updated = await request('/git/trees', 'POST', {...(current.tree ? {base_tree: current.tree} : {}), tree}, expectedHead);
-      const commit = await request('/git/commits', 'POST', {message, tree: hash(updated.sha), parents: current.head ? [current.head] : []}, expectedHead);
+      let uploadedTree = current.tree, chunk = [], chunkBytes = 128;
+      async function uploadChunk() {
+        if (!chunk.length) return;
+        const updated = await request('/git/trees', 'POST', {...(uploadedTree ? {base_tree: uploadedTree} : {}), tree: chunk}, expectedHead);
+        uploadedTree = hash(updated.sha);
+        for (const entry of chunk) if (Object.hasOwn(entry, 'content')) staged.add(entry.path);
+        progress(true);
+        chunk = []; chunkBytes = 128;
+      }
+      for (const entry of tree) {
+        const size = utf8.encode(JSON.stringify(entry)).length + 1;
+        if (size + 128 > maximumTreeBytes) throw Error('A library upload path exceeds the request limit. Your edits are saved.');
+        if (chunk.length >= maximumTreeEntries || chunkBytes + size > maximumTreeBytes) await uploadChunk();
+        chunk.push(entry); chunkBytes += size;
+        await yieldForInput();
+      }
+      await uploadChunk();
+      report?.('Verifying uploaded library…', {phase: 'committing', completed: records.length, total: records.length});
+      await verifyTree(uploadedTree, expected);
+      if (await head() !== expectedHead) throw conflict();
+      const commit = await request('/git/commits', 'POST', {message, tree: uploadedTree, parents: current.head ? [current.head] : []}, expectedHead);
       const committed = hash(commit.sha);
+      if (await head() !== expectedHead) throw conflict();
       if (expectedHead) await request(writeRefPath, 'PATCH', {sha: committed, force: false}, expectedHead);
       else await request('/git/refs', 'POST', {ref: 'refs/heads/' + branch, sha: committed}, expectedHead);
       manifest = null;

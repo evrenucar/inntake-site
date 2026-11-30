@@ -402,6 +402,11 @@ export function mountGitHubConnect(container, {
     if (statusEl) statusEl.textContent = text;
   }
 
+  function reportProgress(message, progress) {
+    setStatusMessage(message);
+    if (progress) window.dispatchEvent(new CustomEvent('inntake-sync-progress', {detail: progress}));
+  }
+
   function effectiveShareCollectionId() {
     return serviceStatus?.onboarding?.intent?.shareCollectionId || pendingShareId || null;
   }
@@ -531,7 +536,7 @@ export function mountGitHubConnect(container, {
       missing = 0;
       const phase = {checking: 'Checking GitHub…', downloading: 'Downloading library', uploading: 'Uploading library', committing: 'Finishing sync…'}[job.phase];
       const progress = job.total > 0 && Number.isInteger(job.completed) ? ` · ${job.completed}/${job.total}` : '';
-      setStatusMessage(phase ? phase + progress : 'Syncing…');
+      reportProgress(phase ? phase + progress : 'Syncing…', {phase: job.phase, completed: job.completed || 0, total: job.total || 0});
       job = null;
       await pause(document.hidden ? 8000 : 2500);
     }
@@ -564,9 +569,10 @@ export function mountGitHubConnect(container, {
     const startingGeneration = editGeneration;
     busy = true;
     transferring = true;
-    if (mode === 'canonical') issue = '';
+    issue = '';
     dispatchSyncState();
     setStatusMessage('Syncing…');
+    window.dispatchEvent(new CustomEvent('inntake-sync-progress', {detail: {phase: 'checking', completed: 0, total: 0}}));
     render();
     try {
       let result;
@@ -612,7 +618,7 @@ export function mountGitHubConnect(container, {
         binding,
         resolutions,
         automatic: !manual,
-        report: msg => setStatusMessage(msg),
+        report: reportProgress,
       });
       if (result?.conflicts) {
         conflicts = result.conflicts;
@@ -644,10 +650,15 @@ export function mountGitHubConnect(container, {
       );
       return result;
     } catch (err) {
-      if (mode === 'canonical' && !navigator.onLine) {
+      if (!navigator.onLine) {
         issue = 'offline';
         setStatusMessage('Offline · changes saved on this device');
-        return;
+        return {pending: true};
+      }
+      if (err.code === 'background_pause') {
+        issue = 'paused';
+        setStatusMessage('Sync paused · changes saved on this device');
+        return {pending: true};
       }
       if (err.authRequired) {
         issue = 'auth';
@@ -668,6 +679,7 @@ export function mountGitHubConnect(container, {
       busy = false;
       transferring = false;
       dispatchSyncState();
+      window.dispatchEvent(new CustomEvent('inntake-sync-progress', {detail: {phase: 'idle', completed: 0, total: 0}}));
       render();
     }
   }

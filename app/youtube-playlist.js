@@ -1,0 +1,360 @@
+// Device-side playlist data operations. Transport must prove a complete
+// inventory before calling applyPlaylistSnapshot; a feed or player window is
+// not automatically a complete playlist.
+import {isYouTubePlaceholder, youtubeVideoId} from './link-metadata.js';
+
+const playlistPattern = /^[A-Za-z0-9_-]{2,150}$/;
+const videoPattern = /^[A-Za-z0-9_-]{11}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const hosts = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be']);
+const actions = new Set(['import', 'link', 'refresh', 'unlink']);
+const text = (value, max = 200) => typeof value === 'string'
+  ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '';
+
+export function playlistId(value) {
+  let id = String(value ?? '').trim();
+  if (!playlistPattern.test(id)) {
+    let url;
+    try { url = new URL(id); } catch {}
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        !hosts.has(url.host.toLowerCase()) || url.searchParams.getAll('list').length !== 1) {
+      throw Error('Enter a YouTube playlist URL or ID.');
+    }
+    id = url.searchParams.get('list');
+  }
+  if (!playlistPattern.test(id) || ['WL', 'HL', 'LL'].includes(id)) throw Error('Choose a regular public YouTube playlist.');
+  return id;
+}
+
+export function validatePlaylistRequest(data, input) {
+  if (!data || !Array.isArray(data.items) || !Array.isArray(data.collections) || !data.settings ||
+      !actions.has(input?.action) || typeof input.collection !== 'string' || input.collection !== input.collection.trim() ||
+      input.collection.length > 100 || (input.collection && !data.collections.includes(input.collection)) ||
+      (!input.collection && ['link', 'refresh'].includes(input.action))) throw Error('Choose a valid collection.');
+  return {action: input.action, collection: input.collection, id: playlistId(input.playlist)};
+}
+
+export function validatePlaylistSnapshot(snapshot, expectedId) {
+  const id = playlistId(expectedId);
+  if (!snapshot || snapshot.id !== id || snapshot.complete !== true || !Array.isArray(snapshot.videos) ||
+      snapshot.videos.length > 10000) throw Error('The complete playlist could not be verified. No videos were imported.');
+  const title = text(snapshot.title);
+  if (!title) throw Error('YouTube did not return a playlist title.');
+  const seen = new Set(), videos = [];
+  for (const row of snapshot.videos) {
+    if (!row || !videoPattern.test(row.video_id) || !text(row.title)) throw Error('YouTube returned an invalid playlist item.');
+    if (seen.has(row.video_id)) continue;
+    seen.add(row.video_id);
+    videos.push({video_id: row.video_id, title: text(row.title), author: text(row.author)});
+  }
+  return {id, title, complete: true, videos,
+    unavailableCount: Number.isInteger(snapshot.unavailableCount) && snapshot.unavailableCount >= 0 ? snapshot.unavailableCount : 0};
+}
+
+// Standard UUIDv5 URL namespace, not a device identifier. Calculate these before
+// taking the library lock so two devices can name the same newly imported video
+// consistently without network calls or an account identifier.
+export async function preparePlaylistItemIds(videoIds, {digest = (bytes) => crypto.subtle.digest('SHA-1', bytes)} = {}) {
+  const namespace = Uint8Array.from('6ba7b8119dad11d180b400c04fd430c8'.match(/../g), pair => parseInt(pair, 16));
+  const ids = Object.create(null), encoder = new TextEncoder();
+  for (const video of new Set(videoIds)) {
+    if (!videoPattern.test(video)) throw Error('YouTube returned an invalid video identifier.');
+    const name = encoder.encode('https://www.youtube.com/watch?v=' + video), input = new Uint8Array(namespace.length + name.length);
+    input.set(namespace); input.set(name, namespace.length);
+    const hash = new Uint8Array(await digest(input)).slice(0, 16);
+    if (hash.length !== 16) throw Error('Could not create a playlist item identifier.');
+    hash[6] = (hash[6] & 15) | 80; hash[8] = (hash[8] & 63) | 128;
+    const hex = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+    ids[video] = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+  }
+  return ids;
+}
+
+function nextUuid(factory, used) {
+  const id = factory();
+  if (typeof id !== 'string' || !uuidPattern.test(id) || used?.has(id)) throw Error('Could not create a playlist item identifier.');
+  used?.add(id);
+  return id;
+}
+
+function removeAcknowledgedRequests(requests, input, key) {
+  if (!key) return requests;
+  return requests.filter(row => !(row.key === key && row.id === input.id && row.collection === input.collection && row.action === input.action));
+}
+
+// The caller must hold its normal library write lock. Stage changed rows first,
+// so invalid snapshots/identifiers cannot leave a partially applied import.
+// Fetching the inventory and metadata must happen before acquiring that lock.
+function* applyPlaylistSnapshotSteps(data, input, snapshot, {
+  now = () => new Date().toISOString(), uuid = () => crypto.randomUUID(), itemIds, legacyRequestKey,
+} = {}) {
+  const request = validatePlaylistRequest(data, input), {action, id, collection} = request;
+  const links = data.settings.youtubePlaylists || [], requests = data.settings.youtubeRequests || [];
+  if (!Array.isArray(links) || !Array.isArray(requests)) throw Error('The saved playlist settings are invalid.');
+  const matches = row => row.id === id && row.collection === collection;
+  const linked = links.find(matches);
+  if (action === 'unlink') {
+    const nextLinks = links.filter(row => !matches(row));
+    // Unlink is an explicit cancellation of any pending intent for this link.
+    const nextRequests = requests.filter(row => !matches(row));
+    const settingsChanged = nextLinks.length !== links.length || nextRequests.length !== requests.length;
+    if (settingsChanged) {
+      data.settings.youtubePlaylists = nextLinks;
+      data.settings.youtubeRequests = nextRequests;
+    }
+    return {total: 0, changed: 0, created: 0, filed: 0, updatedTitles: 0, settingsChanged};
+  }
+  if (action === 'refresh' && !linked) throw Error('This playlist is no longer linked.');
+  if (linked && (!Array.isArray(linked.video_ids) || linked.video_ids.some(video => !videoPattern.test(video)))) {
+    throw Error('The saved playlist link is invalid.');
+  }
+  const checked = validatePlaylistSnapshot(snapshot, id), timestamp = now();
+  if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) throw Error('Could not date the playlist import.');
+  const nextItems = data.items.slice(), usedIds = new Set(data.items.map(item => item.id)), byVideo = new Map();
+  for (let index = 0; index < nextItems.length; index++) {
+    const item = nextItems[index], video = !item.trashed && youtubeVideoId(item.url);
+    if (!video) continue;
+    const before = byVideo.get(video);
+    // Prefer a saved item already in the target, then an active item. Do not
+    // restore or rewrite a trashed card when importing its video again.
+    if (before === undefined || (collection && item.collections?.includes(collection) && !nextItems[before].collections?.includes(collection)) ||
+        (nextItems[before].archived && !item.archived && !(collection && nextItems[before].collections?.includes(collection)))) byVideo.set(video, index);
+  }
+  let created = 0, filed = 0, updatedTitles = 0;
+  for (const video of checked.videos) {
+    yield;
+    const index = byVideo.get(video.video_id);
+    if (index !== undefined) {
+      const current = nextItems[index];
+      const memberships = current.collections || (current.collection ? [current.collection] : []);
+      const addMembership = collection && !memberships.includes(collection);
+      const replaceTitle = isYouTubePlaceholder(current) && !isYouTubePlaceholder({url: current.url, title: video.title});
+      if (!addMembership && !replaceTitle) continue;
+      const item = {...current};
+      if (addMembership) {
+        item.collections = [...memberships, collection];
+        item.collection = item.collections[0] || '';
+        filed++;
+      }
+      if (replaceTitle) {
+        item.title = video.title; item.titleSource = 'metadata';
+        if (video.author) item.youtubeAuthor = video.author;
+        updatedTitles++;
+      }
+      item.updatedAt = timestamp;
+      item.revision = nextUuid(uuid);
+      nextItems[index] = item;
+      continue;
+    }
+    const url = 'https://www.youtube.com/watch?v=' + video.video_id;
+    const itemId = itemIds?.[video.video_id];
+    // Refreshing a linked playlist must respect an explicit trash action. The
+    // generated identity cannot be reused for a second live copy or resurrected.
+    if (usedIds.has(itemId) && nextItems.some(item => item.id === itemId && item.trashed && youtubeVideoId(item.url) === video.video_id)) continue;
+    if (!uuidPattern.test(itemId) || usedIds.has(itemId)) throw Error('Prepare playlist item identifiers before importing.');
+    usedIds.add(itemId);
+    const item = {
+      id: itemId, url, title: video.title,
+      titleSource: isYouTubePlaceholder({url, title: video.title}) ? 'automatic' : 'metadata',
+      collections: collection ? [collection] : [], collection,
+      createdAt: timestamp, updatedAt: timestamp, revision: nextUuid(uuid),
+      body: `# ${video.title}\n\n## Sources and provenance\n<${url}>\nSaved from <https://www.youtube.com/playlist?list=${id}>.\n`,
+      note: '', category: '', impact: null, core: false, archived: false, trashed: false,
+    };
+    if (video.author) item.youtubeAuthor = video.author;
+    byVideo.set(video.video_id, nextItems.length); nextItems.push(item); created++;
+  }
+  let nextLinks = links, linkChanged = false;
+  if (action !== 'import') {
+    const videoIds = [...new Set([...(linked?.video_ids || []), ...checked.videos.map(video => video.video_id)])];
+    const nextLink = {id, collection, title: checked.title, video_ids: videoIds, executor: 'device'};
+    linkChanged = !linked || linked.executor !== 'device' || linked.title !== nextLink.title || linked.video_ids.length !== videoIds.length ||
+      linked.video_ids.some((video, index) => video !== videoIds[index]);
+    if (linkChanged) nextLinks = linked ? links.map(row => row === linked ? nextLink : row) : [...links, nextLink];
+  }
+  const nextRequests = removeAcknowledgedRequests(requests, request, legacyRequestKey);
+  const settingsChanged = linkChanged || nextRequests.length !== requests.length;
+  yield;
+  if (created || filed || updatedTitles) data.items = nextItems;
+  if (settingsChanged) {
+    data.settings.youtubePlaylists = nextLinks;
+    data.settings.youtubeRequests = nextRequests;
+  }
+  return {total: action === 'import' ? checked.videos.length : nextLinks.find(matches).video_ids.length,
+    changed: created + filed, created, filed, updatedTitles, settingsChanged, unavailableCount: checked.unavailableCount};
+}
+
+export function applyPlaylistSnapshot(data, input, snapshot, options = {}) {
+  const steps = applyPlaylistSnapshotSteps(data, input, snapshot, options); let next;
+  do { next = steps.next(); } while (!next.done);
+  return next.value;
+}
+
+export async function applyPlaylistSnapshotAsync(data, input, snapshot, options = {}) {
+  const steps = applyPlaylistSnapshotSteps(data, input, snapshot, options); let next, deadline = performance.now() + 8;
+  do {
+    if (options.signal?.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
+    next = steps.next();
+    if (!next.done && performance.now() >= deadline) { await new Promise(resolve => setTimeout(resolve, 0)); deadline = performance.now() + 8; }
+  } while (!next.done);
+  return next.value;
+}
+
+// Planning is pure. The owner must persist these device jobs and removal of
+// their legacy shared intents in ONE storage transaction before starting work.
+// Unknown rows remain untouched so a failed migration never drops user intent.
+export function planLegacyPlaylistMigration(requests = [], deviceJobs = []) {
+  if (!Array.isArray(requests) || !Array.isArray(deviceJobs)) throw Error('The saved playlist requests are invalid.');
+  const jobs = deviceJobs.map(job => ({...job})), remainingRequests = [], acknowledgedKeys = [];
+  for (const row of requests) {
+    const valid = row && typeof row.key === 'string' && uuidPattern.test(row.key) &&
+      playlistPattern.test(row.id) && !['WL', 'HL', 'LL'].includes(row.id) && ['import', 'link', 'refresh'].includes(row.action) &&
+      typeof row.collection === 'string' && row.collection === row.collection.trim() && row.collection.length <= 100 &&
+      (row.collection || row.action === 'import');
+    if (!valid) { remainingRequests.push(row); continue; }
+    if (!jobs.some(job => job.legacyKey === row.key)) {
+      jobs.push({key: row.key, legacyKey: row.key, id: row.id, action: row.action, collection: row.collection, status: 'pending'});
+    }
+    acknowledgedKeys.push(row.key);
+  }
+  return {jobs, remainingRequests, acknowledgedKeys};
+}
+
+const cursorPattern = /^[A-Za-z0-9_.~%+/=-]{1,4096}$/;
+const versionPattern = /^\d[\d.]{1,62}\d$/;
+const maxSourceBytes = 3 * 1024 * 1024;
+
+export function appendPlaylistPage(checkpoint, page, {maxPages = 64, maxItems = 6000} = {}) {
+  const previous = checkpoint || {id: page.id, title: page.title, total: page.total, clientVersion: page.clientVersion,
+    videos: [], unavailableCount: 0, seenTokens: [], pages: 0, nextToken: null};
+  if (page.id !== previous.id || (previous.total !== null && page.total !== null && page.total !== previous.total)) throw Error('The playlist changed during retrieval. Try again.');
+  if (previous.pages >= maxPages) throw Error('This playlist exceeds the on-device import page limit.');
+  if (page.nextToken && previous.seenTokens.includes(page.nextToken)) throw Error('YouTube repeated a playlist page. No partial playlist was imported.');
+  const videos = [...previous.videos, ...page.videos];
+  let lastPosition = previous.lastPosition ?? null;
+  for (const row of page.videos) {
+    if (row.position === undefined || row.position === null) continue;
+    if (!Number.isSafeInteger(row.position) || row.position < 0 || lastPosition !== null && row.position <= lastPosition) throw Error('The playlist order changed during retrieval. Try again.');
+    lastPosition = row.position;
+  }
+  if (videos.length > maxItems) throw Error('This playlist exceeds the on-device import size limit.');
+  if (page.nextToken && !page.videos.length) throw Error('YouTube returned an empty continuation page.');
+  const total = previous.total ?? page.total;
+  const unavailableCount = (previous.unavailableCount || 0) + (page.unavailableCount || 0);
+  if (!page.nextToken && (page.complete !== true || total !== null && videos.length + unavailableCount !== total)) throw Error('YouTube returned an incomplete playlist. No partial playlist was imported.');
+  return {...previous, title: previous.title || page.title, total, clientVersion: previous.clientVersion || page.clientVersion,
+    videos, unavailableCount, lastPosition, pages: previous.pages + 1, nextToken: page.nextToken,
+    seenTokens: page.nextToken ? [...previous.seenTokens, page.nextToken] : previous.seenTokens, complete: !page.nextToken};
+}
+
+function requestError(message, status, code, retryAfter = 0) {
+  const error = new Error(message); Object.assign(error, {status, code, retryAfter}); return error;
+}
+
+async function boundedText(response, maximum = maxSourceBytes) {
+  if (!response.body?.getReader) {
+    const raw = await response.text();
+    if (new TextEncoder().encode(raw).length > maximum) throw Error('YouTube returned an oversized playlist page.');
+    return raw;
+  }
+  const reader = response.body.getReader(), chunks = []; let size = 0;
+  while (true) {
+    const {done, value} = await reader.read(); if (done) break;
+    size += value.byteLength;
+    if (size > maximum) { await reader.cancel(); throw Error('YouTube returned an oversized playlist page.'); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size); let offset = 0;
+  for (const part of chunks) { bytes.set(part, offset); offset += part.byteLength; }
+  return new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+}
+
+function childSignal(parent, timeoutMs) {
+  const controller = new AbortController(), abort = () => controller.abort(parent?.reason);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (parent?.aborted) abort(); else parent?.addEventListener('abort', abort, {once: true});
+  return {signal: controller.signal, dispose() { clearTimeout(timer); parent?.removeEventListener('abort', abort); }};
+}
+
+// The optional same-origin relay fetches public source bytes only. This client
+// parses every page on the device; no GitHub identity or library payload is sent.
+export function createPublicPlaylistClient({
+  fetch: network = globalThis.fetch?.bind(globalThis), base = typeof location === 'undefined' ? 'http://127.0.0.1/' : location.href,
+  parse, timeoutMs = 15000, now = Date.now, maxPages = 64, maxItems = 6000,
+} = {}) {
+  if (typeof network !== 'function') throw Error('A playlist network client is required.');
+  const origin = new URL(base).origin;
+  let csrf = null, opening;
+  const parser = parse || (async (raw, {format, id}) => {
+    const module = await import('./youtube-playlist-parser.js');
+    return format === 'html' ? module.parseInitialPlaylistPage(raw, id) : module.parseContinuationPlaylistPage(raw, id);
+  });
+  async function session(signal, force = false) {
+    if (csrf && !force) return csrf;
+    if (opening && !force) return opening;
+    const work = (async () => {
+      const request = childSignal(signal, timeoutMs);
+      try {
+        const response = await network(new URL('/api/auth/session', origin), {cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+          referrerPolicy: 'no-referrer', signal: request.signal, headers: {Accept: 'application/json'}});
+        const raw = await boundedText(response, 100000); let value;
+        try { value = JSON.parse(raw); } catch {}
+        if (!response.ok || typeof value?.csrfToken !== 'string' || value.csrfToken.length > 300) throw requestError('Could not initialize public playlist access. Try again.', response.status, 'playlist_session');
+        csrf = value.csrfToken; return csrf;
+      } catch (error) {
+        if (request.signal.aborted && !signal?.aborted) throw requestError('The public playlist request timed out. Retry on this device.', 504, 'playlist_fetch_timeout');
+        throw error;
+      } finally { request.dispose(); }
+    })();
+    opening = work;
+    try { return await work; } finally { if (opening === work) opening = null; }
+  }
+  async function page(body, {signal, retried = false} = {}) {
+    const token = await session(signal), request = childSignal(signal, timeoutMs);
+    try {
+      const response = await network(new URL('/api/youtube/public', origin), {method: 'POST', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+        referrerPolicy: 'no-referrer', signal: request.signal, headers: {'Content-Type': 'application/json', Accept: 'text/plain', 'X-CSRF-Token': token}, body: JSON.stringify(body)});
+      const raw = await boundedText(response);
+      if (!response.ok) {
+        let value; try { value = JSON.parse(raw); } catch {}
+        if (response.status === 403 && value?.code === 'csrf_failed' && !retried) {
+          await session(signal, true); return page(body, {signal, retried: true});
+        }
+        const seconds = Number(response.headers.get('Retry-After'));
+        throw requestError(value?.error || 'Could not retrieve the public playlist. Try again.', response.status, value?.code || 'playlist_fetch',
+          Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : response.status === 429 ? 60000 : 0);
+      }
+      const format = response.headers.get('X-Inntake-Playlist-Format'), expected = body.continuation ? 'json' : 'html';
+      if (format !== expected) throw Error('The playlist service returned an unexpected source format.');
+      return parser(raw, {format, id: body.playlistId});
+    } catch (error) {
+      if (request.signal.aborted && !signal?.aborted) throw requestError('The public playlist request timed out. Retry on this device.', 504, 'playlist_fetch_timeout');
+      throw error;
+    } finally { request.dispose(); }
+  }
+  return {
+    async read(playlist, {checkpoint = null, signal, report = () => {}, persist = async () => {}} = {}) {
+      const id = playlistId(playlist);
+      if (id.length < 10) throw Error('Choose a regular public YouTube playlist.');
+      if (checkpoint && (checkpoint.id !== id || !Array.isArray(checkpoint.videos) || !Array.isArray(checkpoint.seenTokens) || !Number.isInteger(checkpoint.pages) ||
+          checkpoint.pages < 1 || checkpoint.pages > maxPages || checkpoint.videos.length > maxItems ||
+          (checkpoint.nextToken && (!cursorPattern.test(checkpoint.nextToken) || !versionPattern.test(checkpoint.clientVersion))))) throw Error('The saved playlist checkpoint is invalid. Retry the import.');
+      let current = checkpoint;
+      // Provider continuation cursors are short-lived. Restarting an old device
+      // checkpoint is safe because no partial inventory has been published.
+      if (current?.savedAt && now() - current.savedAt > 15 * 60 * 1000) current = null;
+      while (!current?.complete) {
+        if (signal?.aborted) throw new DOMException('Playlist request paused.', 'AbortError');
+        const body = current?.nextToken ? {playlistId: id, continuation: current.nextToken, clientVersion: current.clientVersion} : {playlistId: id};
+        report({phase: 'reading', completed: current?.videos.length || 0, total: current?.total ?? null, pages: current?.pages || 0});
+        const parsed = await page(body, {signal});
+        current = appendPlaylistPage(current, {...parsed, nextToken: parsed.continuation}, {maxPages, maxItems});
+        current.savedAt = now();
+        await persist(current);
+        report({phase: 'reading', completed: current.videos.length, total: current.total, pages: current.pages});
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      return validatePlaylistSnapshot(current, id);
+    },
+  };
+}

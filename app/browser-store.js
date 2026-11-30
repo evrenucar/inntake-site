@@ -50,6 +50,48 @@ export async function writeValues(store, entries, blobs) {
   });
 }
 
+const thumbnailIndex = 'thumbnail-cache-index-v1';
+const thumbnailKey = /^thumbnail:v1:[a-f0-9]{40}$/;
+const thumbnailBudget = 32 * 1024 * 1024;
+
+// Derived previews are disposable. Keep their LRU completely separate from
+// canonical records/blobs, and update the index and evictions atomically.
+async function updateThumbnail(key, record) {
+  if (!thumbnailKey.test(key)) throw Error('Invalid thumbnail cache key.');
+  const database = await db();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction('state', 'readwrite'), state = tx.objectStore('state');
+    const request = state.get(thumbnailIndex);
+    request.onsuccess = () => {
+      const index = {...request.result}, now = Date.now();
+      if (record) {
+        if (!(record.bytes instanceof Uint8Array) || record.bytes.byteLength > thumbnailBudget) return;
+        state.put(record, key);
+        index[key] = {size: record.bytes.byteLength, used: now};
+      } else if (index[key] && now - index[key].used >= 60000) index[key] = {...index[key], used: now};
+      else return;
+      const entries = Object.entries(index).filter(([name]) => thumbnailKey.test(name)).sort((a, b) => b[1].used - a[1].used);
+      let size = 0;
+      for (let i = 0; i < entries.length; i++) {
+        const [name, metadata] = entries[i];
+        size += metadata.size;
+        if (i >= 128 || size > thumbnailBudget) { state.delete(name); delete index[name]; }
+      }
+      state.put(index, thumbnailIndex);
+    };
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || Error('Could not save thumbnail cache.'));
+  });
+}
+
+export async function readThumbnail(key) {
+  if (!thumbnailKey.test(key)) return null;
+  const record = await readValue('state', key);
+  if (record) void updateThumbnail(key).catch(() => {});
+  return record;
+}
+export const writeThumbnail = (key, record) => updateThumbnail(key, record);
+
 export async function libraryView() {
   const view = {
     raw: null, changed: false,
