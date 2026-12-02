@@ -110,7 +110,9 @@
     .attached-note { max-height: 180px; overflow: auto; }
     .note-label { display: block; color: var(--muted); font-size: 11px; margin-bottom: 4px; }
     .card { cursor: pointer; }
-    .card-title { border: 0; padding: 0; background: transparent; text-align: left; font: inherit; line-height: inherit; width: 100%; }
+    .card-title { border: 0; padding: 0; background: transparent; text-align: left; font: inherit; line-height: inherit; width: 100%; touch-action: manipulation; }
+    .card :is(.card-title, .summary, .attached-note, .note-label, .source-label, .core-badge, .tag, .category-label, .category-name) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    .card :is(input, textarea, [contenteditable]) { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
     .card-title:hover { color: #fff; text-decoration: underline; }
     .card-media { position: relative; margin-bottom: 16px; min-height: 150px; background: #151515; border-radius: 7px; overflow: hidden; }
     .card .card-media .photo { margin: 0; border-radius: 0; }
@@ -355,6 +357,7 @@
     #collection-all .collection-chip { display: flex; align-items: center; width: 100%; border: 0; background: transparent; padding: 10px 7px; text-align: left; font-size: 14px; }
     .collection-row > .collection-menu { width: 22px; }
     .collection-row { cursor: grab; touch-action: pan-y; }
+    .collection-row .collection-chip { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
     body.dragging-collection { user-select: none; cursor: grabbing; }
     :is(.card,.collection-row).drag-source { opacity: .38; }
     .collection-row.folder-inside { outline: 2px solid var(--accent); background: #ffffff0c; }
@@ -1048,9 +1051,9 @@ body.compact-navigation .ambient div { width: 120vw; }
     <header class="library-header">
       <div class="page-heading"><nav id="collection-breadcrumbs" aria-label="Collection path"></nav><h1 id="view-title">All items</h1><p id="count-line"><span id="count" role="status">Loading…</span><span id="sync-indicator" role="status" hidden></span></p></div>
       <div class="capture-desk">
-      <div class="header-actions"><input id="search" type="search" placeholder="Search or paste a link…" aria-label="Search references or paste a link" autocomplete="off"><div id="current-collection-menu"></div></div>
+      <div class="header-actions"><input id="search" type="search" placeholder="Search or add text or a link…" aria-label="Search references, or enter text or a link to save" autocomplete="off"><div id="current-collection-menu"></div></div>
         <label class="desk-destination">Collection <select id="collection-filter" aria-label="Browse and save to collection"><option value="">All items</option></select></label>
-      <div class="capture-actions"><div class="capture-buttons" role="group" aria-label="Save items"><button id="trash-back" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m7 7-7-7 7-7"/></svg>Back</button><button id="capture-paste" title="Save the link or image on your clipboard" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 6h3V3h6v3h3v12H4z M8 6h4 M8 11h5 M8 14h4"/></svg>Paste &amp; save</button><button id="capture-open" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 10h14 M10 3v14"/></svg>Add</button></div><ul id="linked-playlists" aria-label="Linked playlists" hidden></ul></div>
+      <div class="capture-actions"><div class="capture-buttons" role="group" aria-label="Save items"><button id="trash-back" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m7 7-7-7 7-7"/></svg>Back</button><button id="capture-paste" title="Save entered text, or text, a link or an image from your clipboard" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 6h3V3h6v3h3v12H4z M8 6h4 M8 11h5 M8 14h4"/></svg>Paste &amp; save</button><button id="capture-open" title="Save entered text or a link" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 10h14 M10 3v14"/></svg>Add</button></div><ul id="linked-playlists" aria-label="Linked playlists" hidden></ul></div>
 
       </div>
     </header>

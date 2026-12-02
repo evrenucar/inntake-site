@@ -103,7 +103,7 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
       data.settings.youtubePlaylists = nextLinks;
       data.settings.youtubeRequests = nextRequests;
     }
-    return {total: 0, changed: 0, created: 0, filed: 0, updatedTitles: 0, settingsChanged};
+    return {total: 0, changed: 0, created: 0, filed: 0, restored: 0, updatedTitles: 0, settingsChanged};
   }
   if (action === 'refresh' && !linked) throw Error('This playlist is no longer linked.');
   if (linked && (!Array.isArray(linked.video_ids) || linked.video_ids.some(video => !videoPattern.test(video)))) {
@@ -112,26 +112,32 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
   const checked = validatePlaylistSnapshot(snapshot, id), timestamp = now();
   if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) throw Error('Could not date the playlist import.');
   const nextItems = data.items.slice(), usedIds = new Set(data.items.map(item => item.id)), byVideo = new Map();
+  const membershipsFor = item => item.collections || (item.collection ? [item.collection] : []);
+  // Reuse a visible card before restoring an existing hidden copy. Within the
+  // same visibility state, prefer the card already filed in the target.
+  const priority = item => (item.trashed ? 0 : item.archived ? 2 : 4) + (collection && membershipsFor(item).includes(collection) ? 1 : 0);
   for (let index = 0; index < nextItems.length; index++) {
-    const item = nextItems[index], video = !item.trashed && youtubeVideoId(item.url);
+    const item = nextItems[index], video = youtubeVideoId(item.url);
     if (!video) continue;
     const before = byVideo.get(video);
-    // Prefer a saved item already in the target, then an active item. Do not
-    // restore or rewrite a trashed card when importing its video again.
-    if (before === undefined || (collection && item.collections?.includes(collection) && !nextItems[before].collections?.includes(collection)) ||
-        (nextItems[before].archived && !item.archived && !(collection && nextItems[before].collections?.includes(collection)))) byVideo.set(video, index);
+    if (before === undefined || priority(item) > priority(nextItems[before])) byVideo.set(video, index);
   }
-  let created = 0, filed = 0, updatedTitles = 0;
+  let changed = 0, created = 0, filed = 0, restored = 0, updatedTitles = 0;
   for (const video of checked.videos) {
     yield;
     const index = byVideo.get(video.video_id);
     if (index !== undefined) {
       const current = nextItems[index];
-      const memberships = current.collections || (current.collection ? [current.collection] : []);
+      // Refresh is routine upkeep. Only a new explicit save/link expresses
+      // intent to restore a previously trashed or archived video.
+      if (action === 'refresh' && current.trashed) continue;
+      const restore = action !== 'refresh' && (current.trashed || current.archived);
+      const memberships = membershipsFor(current);
       const addMembership = collection && !memberships.includes(collection);
       const replaceTitle = isYouTubePlaceholder(current) && !isYouTubePlaceholder({url: current.url, title: video.title});
-      if (!addMembership && !replaceTitle) continue;
+      if (!restore && !addMembership && !replaceTitle) continue;
       const item = {...current};
+      if (restore) { item.trashed = false; item.archived = false; restored++; }
       if (addMembership) {
         item.collections = [...memberships, collection];
         item.collection = item.collections[0] || '';
@@ -144,6 +150,8 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
         if (video.author) item.youtubeAuthor = video.author;
         updatedTitles++;
       }
+      // Adding membership and restoring the same card materializes one video.
+      if (restore || addMembership) changed++;
       item.updatedAt = timestamp;
       item.revision = nextUuid(uuid);
       nextItems[index] = item;
@@ -151,9 +159,6 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
     }
     const url = 'https://www.youtube.com/watch?v=' + video.video_id;
     const itemId = itemIds?.[video.video_id];
-    // Refreshing a linked playlist must respect an explicit trash action. The
-    // generated identity cannot be reused for a second live copy or resurrected.
-    if (usedIds.has(itemId) && nextItems.some(item => item.id === itemId && item.trashed && youtubeVideoId(item.url) === video.video_id)) continue;
     if (!uuidPattern.test(itemId) || usedIds.has(itemId)) throw Error('Prepare playlist item identifiers before importing.');
     usedIds.add(itemId);
     const item = {
@@ -165,7 +170,7 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
       note: '', category: '', impact: null, core: false, archived: false, trashed: false,
     };
     if (video.author) item.youtubeAuthor = video.author;
-    byVideo.set(video.video_id, nextItems.length); nextItems.push(item); created++;
+    byVideo.set(video.video_id, nextItems.length); nextItems.push(item); created++; changed++;
   }
   let nextLinks = links, linkChanged = false;
   if (action !== 'import') {
@@ -178,13 +183,13 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
   const nextRequests = removeAcknowledgedRequests(requests, request, legacyRequestKey);
   const settingsChanged = linkChanged || nextRequests.length !== requests.length;
   yield;
-  if (created || filed || updatedTitles) data.items = nextItems;
+  if (changed || updatedTitles) data.items = nextItems;
   if (settingsChanged) {
     data.settings.youtubePlaylists = nextLinks;
     data.settings.youtubeRequests = nextRequests;
   }
   return {total: action === 'import' ? checked.videos.length : nextLinks.find(matches).video_ids.length,
-    changed: created + filed, created, filed, updatedTitles, settingsChanged, availableCount: checked.videos.length, unavailableCount: checked.unavailableCount};
+    changed, created, filed, restored, updatedTitles, settingsChanged, availableCount: checked.videos.length, unavailableCount: checked.unavailableCount};
 }
 
 export function applyPlaylistSnapshot(data, input, snapshot, options = {}) {

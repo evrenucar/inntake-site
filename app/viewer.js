@@ -98,6 +98,16 @@ const empty = $('#empty');
 const editor = $('#editor');
 const fields = Object.fromEntries(['category', 'collections', 'body', 'core'].map(key => [key, $(`#edit-${key}`)]));
 let sources = [];
+// Keep references held by card actions current when the catalog returns new objects.
+function replaceSources(next) {
+  const previous = new Map(sources.map(source => [source.id, source]));
+  sources = next.map(source => {
+    const existing = previous.get(source.id);
+    if (!existing || existing === source) return source;
+    for (const key of Object.keys(existing)) if (!(key in source)) delete existing[key];
+    return Object.assign(existing, source);
+  });
+}
 let annotations = {};
 let collectionIds = {};
 let currentSharedRepositories = {};
@@ -288,7 +298,7 @@ function impactControl(source) {
       if (!response.ok) throw new Error(result.error || 'Could not save impact.');
       if (result.item.impact !== impact) throw new Error('Restart the library launcher to enable impact scores, then refresh.');
       annotations[source.id] = result.item;
-      if (result.source) sources = sources.map(value => value.id === source.id ? result.source : value);
+      if (result.source) replaceSources(sources.map(value => value.id === source.id ? result.source : value));
       pendingImpacts.delete(source.id);
       render();
       successStatus(`Impact saved: ${impact === null ? 'NA' : impact}.`);
@@ -334,7 +344,7 @@ function archiveButton(source) {
       if (!response.ok) throw new Error(result.error || 'Could not update this item.');
       if (result.item.archived !== !archived) throw new Error('Restart the library launcher to enable archiving, then refresh this page.');
       annotations[source.id] = result.item;
-      if (result.source) sources = sources.map(value => value.id === source.id ? result.source : value);
+      if (result.source) replaceSources(sources.map(value => value.id === source.id ? result.source : value));
       pendingArchives.delete(source.id);
       updateFilters();
       render();
@@ -469,8 +479,17 @@ function collectionCount(name) {
   return sources.filter(source => matchesArchive(source) && itemCollections(source).some(member => inCollection(member, name))).length;
 }
 function renderCollectionChecks(names) {
-  const box = $('#edit-collections'); box.replaceChildren();
-  for (const name of [...new Set([...sortedCollections(), ...names])]) {
+  const box = $('#edit-collections');
+  const choices = [...new Set([...sortedCollections(), ...names])];
+  const key = JSON.stringify([choices.map(name => [name, collectionPath(name), collectionIcons[name], paletteFor(name)]), iconLibraryLoaded]);
+  if (box._choicesKey === key) {
+    for (const input of box.querySelectorAll('input')) input.checked = names.includes(input.value);
+    updateEditorCollections(names);
+    return;
+  }
+  box._choicesKey = key;
+  box.replaceChildren();
+  for (const name of choices) {
     const label = element('label', 'check');
     const check = element('input'); check.type = 'checkbox'; check.value = name; check.checked = names.includes(name);
     check.addEventListener('change', () => updateEditorCollections(checkedCollections()));
@@ -480,8 +499,13 @@ function renderCollectionChecks(names) {
 }
 function updateEditorCollections(names) {
   const value = $('#edit-collection-value');
-  value.textContent = names.length ? names.join(', ') : 'All items';
-  if (names.length) value.prepend(collectionIconNode(names[0]));
+  const label = names.length ? names.join(', ') : 'All items';
+  const key = JSON.stringify([names, collectionIcons[names[0]], names.length ? paletteFor(names[0]) : null, iconLibraryLoaded]);
+  if (value.dataset.memberships !== key) {
+    value.textContent = label;
+    if (names.length) value.prepend(collectionIconNode(names[0]));
+    value.dataset.memberships = key;
+  }
   value.title = names.map(name => collectionPath(name).join(' / ')).join(', ');
 }
 function checkedCollections() {
@@ -783,6 +807,94 @@ function liftDragPreview(node, name, visual, grip) {
     }
   };
 }
+// A swipe belongs to the browser. A stationary hold can lift an item before
+// its first move, when touchmove can still cancel native panning on iOS.
+function createTouchDragController() {
+  let gesture = null;
+  const cancel = () => {
+    const held = gesture;
+    gesture = null;
+    if (!held) return;
+    clearTimeout(held.timer);
+    if (held.active) held.callbacks.cancel();
+    if (cancelCurrentDrag === cancel) cancelCurrentDrag = null;
+  };
+  const point = (touch, event) => ({clientX: touch.clientX, clientY: touch.clientY,
+    pointerType: 'touch', pointerId: `touch:${touch.identifier}`, altKey: Boolean(event.altKey)});
+  document.addEventListener('touchstart', event => {
+    if (gesture && event.touches.length !== 1) cancel();
+  }, {capture: true, passive: true});
+  document.addEventListener('touchmove', event => {
+    const held = gesture;
+    if (!held) return;
+    const touch = [...event.touches].find(value => value.identifier === held.id);
+    if (event.touches.length !== 1 || !touch || !event.cancelable || !held.node.isConnected) {
+      cancel();
+      return;
+    }
+    if (!held.active) {
+      // Tiny finger jitter can precede a hold. Never cancel native scrolling
+      // until the hold has lifted; a swipe or browser scroll disarms it.
+      held.point = point(touch, event);
+      if (Math.hypot(touch.clientX - held.x, touch.clientY - held.y) > 6) cancel();
+      return;
+    }
+    event.preventDefault();
+    held.callbacks.move(point(touch, event));
+  }, {capture: true, passive: false});
+  document.addEventListener('touchend', event => {
+    const held = gesture;
+    if (!held) return;
+    const touch = [...event.changedTouches].find(value => value.identifier === held.id);
+    if (!touch) {
+      if (![...event.touches].some(value => value.identifier === held.id)) cancel();
+      return;
+    }
+    if (!held.node.isConnected || event.touches.length) { cancel(); return; }
+    gesture = null;
+    clearTimeout(held.timer);
+    if (cancelCurrentDrag === cancel) cancelCurrentDrag = null;
+    if (held.active) {
+      if (event.cancelable) event.preventDefault();
+      held.callbacks.drop(point(touch, event));
+    }
+  }, {capture: true, passive: false});
+  document.addEventListener('touchcancel', cancel, {capture: true, passive: true});
+  document.addEventListener('pointercancel', event => {
+    if (event.pointerType === 'touch' && gesture && !gesture.active) cancel();
+  }, {capture: true, passive: true});
+  document.addEventListener('scroll', () => { if (gesture && !gesture.active) cancel(); }, {capture: true, passive: true});
+  for (const type of ['selectstart', 'contextmenu']) document.addEventListener(type, event => {
+    if (gesture?.node.contains(event.target) && gesture.callbacks.canStart(event.target)) event.preventDefault();
+  }, {capture: true});
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
+  window.addEventListener('blur', cancel);
+  return {
+    get active() { return Boolean(gesture?.active); },
+    bind(node, callbacks) {
+      node.addEventListener('touchstart', event => {
+        if (event.touches.length !== 1 || !callbacks.canStart(event.target)) return;
+        cancelCurrentDrag?.();
+        const touch = event.touches[0];
+        const held = {node, callbacks, id: touch.identifier, active: false, timer: 0,
+          x: touch.clientX, y: touch.clientY, point: point(touch, event)};
+        gesture = held;
+        cancelCurrentDrag = cancel;
+        held.timer = setTimeout(() => {
+          if (gesture !== held) return;
+          if (!node.isConnected || document.hidden || callbacks.lift(held.point) === false) { cancel(); return; }
+          held.active = true;
+          cancelCurrentDrag = cancel;
+        }, 360);
+      }, {passive: true});
+    }
+  };
+}
+let touchDragController = null;
+function setupTouchDrag(node, callbacks) {
+  (touchDragController ||= createTouchDragController()).bind(node, callbacks);
+}
+let updateDragNavigation = () => {};
 function setupCardDrag(card, source) {
   let start = null, target = null;
   let preview = null, lastPoint = null, scrollFrame = 0;
@@ -800,6 +912,7 @@ function setupCardDrag(card, source) {
     const before = scroller.scrollTop;
     if (delta) scroller.scrollTop += delta;
     if (before !== scroller.scrollTop) {
+      updateDragNavigation(lastPoint);
       updateTarget(lastPoint);
       scrollFrame = requestAnimationFrame(scrollWhileHeld);
     }
@@ -809,13 +922,47 @@ function setupCardDrag(card, source) {
     document.body.classList.remove('dragging-card');
     document.querySelectorAll('.drop-target').forEach(node => node.classList.remove('drop-target'));
     preview?.close(); preview = null; $('#remove-drop').hidden = true;
-    if (start?.capture.hasPointerCapture(start.pointerId)) start.capture.releasePointerCapture(start.pointerId);
+    if (start?.capture?.hasPointerCapture(start.pointerId)) start.capture.releasePointerCapture(start.pointerId);
     start = target = null; draggingItem = null;
     cancelCurrentDrag = null;
+    updateDragNavigation(null);
   };
+  function lift() {
+    const latest = sources.find(value => value.id === source.id);
+    if (!latest) return false;
+    draggingItem = latest.id; document.body.classList.add('dragging-card');
+    preview = liftDragPreview(card, latest.title || card.querySelector('.card-title')?.textContent || 'Untitled', card.querySelector('.card-media img:not([hidden])'), start);
+  }
+  function move(event) {
+    if (!preview && lift() === false) return;
+    $('#remove-drop').hidden = !$('#collection-filter').value;
+    lastPoint = event;
+    updateDragNavigation(event);
+    updateTarget(event);
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(scrollWhileHeld);
+  }
+  async function drop(event) {
+    const wasDragging = draggingItem === source.id;
+    const destination = wasDragging ? targetAt(event) : null;
+    const latest = sources.find(value => value.id === source.id);
+    const patch = latest && destination ? (destination.dataset.dropRemove ? removeFromViewPatch(latest) : movePatch(latest, destination.dataset.dropCollection, event.altKey)) : null;
+    clear();
+    if (patch) await changeItem(latest, patch);
+  }
+  const canStart = target => !target.closest('a, input, textarea, select, iframe, audio, video, summary, details, [contenteditable], [role="textbox"]')
+    && (!target.closest('button') || target.closest('.drag-handle, .card-title'));
+  setupTouchDrag(card, {
+    canStart: target => canStart(target) && !target.closest('.drag-handle'),
+    lift(event) {
+      start = {x: event.clientX, y: event.clientY};
+      if (lift() === false) { clear(); return false; }
+      move(event);
+    },
+    move, drop, cancel: clear
+  });
   card.addEventListener('dragstart', event => event.preventDefault());
   card.addEventListener('pointerdown', event => {
-    if (!event.isPrimary || event.button !== 0 || event.target.closest('a, input, textarea, select, iframe, summary, details') || (event.target.closest('button') && !event.target.closest('.drag-handle, .card-title'))) return;
+    if (!event.isPrimary || event.button !== 0 || !canStart(event.target)) return;
     if (event.pointerType === 'touch' && !event.target.closest('.drag-handle')) return;
     const capture = event.target.closest('button') || card;
     start = {x: event.clientX, y: event.clientY, pointerId: event.pointerId, capture};
@@ -825,22 +972,12 @@ function setupCardDrag(card, source) {
   card.addEventListener('pointermove', event => {
     if (!start || event.pointerId !== start.pointerId) return;
     if (!draggingItem && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return;
-    if (!preview) {
-      draggingItem = source.id; document.body.classList.add('dragging-card');
-      preview = liftDragPreview(card, source.title || card.querySelector('.card-title')?.textContent || 'Untitled', card.querySelector('.card-media img:not([hidden])'), start);
-    }
-    $('#remove-drop').hidden = !$('#collection-filter').value;
-    lastPoint = event; updateTarget(event);
-    if (!scrollFrame) scrollFrame = requestAnimationFrame(scrollWhileHeld);
+    move(event);
     event.preventDefault();
   });
   card.addEventListener('pointerup', async event => {
     if (!start || event.pointerId !== start.pointerId) return;
-    const wasDragging = draggingItem === source.id;
-    const destination = wasDragging ? targetAt(event) : null;
-    const patch = destination ? (destination.dataset.dropRemove ? removeFromViewPatch(source) : movePatch(source, destination.dataset.dropCollection, event.altKey)) : null;
-    clear();
-    if (patch) await changeItem(source, patch);
+    await drop(event);
   });
   for (const type of ['pointercancel', 'lostpointercapture']) card.addEventListener(type, event => {
     if (start?.pointerId === event.pointerId) clear();
@@ -1131,12 +1268,13 @@ function setupCollectionDrag(row, name) {
     return {row: target, name: targetName, position: ratio < .25 ? 'before' : ratio > .75 ? 'after' : 'inside'};
   }
   function clear() {
-    if (start?.capture.hasPointerCapture(start.id)) start.capture.releasePointerCapture(start.id);
+    if (start?.capture?.hasPointerCapture(start.id)) start.capture.releasePointerCapture(start.id);
     start = null; draggingCollection = null; lastPoint = null;
     cancelAnimationFrame(scrollFrame); scrollFrame = null;
     preview?.close(); preview = null; document.body.classList.remove('dragging-collection');
     document.querySelectorAll('.folder-before, .folder-after, .folder-inside').forEach(node => node.classList.remove('folder-before', 'folder-after', 'folder-inside'));
     destination = null; cancelCurrentDrag = null;
+    updateDragNavigation(null);
   }
   function updateTarget(event) {
     document.querySelectorAll('.folder-before, .folder-after, .folder-inside').forEach(node => node.classList.remove('folder-before', 'folder-after', 'folder-inside'));
@@ -1148,13 +1286,40 @@ function setupCollectionDrag(row, name) {
     const p = lastPoint, scroller = navigationScrollerAt(p), bounds = scroller?.getBoundingClientRect();
     if (scroller && p.clientX >= bounds.left && p.clientX <= bounds.right && p.clientY >= bounds.top && p.clientY <= bounds.bottom) {
       const delta = p.clientY < bounds.top + 28 ? -7 : p.clientY > bounds.bottom - 28 ? 7 : 0;
-      if (delta) { scroller.scrollTop += delta; updateTarget(p); }
+      if (delta) { scroller.scrollTop += delta; updateDragNavigation(p); updateTarget(p); }
     }
     scrollFrame = requestAnimationFrame(autoscroll);
   }
+  function lift() {
+    draggingCollection = name; document.body.classList.add('dragging-collection');
+    preview = liftDragPreview(row, name, row.querySelector('.collection-icon'), start);
+    document.querySelectorAll('.collection-menu[open]').forEach(menu => menu.open = false);
+    scrollFrame = requestAnimationFrame(autoscroll);
+  }
+  function move(event) {
+    if (!preview) lift();
+    lastPoint = event;
+    updateDragNavigation(event);
+    updateTarget(event);
+  }
+  async function drop(event) {
+    const wasDragging = draggingCollection === name, destination = wasDragging ? targetAt(event) : null;
+    clear();
+    if (destination) await moveCollection(name, destination.name, destination.position);
+  }
+  const canStart = target => !organizing && !target.closest('.collection-menu, .collection-toggle, a, input, textarea, select, iframe, audio, video, summary, details, [contenteditable], [role="textbox"]');
+  setupTouchDrag(row, {
+    canStart: target => canStart(target) && !target.closest('.collection-icon'),
+    lift(event) {
+      if (organizing) return false;
+      start = {x: event.clientX, y: event.clientY};
+      lift(); move(event);
+    },
+    move, drop, cancel: clear
+  });
   row.addEventListener('dragstart', event => event.preventDefault());
   row.addEventListener('pointerdown', event => {
-    if (!event.isPrimary || event.button !== 0 || organizing || event.target.closest('.collection-menu, .collection-toggle')) return;
+    if (!event.isPrimary || event.button !== 0 || !canStart(event.target)) return;
     if (event.pointerType === 'touch' && !event.target.closest('.collection-icon')) return;
     const capture = event.target.closest('.collection-chip') || row;
     start = {x: event.clientX, y: event.clientY, id: event.pointerId, capture};
@@ -1163,19 +1328,11 @@ function setupCollectionDrag(row, name) {
   row.addEventListener('pointermove', event => {
     if (!start || event.pointerId !== start.id) return;
     if (!draggingCollection && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 8) return;
-    if (!draggingCollection) {
-      draggingCollection = name; document.body.classList.add('dragging-collection');
-      preview = liftDragPreview(row, name, row.querySelector('.collection-icon'), start);
-      document.querySelectorAll('.collection-menu[open]').forEach(menu => menu.open = false);
-      scrollFrame = requestAnimationFrame(autoscroll);
-    }
-    lastPoint = {clientX: event.clientX, clientY: event.clientY}; updateTarget(event); event.preventDefault();
+    move(event); event.preventDefault();
   });
   row.addEventListener('pointerup', async event => {
     if (!start || event.pointerId !== start.id) return;
-    const wasDragging = draggingCollection === name, drop = wasDragging ? targetAt(event) : null;
-    clear();
-    if (drop) await moveCollection(name, drop.name, drop.position);
+    await drop(event);
   });
   row.addEventListener('click', event => {
     if (row.dataset.skipClick) { event.preventDefault(); event.stopImmediatePropagation(); }
@@ -1270,10 +1427,25 @@ function scheduleTitleFit() {
 }
 document.fonts?.addEventListener('loadingdone', scheduleTitleFit);
 
+let drawnTreeKey = null;
 function drawTreeContext() {
   loadCollapsedCollections();
   const selected = $('#collection-filter').value;
   const tree = $('#collection-tree');
+  const key = JSON.stringify([selected, $('#archive-filter').value, collectionNames(), collectionParents,
+    pinnedCollections, collectionOrder, collectionAppearance, collectionIcons, iconLibraryLoaded,
+    [...collapsedCollections], trashReturn, browserSharingAvailable]);
+  if (key === drawnTreeKey) {
+    // Counts change independently of the collection tree, menus and scroll positions.
+    for (const button of document.querySelectorAll('#collection-tree [data-collection], #collection-all [data-collection]')) {
+      const count = button.querySelector('.collection-count');
+      const value = String(button.dataset.collection ? collectionCount(button.dataset.collection) : sources.filter(matchesArchive).length);
+      if (count && count.textContent !== value) count.textContent = value;
+    }
+    renderLinkedPlaylists($('#archive-filter').value === 'trash' ? '' : selected);
+    return;
+  }
+  drawnTreeKey = key;
   rememberNavigationScroll();
   const focusedName = tree.contains(document.activeElement) ? document.activeElement.dataset.collection ?? null : null;
   const focusedBranch = tree.contains(document.activeElement) ? document.activeElement.dataset.branch ?? null : null;
@@ -1387,7 +1559,7 @@ async function changeItem(source, patch) {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not update this item.');
     annotations[source.id] = result.item;
-    sources = sources.map(s => s.id === source.id ? result.source : s);
+    replaceSources(sources.map(s => s.id === source.id ? result.source : s));
     if (editing?.id === source.id && result.item.trashed) await closeEditor();
     else if (editing?.id === source.id) {
       editing = result.source; editorRevision = result.item.revision;
@@ -1608,6 +1780,7 @@ $('#icon-custom').addEventListener('input', () => { pickerIcon = $('#icon-custom
 $('#icon-reset').addEventListener('click', () => { pickerIcon = null; $('#icon-custom').value = ''; refreshIconPreview(); });
 function renderSharedRepositories(repositories) {
   const nav = $('#shared-collections');
+  nav._repositoriesKey = JSON.stringify([repositories, collectionIds]);
   nav.replaceChildren();
   const here = browserLocalViewer && new URL(location.href).searchParams.get('library')?.toLowerCase();
   if (here) {
@@ -1651,8 +1824,7 @@ let requestedCollection = browserLocalViewer && new URLSearchParams(location.sea
   ? new URLSearchParams(location.search).get('collection') : null;
 function updateFilters() {
   const nav = $('#categories');
-  nav.replaceChildren();
-  for (const [key, label] of [['', 'All'], ...categories]) {
+  if (!nav.childElementCount) for (const [key, label] of [['', 'All'], ...categories]) {
     const button = element('button');
     button.append(element('span', '', label), element('span', 'category-count'));
     button.dataset.category = key;
@@ -1672,12 +1844,15 @@ function updateFilters() {
     previous = requestedCollection;
     requestedCollection = null;
   }
-  select.replaceChildren(element('option', '', 'All items'));
-  select.firstChild.value = '';
-  for (const name of collections) {
-    const option = element('option', '', collectionPath(name).join(' / ') + ' (' + collectionCount(name) + ')');
+  const choices = ['', ...collections];
+  const existing = new Map([...select.children].map(option => [option.value, option]));
+  for (const option of [...select.children]) if (!choices.includes(option.value)) option.remove();
+  for (const [index, name] of choices.entries()) {
+    const option = existing.get(name) || element('option');
     option.value = name;
-    select.append(option);
+    const label = name ? collectionPath(name).join(' / ') + ' (' + collectionCount(name) + ')' : 'All items';
+    if (option.textContent !== label) option.textContent = label;
+    if (select.children[index] !== option) select.insertBefore(option, select.children[index] || null);
   }
   select.value = collections.includes(previous) ? previous : '';
   drawCollectionShortcuts();
@@ -1871,6 +2046,7 @@ function clearPlayer() {
   activeVideo.exitViewport(false);
   activeVideo.media.replaceChildren();
   activeVideo.card.style.gridColumnEnd = '';
+  activeVideo.card._renderKey = null;
   activeVideo = null;
 }
 
@@ -2022,26 +2198,40 @@ function updateCardText(card, source) {
   const projected = entryProjection(source);
   const heading = card.querySelector('h2');
   const title = card.querySelector('.card-title');
-  if (title) title.textContent = projected.title || source.linkPreview?.title || '';
-  else if (heading) heading.textContent = projected.title || '';
+  const label = projected.title || source.linkPreview?.title || '';
+  if (title && title.textContent !== label) title.textContent = label;
+  else if (!title && heading && heading.textContent !== label) heading.textContent = label;
   if (!heading || itemData(source).trashed) return;
   let anchor = heading;
   const summaryText = projected.excerpt?.trim() || '';
   const notesText = projected.notes?.trim() || '';
   let summary = card.querySelector(':scope > .summary');
   if (summaryText && summaryText !== notesText) {
-    summary ||= element('p', 'summary'); summary.textContent = summaryText;
+    summary ||= element('p', 'summary');
+    if (summary.textContent !== summaryText) summary.textContent = summaryText;
     if (anchor.nextSibling !== summary) anchor.after(summary);
     anchor = summary;
   } else summary?.remove();
   let notes = card.querySelector(':scope > .attached-note');
   if (notesText && notesText !== summaryText) {
     notes ||= element('p', 'attached-note compact-note');
-    notes.replaceChildren(element('span', 'note-label', 'Your notes'), document.createTextNode(notesText));
+    if (notes.dataset.noteText !== notesText) {
+      notes.replaceChildren(element('span', 'note-label', 'Your notes'), document.createTextNode(notesText));
+      notes.dataset.noteText = notesText;
+    }
     if (anchor.nextSibling !== notes) anchor.after(notes);
   } else notes?.remove();
   const drag = card.querySelector('.drag-handle');
   if (drag) drag.setAttribute('aria-label', `Drag ${projected.title}`);
+  const actions = card.querySelector('.card-actions-menu > summary');
+  if (actions) actions.setAttribute('aria-label', `Actions for ${label}`);
+  const play = card.querySelector('.media-play');
+  if (play) { const start = videoStart(source.url); play.setAttribute('aria-label', `Play ${label}${start ? ' from ' + timeLabel(start) : ''}`); }
+  const image = card.querySelector('.photo');
+  if (image) image.alt = youtubeVideoId(source.url) ? `YouTube video: ${label}` : source.images?.[0]?.title || label;
+  const copy = card.querySelector('.context-copy');
+  if (copy) copy.setAttribute('aria-label', `Copy ${copyKind(source)} for ${label}`);
+  if (youtubeVideoId(source.url) || !source.images?.length) for (const link of card.querySelectorAll('.external-link')) link.setAttribute('aria-label', `Open original: ${label}`);
 }
 
 function updateDraftPreview(source) {
@@ -2050,16 +2240,24 @@ function updateDraftPreview(source) {
   const card = [...cards.children].find(card => card.dataset.sourceId === source.id);
   if (card) updateCardText(card, latest);
   const row = [...rows.children].find(row => row.dataset.sourceId === source.id);
-  const projected = entryProjection(latest);
-  if (row) {
-    const title = row.querySelector('.row-source-title'); if (title) title.textContent = projected.title;
-    const notes = row.querySelector('[data-label="Notes"]');
-    if (notes) notes.textContent = entryTableNotes(latest) || '—';
-  }
-  if (editing?.id === source.id) $('#editor-title').textContent = projected.title;
+  if (row) updateRowText(row, latest);
+  if (editing?.id === source.id) $('#editor-title').textContent = entryProjection(latest).title;
 }
 
-function renderCard(source) {
+function updateRowText(row, source) {
+  const title = row.querySelector('.row-source-title');
+  const label = entryProjection(source).title;
+  if (title && title.textContent !== label) title.textContent = label;
+  for (const [key, text] of [['Notes', entryTableNotes(source)], ['Strengths', itemData(source).strengths], ['Limitations', itemData(source).limitations]]) {
+    const cell = row.querySelector(`[data-label="${key}"]`);
+    if (!cell) continue;
+    const value = text || '—';
+    if (cell.textContent !== value) cell.textContent = value;
+    cell.toggleAttribute('data-empty', !text);
+  }
+}
+
+function renderCard(source, skipMedia = false) {
   const item = itemData(source);
   const videoId = youtubeVideoId(source.url);
   const linkPreview = genericLinkPreview(source);
@@ -2077,7 +2275,7 @@ function renderCard(source) {
     if (card.dataset.skipClick) return;
     if (!event.target.closest('button, a, select, input, textarea, iframe, summary, details')) open();
   });
-  if (videoId || source.images?.length) {
+  if (!skipMedia && (videoId || source.images?.length)) {
     const media = element('div', 'card-media');
     const image = element('img', 'photo' + (videoId ? ' video-thumbnail' : ''));
     const savedPreview = source.images?.[0]?.path || source.linkPreview?.image?.replace(/^\/files\//, '');
@@ -2096,7 +2294,7 @@ function renderCard(source) {
       media.append(play);
     }
     card.append(media);
-  } else if (linkPreview?.image) {
+  } else if (!skipMedia && linkPreview?.image) {
     const media = element('div', 'card-media link-preview-media');
     media.append(linkPreviewImage(linkPreview.image));
     card.append(media);
@@ -2288,8 +2486,72 @@ function restoreViewPreference() {
     if (['compact', 'medium', 'large'].includes(pref.size)) cardSize = pref.size;
   } catch {}
 }
+function itemRenderKey(source) {
+  const item = itemData(source);
+  // Writing and metadata timestamps only need text patches. Media/organization
+  // changes still rebuild the affected card so its controls match the saved item.
+  return JSON.stringify([source.url, source.urls, source.path, source.sourceType,
+    source.images?.map(({title, ...image}) => image), source.attachments, source.tags, source.linkPreview?.image,
+    item.category, item.collections, item.collection, item.core, item.impact, item.archived, item.trashed,
+    $('#collection-filter').value, collectionParents, collectionIcons, collectionAppearance, iconLibraryLoaded]);
+}
+
+function refreshPlayingCard(card, source) {
+  const fresh = renderCard(source, true);
+  card.dataset.keepsake = fresh.dataset.keepsake;
+  for (const selector of ['.source', '.tags', '.card-footer']) {
+    const previous = card.querySelector(':scope > ' + selector);
+    const next = fresh.querySelector(':scope > ' + selector);
+    if (previous && next) previous.replaceWith(next);
+    else if (previous) previous.remove();
+    else if (next) card.insertBefore(next, card.querySelector(':scope > .card-footer'));
+  }
+}
+
+function reconcileItemNodes(container, visible, table = false, browseKey = null) {
+  const existing = new Map([...container.children].map(node => [node.dataset.sourceId, node]));
+  const byId = new Map(visible.map(source => [source.id, source]));
+  if (editing && browseKey !== null && container._browseKey === browseKey && visible.length === existing.size
+      && [...existing].every(([id, node]) => byId.has(id) && node._renderKey === itemRenderKey(byId.get(id)))) {
+    // Hold position while writing under A–Z/Recently updated. Closing the editor
+    // or choosing different browse controls applies the current sort normally.
+    visible = [...existing.keys()].map(id => byId.get(id));
+  }
+  container._browseKey = browseKey;
+  const next = visible.map(source => {
+    let node = existing.get(source.id);
+    const key = itemRenderKey(source);
+    if (node && node === activeVideo?.card && node._mediaUrl !== source.url) clearPlayer();
+    if (!node || node !== activeVideo?.card && node._renderKey !== key) {
+      if (node) {
+        cardLayoutObserver.unobserve(node);
+        for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
+        node.remove();
+      }
+      node = table ? renderRow(source) : renderCard(source);
+    }
+    if (node === activeVideo?.card && node._renderKey !== key) refreshPlayingCard(node, source);
+    node._renderKey = key;
+    node._mediaUrl = source.url;
+    if (table) updateRowText(node, source); else updateCardText(node, source);
+    return node;
+  });
+  const retained = new Set(next);
+  for (const node of [...container.children]) if (!retained.has(node)) {
+    cardLayoutObserver.unobserve(node);
+    for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
+    node.remove();
+  }
+  // Position other cards around the player: moving an iframe restarts playback.
+  let anchor = null;
+  for (const node of next.reverse()) {
+    if (node !== activeVideo?.card && (node.parentNode !== container || node.nextSibling !== anchor)) container.insertBefore(node, anchor);
+    anchor = node;
+  }
+}
+
 function render() {
-  lazyPreviewObserver?.disconnect();
+  cancelCurrentDrag?.();
   restoreViewPreference();
   document.body.dataset.cardSize = cardSize;
   $('#card-size').value = cardSize; $('#card-size').disabled = view === 'table';
@@ -2311,11 +2573,7 @@ function render() {
     const text = [source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description, source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text), item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || []].join(' ').toLowerCase();
     return matchesArchive(source) && (!$('#core-only').checked || item.core) && (!activeCategory || item.category === activeCategory) && (!collection || itemCollections(source).some(name => inCollection(name, collection))) && words.every(word => text.includes(word));
   }).sort(compareSources);
-  cardLayoutObserver.disconnect();
   if (activeVideo && (view !== 'cards' || !visible.some(source => source.id === activeVideo.id))) clearPlayer();
-  // Remove only non-playing cards; removing/reparenting an iframe restarts it.
-  for (const child of [...cards.children]) if (child !== activeVideo?.card) child.remove();
-  rows.replaceChildren();
   const total = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection)))).length;
   count.textContent = `${visible.length}${visible.length !== total ? ` of ${total}` : ''} ${archiveFilter === 'archived' ? 'archived ' : archiveFilter === 'trash' ? 'deleted ' : ''}${total === 1 ? 'item' : 'items'}`;
   renderCollectionTrash();
@@ -2339,14 +2597,9 @@ function render() {
   $('#table-wrap').hidden = view !== 'table';
   $('#cards-view').setAttribute('aria-pressed', String(view === 'cards'));
   $('#table-view').setAttribute('aria-pressed', String(view === 'table'));
-  for (const [index, source] of visible.entries()) {
-    if (view === 'table') rows.append(renderRow(source));
-    else {
-      const card = activeVideo?.id === source.id ? activeVideo.card : renderCard(source);
-      if (activeVideo?.id === source.id) updateCardText(card, source);
-      if (cards.children[index] !== card) cards.insertBefore(card, cards.children[index] || null);
-    }
-  }
+  const browseKey = JSON.stringify([view, cardSize, search.value, activeCategory, collection, archiveFilter, $('#core-only').checked, $('#sort-by').value]);
+  reconcileItemNodes(cards, view === 'cards' ? visible : [], false, browseKey);
+  reconcileItemNodes(rows, view === 'table' ? visible : [], true, browseKey);
   activeVideo?.sizePlayer();
   if (view === 'cards') for (const card of cards.children) cardLayoutObserver.observe(card);
 }
@@ -2474,6 +2727,7 @@ const viewerLayoutObserver = new ResizeObserver(() => { if (imageDialog.open && 
 const viewerToolbarObserver = new ResizeObserver(() => { imageStage.style.top = $('#image-viewer .viewer-toolbar').offsetHeight + 32 + 'px'; }); viewerToolbarObserver.observe($('#image-viewer .viewer-toolbar'));
 
 async function openEditor(source) {
+  source = sources.find(item => item.id === source.id) || source;
   const transition = ++editorTransition;
   if (editing && editing.id !== source.id && !await saveDraft(editing)) return false;
   if (transition !== editorTransition) return false;
@@ -2504,14 +2758,15 @@ function refreshCleanEditor(source) {
     editorSaveState('Entry changed elsewhere. Copy any draft, then load the latest entry to merge changes.', true);
     return;
   }
-  const input = fields.body, before = input.value;
+  const input = fields.body, before = input.value, scrollTop = input.scrollTop, scrollLeft = input.scrollLeft;
   const selected = document.activeElement === input ? [input.selectionStart, input.selectionEnd, input.selectionDirection] : null;
   for (const [key, field] of Object.entries(fields)) {
     if (key === 'collections') renderCollectionChecks(latest.collections || itemCollections(source));
     else if (key === 'core') field.checked = Boolean(latest[key]);
-    else field.value = latest[key] || '';
+    else if (field.value !== (latest[key] || '')) field.value = latest[key] || '';
   }
   if (selected) input.setSelectionRange(globalThis.inntakeEntryText.mapSelection(before, input.value, selected[0]), globalThis.inntakeEntryText.mapSelection(before, input.value, selected[1]), selected[2]);
+  input.scrollTop = scrollTop; input.scrollLeft = scrollLeft;
   editorRevision = latest.revision;
   editorSaveState('Autosave on');
 }
@@ -2550,7 +2805,7 @@ async function saveDraft(source) {
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Could not save. Your draft is still here.');
       annotations[source.id] = result.item;
-      if (result.source) sources = sources.map(value => value.id === source.id ? result.source : value);
+      if (result.source) replaceSources(sources.map(value => value.id === source.id ? result.source : value));
       if (drafts.get(source.id) === draft) drafts.delete(source.id);
       else drafts.get(source.id).revision = result.item.revision;
       if (editing?.id === source.id) editorRevision = result.item.revision;
@@ -2585,6 +2840,7 @@ async function closeEditor() {
   document.body.classList.remove('editor-open');
   syncWorkspaceLayout();
   editing = null;
+  render();
   $('#entry-media').replaceChildren();
   $('#entry-media').hidden = true;
   return true;
@@ -2727,6 +2983,7 @@ function setupMobileNavigation({sidebar, toggle, isCompact, isOpen, open, close}
   }, {passive: true});
 
   document.addEventListener('touchmove', event => {
+    if (draggingItem || draggingCollection) { resetTouch(); return; }
     if (!gesture) return;
     if (!isCompact() || event.touches.length !== 1 || (!gesture.dismissed && gesture.closing !== isOpen())) {
       resetTouch();
@@ -2836,9 +3093,14 @@ function setupMobileNavigation({sidebar, toggle, isCompact, isOpen, open, close}
     }
   }
 
-  // A held card can reveal its collection drop targets without a second finger.
-  document.addEventListener('pointermove', event => {
-    if (!event.isPrimary || !draggingItem || isOpen()) return;
+  // Touch drags keep working if the browser ends its pointer-event stream.
+  updateDragNavigation = event => {
+    if (!event) {
+      pendingTopPointer = null;
+      if (edgeDragPointer !== null) { edgeDragPointer = null; close(); }
+      return;
+    }
+    if (!draggingItem || isOpen()) return;
     if (isCompact()) {
       // Card dragging already scrolls the document when held in this edge zone.
       pendingTopPointer = event.clientY < 30 ? event.pointerId : null;
@@ -2846,6 +3108,10 @@ function setupMobileNavigation({sidebar, toggle, isCompact, isOpen, open, close}
     } else if (event.pointerType === 'touch' && body.classList.contains('landscape-navigation') && event.clientX <= 24) {
       openForDrag(event.pointerId);
     }
+  };
+  // A held card can reveal its collection drop targets without a second finger.
+  document.addEventListener('pointermove', event => {
+    if (event.isPrimary && !(event.pointerType === 'touch' && touchDragController?.active)) updateDragNavigation(event);
   }, {passive: true});
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     document.addEventListener(event, point => {
@@ -3183,8 +3449,7 @@ function isYouTubePlaylist(value) {
 }
 
 function clipboardLink(text) {
-  const urls = new Set(text.trim().split(/\s+/).map(part => captureLink(part.replace(/^<([^<>]+)>$/, '$1'))).filter(Boolean));
-  return urls.size === 1 ? urls.values().next().value : null;
+  return captureLink(text.trim().replace(/^<([^<>]+)>$/, '$1'));
 }
 
 search.addEventListener('paste', event => {
@@ -3315,20 +3580,24 @@ function quickCapture(url, collection, searchValue = null) {
   return saveItemCapture({id: crypto.randomUUID(), url, collection}, {quick: true, searchValue});
 }
 
+function quickCaptureText(value, collection, searchValue = null) {
+  const note = value.trim();
+  if (!note) return;
+  const url = clipboardLink(note);
+  if (url) return quickCapture(url, collection, searchValue);
+  if (!/\s/.test(note) && /^<?(?:https?:|www\.|[a-z][a-z\d+.-]*:\/\/)/i.test(note)) {
+    actionStatus('Enter a valid HTTP or HTTPS link.');
+    return;
+  }
+  return saveItemCapture({id: crypto.randomUUID(), note, collection}, {quick: true, searchValue});
+}
+
 $('#capture-open').addEventListener('click', () => {
   if (captureSaving || captureReading) return;
   restorePendingCapture();
   const searchValue = search.value;
-  const note = searchValue.trim();
-  if (pendingCapture || !note) { openCapture(); return; }
-  const collection = $('#collection-filter').value;
-  const url = captureLink(note);
-  if (url) { quickCapture(url, collection, searchValue); return; }
-  if (/^(?:https?:|www\.|[a-z][a-z\d+.-]*:\/\/)/i.test(note)) {
-    actionStatus('Enter a valid HTTP or HTTPS link.');
-    return;
-  }
-  saveItemCapture({id: crypto.randomUUID(), note, collection}, {quick: true, searchValue});
+  if (pendingCapture || !searchValue.trim()) { openCapture(); return; }
+  quickCaptureText(searchValue, $('#collection-filter').value, searchValue);
 });
 captureForm.elements.url.addEventListener('input', showCaptureRetry);
 captureForm.elements.url.addEventListener('paste', event => {
@@ -3409,7 +3678,7 @@ async function saveItemCapture(payload, {quick = false, searchValue = null} = {}
       throw new Error(result.error || `Could not save this ${kind.toLowerCase()}.`);
     }
     annotations[result.source.id] = result.item;
-    sources = [...sources.filter(source => source.id !== result.source.id), result.source];
+    replaceSources([...sources.filter(source => source.id !== result.source.id), result.source]);
     savePendingCapture(null);
     if (!quick) closeSavedCapture();
     if (search.value === searchValue) search.value = '';
@@ -3505,6 +3774,8 @@ $('#capture-paste').addEventListener('click', async () => {
   restorePendingCapture();
   if (pendingCapture) { openCapture(); return; }
   const collection = $('#collection-filter').value;
+  const searchValue = search.value;
+  if (searchValue.trim()) { await quickCaptureText(searchValue, collection, searchValue); return; }
   captureReading = true;
   let text = '';
   try {
@@ -3526,13 +3797,12 @@ $('#capture-paste').addEventListener('click', async () => {
     updateCaptureButtons();
   }
   if (captureSaving) return;
-  const url = clipboardLink(text);
-  if (!url) {
+  if (!text.trim()) {
     search.focus(); search.select();
-    actionStatus('Paste an image here, or paste a link and choose Add.');
+    actionStatus('Paste text or a link here and choose Add, or paste an image.');
     return;
   }
-  await quickCapture(url, collection);
+  await quickCaptureText(text, collection);
 });
 
 let requestedItem = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
@@ -3584,9 +3854,11 @@ async function loadCatalog(manual = false) {
     catalogVersion = catalog.version;
     deletedCollections = catalog.deletedCollections || [];
     collectionIds = catalog.collectionIds || {};
-    currentSharedRepositories = catalog.sharedRepositories || {};
-    renderSharedRepositories(currentSharedRepositories);
-    sources = catalog.sources;
+    const sharedRepositories = catalog.sharedRepositories || {};
+    if ($('#shared-collections')._repositoriesKey !== JSON.stringify([sharedRepositories, collectionIds])) renderSharedRepositories(sharedRepositories);
+    currentSharedRepositories = sharedRepositories;
+    const previousEditing = editing && {...editing};
+    replaceSources(catalog.sources);
     annotations = catalog.items;
     collectionParents = catalog.collectionParents || {};
     pinnedCollections = catalog.pinnedCollections || [];
@@ -3599,7 +3871,7 @@ async function loadCatalog(manual = false) {
     warning.hidden = !catalog.errors.length;
     warning.textContent = catalog.errors.map(error => `${error.path}: ${error.error}`).join('\n');
     if (editing) {
-      const previous = editing;
+      const previous = previousEditing;
       editing = sources.find(source => source.id === editing.id) || editing;
       if (editing.title !== previous.title) $('#editor-title').textContent = entryProjection(editing).title;
       if ($('#entry-context').open && (editing.title !== previous.title || editing.summary !== previous.summary || ['title', 'description', 'image'].some(key => editing.linkPreview?.[key] !== previous.linkPreview?.[key]))) {
@@ -3766,6 +4038,9 @@ function playlistImportMessage(result, collection) {
 function renderLinkedPlaylists(collection) {
   const list = $('#linked-playlists');
   const items = linkedPlaylists.filter(link => link.collection === collection);
+  const key = JSON.stringify([collection, items, navigator.onLine]);
+  if (list._playlistsKey === key) return;
+  list._playlistsKey = key;
   list.replaceChildren();
   list.hidden = !items.length;
   for (const link of items) {
@@ -3885,7 +4160,7 @@ $('#reload-entry').addEventListener('click', async () => {
     drafts.delete(id);
     persistDrafts();
     annotations = catalog.items;
-    sources = catalog.sources;
+    replaceSources(catalog.sources);
     collectionParents = catalog.collectionParents || {};
     pinnedCollections = catalog.pinnedCollections || [];
     collectionAppearance = catalog.collectionAppearance || {};
