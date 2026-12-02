@@ -2,17 +2,17 @@ import {createSyncCheckpoint, decodeWorkspaceAsync, encodeWorkspaceAsync} from '
 import {exclusive, libraryView, mounted, namespace, readValue, writeValues} from './browser-store.js';
 import {gitBlobId} from './library-archive.js';
 import {createDirectArchiveClient} from './github-direct.js';
-import {load, normalizeLibrary, save} from './viewer-storage.js';
+import {load, normalizeLibrary, save, collectionTrashRecords} from './viewer-storage.js';
 import {preparePlaylistItemIds} from './youtube-playlist.js';
 import {youtubeVideoId} from './link-metadata.js';
 
 export const repoPattern = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
 const oid = /^[a-f\d]{40}$/;
 const branchPattern = /^[a-z\d][a-z\d._/-]{0,127}$/i;
-const ownedFields = ['id','title','titleSource','url','createdAt','updatedAt','body','category','impact','core','archived','trashed','collections','image'];
+const ownedFields = ['id','title','titleSource','linkPreview','url','createdAt','updatedAt','body','category','impact','core','archived','trashed','collections','image'];
 const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds',
+  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
 ]);
 const forbiddenSettingsKeys = new Set([
   'grants', 'acls', 'acl', 'public_links', 'publicLinks', 'agents',
@@ -44,6 +44,8 @@ function snapshot(library) {
   }
   for (const link of library.settings.youtubePlaylists || []) rows.set('youtubeLink:' + JSON.stringify([link.collection, link.id]), link);
   for (const job of library.settings.youtubeRequests || []) rows.set('youtubeRequest:' + job.key, job);
+  if (library.settings.collectionRecovery?.pending) throw new Error('Restore the interrupted collection change on its original device before syncing.');
+  for (const row of collectionTrashRecords(library.settings)) rows.set('collectionTrash:' + row.recoveryId, row);
   if (library.settings.order.length) rows.set('order', library.settings.order);
   for (const [key, value] of Object.entries(library.settings || {})) {
     if (!knownSettingsKeys.has(key) && !forbiddenSettingsKeys.has(key) && value !== undefined) {
@@ -103,13 +105,14 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {})
     if (picked !== undefined) rows.set(key, picked);
   }
   if (conflicts.length) return {conflicts};
-  const items = [], collections = [], youtubePlaylists = [], youtubeRequests = [];
+  const items = [], collections = [], youtubePlaylists = [], youtubeRequests = [], collectionTrash = [];
   const parents = Object.create(null), icons = Object.create(null), appearance = Object.create(null), pinned = [], collectionIds = Object.create(null), extraSettings = Object.create(null);
   for (const [key, row] of rows) {
     if (key.startsWith('item:')) {
       const old = left.get(key), unchanged = localHashes[key] === remoteHashes[key] || row === old;
       items.push({...row, revision:unchanged && old ? old.revision : crypto.randomUUID(), captureHash:row.captureHash ?? old?.captureHash});
-    } else if (key.startsWith('youtubeLink:')) youtubePlaylists.push(row);
+    } else if (key.startsWith('collectionTrash:')) collectionTrash.push(row);
+    else if (key.startsWith('youtubeLink:')) youtubePlaylists.push(row);
     else if (key.startsWith('youtubeRequest:')) youtubeRequests.push(row);
     else if (key.startsWith('collection:')) {
       collections.push(row.name);
@@ -142,7 +145,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {})
     }
   }
   if (conflicts.length) return {conflicts};
-  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, youtubePlaylists, youtubeRequests, sharedRepositories:remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
+  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories:remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
   return {library, hashes:await fingerprints(snapshot(library))};
 }
 

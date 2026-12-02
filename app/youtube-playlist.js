@@ -1,3 +1,4 @@
+import './entry-text.js';
 // Device-side playlist data operations. Transport must prove a complete
 // inventory before calling applyPlaylistSnapshot; a feed or player window is
 // not automatically a complete playlist.
@@ -137,6 +138,8 @@ function* applyPlaylistSnapshotSteps(data, input, snapshot, {
         filed++;
       }
       if (replaceTitle) {
+        const heading = globalThis.inntakeEntryText.leadingTitle(current.body);
+        item.body = globalThis.inntakeEntryText.hydrateGeneratedBody(current.body, globalThis.inntakeEntryText.generatedHeading(heading, current.url) ? heading : current.title, video.title);
         item.title = video.title; item.titleSource = 'metadata';
         if (video.author) item.youtubeAuthor = video.author;
         updatedTitles++;
@@ -326,7 +329,8 @@ export function createPublicPlaylistClient({
       }
       const format = response.headers.get('X-Inntake-Playlist-Format'), expected = body.continuation ? 'json' : 'html';
       if (format !== expected) throw Error('The playlist service returned an unexpected source format.');
-      return parser(raw, {format, id: body.playlistId});
+      const parsed = await parser(raw, {format, id: body.playlistId});
+      return {...parsed, requestedLanguage: response.headers.get('X-Inntake-Requested-Language')};
     } catch (error) {
       if (request.signal.aborted && !signal?.aborted) throw requestError('The public playlist request timed out. Retry on this device.', 504, 'playlist_fetch_timeout');
       throw error;
@@ -339,7 +343,9 @@ export function createPublicPlaylistClient({
       if (checkpoint && (checkpoint.id !== id || !Array.isArray(checkpoint.videos) || !Array.isArray(checkpoint.seenTokens) || !Number.isInteger(checkpoint.pages) ||
           checkpoint.pages < 1 || checkpoint.pages > maxPages || checkpoint.videos.length > maxItems ||
           (checkpoint.nextToken && (!cursorPattern.test(checkpoint.nextToken) || !versionPattern.test(checkpoint.clientVersion))))) throw Error('The saved playlist checkpoint is invalid. Retry the import.');
-      let current = checkpoint;
+      const requestPolicy = 'title-locale-v2:en';
+      let current = checkpoint?.titleRequestPolicy === requestPolicy ? checkpoint : null;
+      let qualified = true;
       // Provider continuation cursors are short-lived. Restarting an old device
       // checkpoint is safe because no partial inventory has been published.
       if (current?.savedAt && now() - current.savedAt > 15 * 60 * 1000) current = null;
@@ -348,8 +354,10 @@ export function createPublicPlaylistClient({
         const body = current?.nextToken ? {playlistId: id, continuation: current.nextToken, clientVersion: current.clientVersion} : {playlistId: id};
         report({phase: 'reading', completed: current?.videos.length || 0, total: current?.total ?? null, pages: current?.pages || 0});
         const parsed = await page(body, {signal});
+        qualified = qualified && parsed.requestedLanguage === 'en';
         current = appendPlaylistPage(current, {...parsed, nextToken: parsed.continuation}, {maxPages, maxItems});
         current.savedAt = now();
+        current.titleRequestPolicy = qualified ? requestPolicy : null;
         await persist(current);
         report({phase: 'reading', completed: current.videos.length, total: current.total, pages: current.pages});
         await new Promise(resolve => setTimeout(resolve, 0));

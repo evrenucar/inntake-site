@@ -1,10 +1,12 @@
+import './entry-text.js';
+import {createLinkPreviewQueue, validSavedLinkPreview, previewImagePath} from './link-previews.js';
 import {gitBlobId, makeArchive, parseArchive, prepareFiles} from './library-archive.js';
 import {playlistRows, createDevicePlaylistQueue, mergeDevicePlaylistState, resolvePlaylistTarget} from './playlist-requests.js';
 import {applyPlaylistSnapshot, applyPlaylistSnapshotAsync, createPublicPlaylistClient, planLegacyPlaylistMigration} from './youtube-playlist.js';
 import {exclusive, libraryView, mounted, readThumbnail, readValue, writeThumbnail, writeValues} from './browser-store.js';
 import {createThumbnailCache} from './image-tools.js';
 import {createRemoteThumbnailCache} from './remote-thumbnails.js';
-import {createYouTubeMetadataQueue, isYouTubePlaceholder} from './link-metadata.js';
+import {createYouTubeMetadataQueue, isYouTubePlaceholder, youtubeVideoId} from './link-metadata.js';
 import './link-cleanup.js';
 const libraryKey = 'inntake-local-library-v1';
 const libraryId = 'inntake-browser-library' + (mounted === null ? '' : ':' + mounted.toLowerCase());
@@ -25,7 +27,7 @@ const forbiddenSettingsKeys = new Set([
 ]);
 const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds',
+  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash',
 ]);
 
 class LocalError extends Error {
@@ -190,6 +192,11 @@ function normalizeRecord(value) {
     record.urls = record.urls.filter(url => { try { address(url); return true; } catch { return false; } });
   }
   if (image) record.image = image;
+  const preview = validSavedLinkPreview(value.linkPreview, record.id, record.url);
+  if (preview) {
+    record.linkPreview = preview;
+    if (preview.image) record.sourcePaths = [...new Set([...(record.sourcePaths || []), preview.image])];
+  }
   if (typeof value.captureHash === 'string') record.captureHash = value.captureHash;
   if (metadataText(value.youtubeAuthor)) record.youtubeAuthor = metadataText(value.youtubeAuthor);
   if (['manual', 'automatic', 'metadata'].includes(value.titleSource)) record.titleSource = value.titleSource;
@@ -209,6 +216,29 @@ function validatedCollectionIds(value, validCollections = null) {
     if (seenIds.has(rawId)) throw new LocalError('Duplicate collection UUID in collectionIds.');
     seenIds.add(rawId);
     if (!validCollections || validCollections.has(colName)) result[colName] = rawId;
+  }
+  return result;
+}
+
+export function collectionTrashRecords(settings) {
+  const records = settings.collectionTrash === undefined ? [] : settings.collectionTrash;
+  if (!Array.isArray(records)) throw new LocalError('Invalid deleted collections.');
+  const result = records.map(value => ({...value}));
+  const legacy = settings.collectionRecovery;
+  if (legacy && !result.some(value => value.recoveryId === (legacy.recoveryId || 'legacy'))) result.push({...legacy, recoveryId: legacy.recoveryId || 'legacy'});
+  else if (legacy?.pending) Object.assign(result.find(value => value.recoveryId === (legacy.recoveryId || 'legacy')), legacy);
+  const seen = new Set();
+  for (const value of result) {
+    if (!object(value) || typeof value.recoveryId !== 'string' || (value.recoveryId !== 'legacy' && !uuid.test(value.recoveryId)) || seen.has(value.recoveryId) ||
+        name(value.name) !== value.name || !Array.isArray(value.items) || value.items.some(id => !uuid.test(id)) || !Array.isArray(value.children) ||
+        value.children.some(child => name(child) !== child) || !Array.isArray(value.playlists) || !Number.isInteger(value.index) || value.index < 0 ||
+        (value.parent !== null && name(value.parent) !== value.parent)) throw new LocalError('Invalid deleted collection recovery.');
+    seen.add(value.recoveryId);
+    if (has(value, 'collectionIds') && !uuid.test(value.collectionIds)) throw new LocalError('Invalid deleted collection ID.');
+    if (value.parentId != null && !uuid.test(value.parentId)) throw new LocalError('Invalid deleted parent ID.');
+    if (value.icons !== undefined) validatedIcon(value.icons);
+    if (value.appearance !== undefined) validatedAppearance(value.appearance);
+    if (!object(value.childIds) || Object.entries(value.childIds).some(([child, id]) => name(child) !== child || id !== null && !uuid.test(id))) throw new LocalError('Invalid deleted child IDs.');
   }
   return result;
 }
@@ -236,11 +266,13 @@ export function normalizeLibrary(value, backup = false) {
   const collectionIds = validatedCollectionIds(settings.collectionIds, new Set(collections));
   const pinned = names(settings.pinned ?? []).filter(collection => has(parents, collection));
   const order = names(settings.order ?? []).filter(collection => has(parents, collection));
+  const collectionTrash = collectionTrashRecords(settings);
   const extra = dictionary();
   for (const [k, v] of Object.entries(settings)) {
     if (!knownSettingsKeys.has(k) && !forbiddenSettingsKeys.has(k) && v !== undefined) extra[k] = v;
   }
-  return {version: 1, collections, items, settings: {...extra, version: 1, youtubePlaylists:settings.youtubePlaylists || [], youtubeRequests:settings.youtubeRequests || [], sharedRepositories, parents, icons, appearance, pinned, order, collectionIds},
+  if (!settings.collectionRecovery?.pending) delete extra.collectionRecovery;
+  return {version: 1, collections, items, settings: {...extra, collectionTrash, version: 1, youtubePlaylists:settings.youtubePlaylists || [], youtubeRequests:settings.youtubeRequests || [], sharedRepositories, parents, icons, appearance, pinned, order, collectionIds},
     revision: typeof value.revision === 'string' ? value.revision : 'legacy',
     settingsRevision: typeof value.settingsRevision === 'string' ? value.settingsRevision : null};
 }
@@ -271,14 +303,15 @@ export function save(storage, data, settingsChanged = false) {
 }
 
 function display(record) {
-  const item = {category: record.category, collection: record.collection, collections: record.collections, body: record.body, notes: record.note,
-    strengths: section(record.body, 'Strengths'), limitations: section(record.body, 'Limitations'), archived: record.archived, trashed: record.trashed,
-    core: record.core, impact: record.impact, revision: record.revision};
+  const body = globalThis.inntakeEntryText.canonicalBody(record);
+  const item = {category: record.category, collection: record.collection, collections: record.collections, body: body, notes: record.note,
+    strengths: section(body, 'Strengths'), limitations: section(body, 'Limitations'), archived: record.archived, trashed: record.trashed,
+    core: record.core, impact: record.impact, titleSource:record.titleSource, revision: record.revision};
   const title = /^(?:(?:www|old|new|m)\.)?reddit\.com$|^redd\.it$/i.test(record.title) && record.url && redditPost(new URL(record.url))
     ? fallbackTitle(record.url) : record.title;
-  const source = {id: record.id, title, summary: section(record.body, 'Summary') || record.youtubeAuthor || '', category: record.category, collection: record.collection,
+  const source = {id: record.id, title, summary: section(body, 'Summary') || record.youtubeAuthor || '', category: record.category, collection: record.collection,
     collections: record.collections, tags: [], addedAt: record.createdAt, updatedAt: record.updatedAt, url: record.url, urls: record.url ? [record.url] : [],
-    path: `entries/${record.id}.md`, sourceType: 'note', images: [], attachments: [], fullText: record.body, relatedIds: []};
+    path: `entries/${record.id}.md`, sourceType: 'note', images: [], attachments: [], fullText: body, relatedIds: []};
   if (record.canonical) {
     source.tags = record.tags;
     source.relatedIds = record.relatedIds;
@@ -286,6 +319,10 @@ function display(record) {
     const files = record.sourcePaths.map(path => ({path, title:path.split('/').at(-1)}));
     source.images = files.filter(file => /\.(png|webp|jpe?g|gif)$/i.test(file.path));
     source.attachments = files.filter(file => !source.images.includes(file));
+  }
+  if (record.linkPreview) {
+    source.linkPreview = record.linkPreview;
+    source.images = source.images.filter(image => image.path !== record.linkPreview.image);
   }
   if (record.image) {
     const prefix = 'sources/' + record.id + '/image.';
@@ -302,6 +339,7 @@ function catalog(data, playlistJobs = []) {
   const records = data.items.map(display);
   return {sources: records.map(record => record.source), items: Object.fromEntries(records.map(record => [record.source.id, record.item])),
     errors: [], version: data.revision, libraryId, sharedRepositories:data.settings.sharedRepositories, collectionIds: data.settings.collectionIds || {},
+    deletedCollections: collectionTrashRecords(data.settings).map(value => ({name:value.name, recoveryId:value.recoveryId, deletedAt:value.deletedAt || null, collectionId:value.collectionIds || null, icon:value.icons || null, parent:value.parent, parentId:value.parentId || null, childIds:value.childIds, count:value.items.length})),
     collectionIcons: data.settings.icons, collectionIconsRevision: data.settingsRevision,
     collectionParents: data.settings.parents, pinnedCollections: data.settings.pinned, collectionAppearance: data.settings.appearance, collectionOrder: data.settings.order, youtubePlaylists: playlistRows(data.settings, playlistJobs)};
 }
@@ -333,7 +371,6 @@ async function capture(storage, input) {
   return {created: true, ...display(record)};
 }
 
-const attemptedRedditTitles = new Set();
 
 const metadataQueues = new WeakMap();
 const devicePlaylistQueues = new WeakMap();
@@ -421,8 +458,12 @@ export function localYouTubeQueue(storage, nativeFetch, state = {}) {
       await writeLibrary(storage, () => {
         const data = load(storage), current = data.items.find(item => item.id === candidate.id);
         if (!current || current.trashed || current.url !== candidate.url || current.title !== candidate.title || !isYouTubePlaceholder(current)) return;
+        const heading = globalThis.inntakeEntryText.leadingTitle(current.body);
+        current.body = globalThis.inntakeEntryText.hydrateGeneratedBody(current.body, globalThis.inntakeEntryText.generatedHeading(heading, current.url) ? heading : current.title, metadata.title);
         current.title = metadata.title;
         current.titleSource = 'metadata';
+        current.revision = crypto.randomUUID();
+        current.updatedAt = new Date().toISOString();
         if (metadata.author) current.youtubeAuthor = metadata.author;
         save(storage, data);
         if (typeof window !== 'undefined') window.dispatchEvent(new Event('inntake-metadata-saved'));
@@ -433,40 +474,60 @@ export function localYouTubeQueue(storage, nativeFetch, state = {}) {
   return queue;
 }
 
-async function enrichLinkTitle(storage, nativeFetch, source) {
-  const url = new URL(source.url);
-  if (!redditPost(url) || attemptedRedditTitles.has(source.id)) return;
-  attemptedRedditTitles.add(source.id);
-  const endpoint = new URL('https://www.reddit.com/oembed');
-  endpoint.searchParams.set('url', url.origin + url.pathname);
-  endpoint.searchParams.set('format', 'json');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
-  try {
-    const response = await nativeFetch(endpoint, {mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal});
-    if (!response.ok) return;
-    const result = await response.json();
-    let title = metadataText(result.title);
-    if (!title || /^reddit(?:$|\s*[-:|])/i.test(title)) {
-      // Reddit may put the post title in its first embed link. Read text only.
-      const template = document.createElement('template');
-      template.innerHTML = typeof result.html === 'string' ? result.html : '';
-      title = metadataText(template.content.querySelector('blockquote a')?.textContent);
-      if (['reddit', 'comment', 'view post'].includes(title.toLowerCase())) title = '';
-    }
-    if (!title || title === source.title) return;
-    await writeLibrary(storage, () => {
-      const data = load(storage);
-      const current = data.items.find(item => item.id === source.id);
-      if (!current || current.trashed || current.url !== source.url || current.title !== source.title) return;
-      current.title = title;
-      // The display title can arrive while the user edits the note. Leave its revision and body alone.
-      save(storage, data);
-      if (typeof window !== 'undefined') window.dispatchEvent(new Event('inntake-metadata-saved'));
-    });
-  } catch {
-    // The capture stays usable when a site's metadata is unavailable.
-  } finally { clearTimeout(timer); }
+const linkPreviewQueues = new WeakMap();
+export function localLinkPreviewQueue(storage, nativeFetch, options = {}) {
+  if (linkPreviewQueues.has(storage)) return linkPreviewQueues.get(storage);
+  const queue = createLinkPreviewQueue({fetch:nativeFetch, base:appBase, readState:options.read, writeState:options.write,
+    ...(options.compact ? {compact:options.compact} : {}),
+    async applyPreview(candidate, metadata) {
+      const image = metadata.thumbnail;
+      const path = image ? previewImagePath(candidate.id, await gitBlobId(image.bytes), image.mime) : null;
+      return writeLibrary(storage, async () => {
+        const data = load(storage), current = data.items.find(item => item.id === candidate.id);
+        if (!current || current.trashed || current.url !== candidate.url || validSavedLinkPreview(current.linkPreview,current.id,current.url)) return;
+        const preview = {url:current.url,title:metadata.title,description:metadata.description,retrievedAt:new Date().toISOString()};
+        if (path && storage.stageArchive) {
+          const incoming = {...current,sourcePaths:[...new Set([...(current.sourcePaths || []),path])]};
+          await prepareFiles(storage,new Map([[path,image.bytes]]),[incoming],false);
+          current.sourcePaths = incoming.sourcePaths; preview.image = path;
+        }
+        const previousTitle = current.title;
+        if (metadata.title && current.title === candidate.title && current.titleSource !== 'manual' &&
+            (current.titleSource === 'automatic' || current.captureHash && current.title === fallbackTitle(current.url))) {
+          current.title=metadata.title; current.titleSource='metadata';
+        }
+        current.body = globalThis.inntakeEntryText.hydrateGeneratedBody(current.body, previousTitle, current.title, current.revision === candidate.revision ? metadata.description : '');
+        current.linkPreview = preview;
+        current.revision=crypto.randomUUID();current.updatedAt=new Date().toISOString();
+        save(storage,data);
+        if (typeof window !== 'undefined') window.dispatchEvent(new Event('inntake-metadata-saved'));
+      });
+    },
+  });
+  linkPreviewQueues.set(storage,queue);return queue;
+}
+
+// Explicit confirmed repair; do not infer ownership of a non-placeholder title.
+function refreshVideoTitle(storage, id, input) {
+  const data = load(storage), record = data.items.find(item => item.id === id);
+  if (!record || record.trashed) throw new LocalError('This video is no longer available.', 404);
+  if (!youtubeVideoId(record.url)) throw new LocalError('Choose a YouTube video.');
+  if (input.revision !== record.revision || input.url !== record.url || input.previousTitle !== record.title) {
+    throw new LocalError('This item changed. Reload it before refreshing its title.', 409);
+  }
+  const title = field(input.title, 200, 'Use a shorter title.').trim();
+  if (!title || /[\u0000-\u001f\u007f]/.test(title) || isYouTubePlaceholder({url: record.url, title})) throw new LocalError('YouTube did not return a video title.');
+  const heading = globalThis.inntakeEntryText.leadingTitle(record.body);
+  const oldHeading = record.titleSource !== 'manual' && globalThis.inntakeEntryText.generatedHeading(heading, record.url) ? heading : record.title;
+  const body = globalThis.inntakeEntryText.hydrateGeneratedBody(record.body, oldHeading, title);
+  if (title === record.title && body === record.body) return {changed: false, ...display(record)};
+  record.body = body;
+  record.title = title;
+  record.titleSource = 'metadata';
+  record.updatedAt = new Date().toISOString();
+  record.revision = crypto.randomUUID();
+  save(storage, data);
+  return {changed: true, ...display(record)};
 }
 
 function edit(storage, id, input) {
@@ -488,7 +549,17 @@ function edit(storage, id, input) {
     record.collections = unique([primary, ...record.collections.filter(value => value !== record.collection)].filter(Boolean));
   }
   record.collection = record.collections[0] || '';
-  if (has(input, 'body')) record.body = field(input.body, 100000, 'The note exceeds 100,000 characters.');
+  if (has(input, 'body')) {
+    const baseline = globalThis.inntakeEntryText.canonicalBody(record);
+    let body = field(input.body, 100000, 'The note exceeds 100,000 characters.');
+    const oldHeading = globalThis.inntakeEntryText.leadingTitle(record.body);
+    if (baseline !== record.body && globalThis.inntakeEntryText.leadingTitle(body) === oldHeading) {
+      body = globalThis.inntakeEntryText.hydrateGeneratedBody(body, oldHeading, record.title);
+    }
+    const title = globalThis.inntakeEntryText.editedTitle(baseline, body);
+    if (title) { record.title = title; record.titleSource = 'manual'; }
+    record.body = body;
+  }
   else {
     for (const [key, heading, max] of [['notes', 'User notes', 20000], ['strengths', 'Strengths', 5000], ['limitations', 'Limitations', 5000]]) {
       if (has(input, key)) record.body = withSection(record.body, heading, field(input[key], max, `${heading} is too long.`));
@@ -503,13 +574,72 @@ function edit(storage, id, input) {
   record.updatedAt = new Date().toISOString();
   const edited = normalizeRecord(record);
   data.items[data.items.indexOf(record)] = edited;
-  const added = edited.collections.filter(collection => !data.collections.includes(collection));
-  for (const collection of added) { data.collections.push(collection); data.settings.parents[collection] = null; }
-  save(storage, data, added.length > 0);
+  if (edited.collections.some(collection => !data.collections.includes(collection))) throw new LocalError('Choose an existing collection.');
+  save(storage, data);
   return display(edited);
 }
 
+function changeCollectionLifecycle(storage, input) {
+  const data = load(storage), settings = data.settings;
+  if (input.revision !== data.settingsRevision) throw new LocalError('Collections changed elsewhere. Refresh and try again.', 409);
+  const collection = name(input.name), restoring = input.action === 'restore';
+  if (!['delete', 'restore'].includes(input.action)) throw new LocalError('Unknown collection action.');
+  const pending = settings.collectionRecovery;
+  if (pending?.pending && (!restoring || (input.recoveryId || settings.collectionTrash.findLast(row => row.name === collection)?.recoveryId) !== (pending.recoveryId || 'legacy'))) throw new LocalError('Restore the interrupted collection change first.', 409);
+  if (restoring) {
+    const recovery = settings.collectionTrash.findLast(value => value.name === collection && (!input.recoveryId || value.recoveryId === input.recoveryId));
+    if (data.collections.includes(collection)) throw new LocalError(`A collection named “${collection}” already exists. Nothing changed.`, 409);
+    if (!object(recovery) || recovery.name !== collection || !Array.isArray(recovery.items) || !Array.isArray(recovery.children) || !Array.isArray(recovery.playlists) || !Number.isInteger(recovery.index) || recovery.index < 0 || data.collections.includes(collection)) throw new LocalError('This collection cannot be restored. Refresh and try again.', 409);
+    const originalParent = recovery.parentId ? Object.keys(settings.collectionIds).find(key => settings.collectionIds[key] === recovery.parentId) : recovery.parent;
+    const parent = originalParent && data.collections.includes(originalParent) ? originalParent : null;
+    data.collections.push(collection); settings.parents[collection] = parent;
+    for (const key of ['icons', 'appearance', 'collectionIds']) {
+      if (has(recovery, key)) {
+        if (key === 'collectionIds' && Object.values(settings.collectionIds).includes(recovery[key])) throw new LocalError('That collection ID is already in use.', 409);
+        settings[key][collection] = recovery[key];
+      }
+    }
+    if (recovery.pinned) settings.pinned.push(collection);
+    settings.order.splice(Math.min(recovery.index, settings.order.length), 0, collection);
+    for (const previous of recovery.children) {
+      const id = recovery.childIds[previous];
+      const child = id ? Object.keys(settings.collectionIds).find(key => settings.collectionIds[key] === id) : previous;
+      if (child && has(settings.parents, child) && settings.parents[child] === parent && (settings.collectionIds[child] || null) === (id || null)) settings.parents[child] = collection;
+    }
+    for (const item of data.items) if (recovery.items.includes(item.id) && !item.collections.includes(collection)) {
+      item.collections.push(collection); item.collection = item.collections[0] || ''; item.updatedAt = new Date().toISOString(); item.revision = crypto.randomUUID();
+    }
+    settings.youtubePlaylists.push(...recovery.playlists.filter(link => !settings.youtubePlaylists.some(old => old.id === link.id && old.collection === link.collection)));
+    settings.collectionTrash = settings.collectionTrash.filter(value => value.recoveryId !== recovery.recoveryId);
+    delete settings.collectionRecovery;
+  } else {
+    if (settings.collectionRecovery?.pending) throw new LocalError('Restore the interrupted collection change first.', 409);
+    if (!data.collections.includes(collection)) throw new LocalError('Unknown collection.');
+    const parent = settings.parents[collection] || null;
+    const recovery = {recoveryId:crypto.randomUUID(), deletedAt:new Date().toISOString(), name: collection, parent, parentId:settings.collectionIds[parent] || null, index: Math.max(0, settings.order.indexOf(collection)), pinned: settings.pinned.includes(collection),
+      children: Object.keys(settings.parents).filter(child => settings.parents[child] === collection), items: data.items.filter(item => item.collections.includes(collection)).map(item => item.id),
+      playlists: settings.youtubePlaylists.filter(link => link.collection === collection)};
+    recovery.childIds = Object.fromEntries(recovery.children.map(child => [child, settings.collectionIds[child] || null]));
+    for (const key of ['icons', 'appearance', 'collectionIds']) { if (has(settings[key], collection)) recovery[key] = settings[key][collection]; delete settings[key][collection]; }
+    for (const child of recovery.children) settings.parents[child] = parent;
+    delete settings.parents[collection];
+    settings.pinned = settings.pinned.filter(value => value !== collection); settings.order = settings.order.filter(value => value !== collection);
+    settings.youtubePlaylists = settings.youtubePlaylists.filter(link => link.collection !== collection);
+    settings.youtubeRequests = settings.youtubeRequests.filter(link => link.collection !== collection);
+    data.collections = data.collections.filter(value => value !== collection);
+    for (const item of data.items) if (item.collections.includes(collection)) {
+      item.collections = item.collections.filter(value => value !== collection); item.collection = item.collections[0] || ''; item.updatedAt = new Date().toISOString(); item.revision = crypto.randomUUID();
+    }
+    settings.collectionTrash.push(recovery);
+  }
+  // Revalidate the staged graph and stable IDs before the single atomic save.
+  const checked = normalizeLibrary(data);
+  save(storage, checked, true);
+  return {settings: checked.settings, revision: checked.settingsRevision};
+}
+
 function saveCollection(storage, input, iconOnly) {
+  if (!iconOnly && input.action) return changeCollectionLifecycle(storage, input);
   const data = load(storage);
   if (input.revision !== data.settingsRevision) throw new LocalError('Collections changed elsewhere. Refresh and try again.', 409);
   const collection = name(iconOnly ? input.collection : input.name);
@@ -566,6 +696,12 @@ async function restore(storage, {backup,files}) {
       throw new LocalError(`Collection ID conflict: "${cid}" already belongs to "${ownerCol}".`, 409);
     }
   }
+  const mergedTrash = new Map(collectionTrashRecords(data.settings).map(row => [row.recoveryId, row]));
+  let trashChanged = false;
+  for (const row of collectionTrashRecords(backup.settings)) {
+    if (mergedTrash.has(row.recoveryId) && JSON.stringify(mergedTrash.get(row.recoveryId)) !== JSON.stringify(row)) throw new LocalError('Deleted collection recovery conflicts with this backup.', 409);
+    if (!mergedTrash.has(row.recoveryId)) { mergedTrash.set(row.recoveryId, row); trashChanged = true; }
+  }
   const ids = new Set(data.items.map(item => item.id));
   const added = backup.items.filter(item => !ids.has(item.id));
   const newCollections = backup.collections.filter(collection => !data.collections.includes(collection));
@@ -580,8 +716,9 @@ async function restore(storage, {backup,files}) {
   data.settings.order.push(...backup.settings.order.filter(collection => newCollections.includes(collection)));
   assertHierarchy(data.settings.parents);
   const linkCount = data.settings.youtubePlaylists.length;
-  let settingsUpdated = false;
-  if (empty) data.settings = {...backup.settings, youtubeRequests:[]};
+  let settingsUpdated = trashChanged;
+  data.settings.collectionTrash = [...mergedTrash.values()];
+  if (empty) data.settings = {...backup.settings, collectionTrash:[...mergedTrash.values()], youtubeRequests:[]};
   else {
     const existing = new Set(data.settings.youtubePlaylists.map(row=>JSON.stringify([row.collection,row.id])));
     data.settings.youtubePlaylists.push(...backup.settings.youtubePlaylists.filter(row=>!existing.has(JSON.stringify([row.collection,row.id]))));
@@ -612,9 +749,10 @@ async function restore(storage, {backup,files}) {
 
 const json = (value, status = 200, headers = {}) => Response.json(value, {status, headers});
 
-export function createLocalFetch(storage, nativeFetch, base = appBase, {metadataQueue, playlistQueue} = {}) {
+export function createLocalFetch(storage, nativeFetch, base = appBase, {metadataQueue, playlistQueue, linkPreviewQueue} = {}) {
   const youtubeQueue = metadataQueue || localYouTubeQueue(storage, nativeFetch);
   const deviceQueue = playlistQueue || localPlaylistQueue(storage, nativeFetch, base);
+  const genericQueue = linkPreviewQueue || localLinkPreviewQueue(storage,nativeFetch);
   return async (input, init = {}) => {
     const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, base);
     if (url.origin !== base.origin) return nativeFetch(input, init);
@@ -633,13 +771,7 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
         const result = catalog(data, device.jobs);
         deviceQueue.resume();
         youtubeQueue.enqueue(data.items.filter(item => !item.trashed && isYouTubePlaceholder(item)));
-        if (globalThis.navigator?.onLine !== false) {
-          // Repair legacy auto-titled captures, one per catalog visit.
-          const item = data.items.find(item => item.captureHash && !item.trashed && item.url && !attemptedRedditTitles.has(item.id)
-            && (item.title === new URL(item.url).hostname || /^(Reddit post|Post in r\/[a-z0-9_]+)$/i.test(item.title))
-            && redditPost(new URL(item.url)));
-          if (item) void enrichLinkTitle(storage, nativeFetch, item);
-        }
+        genericQueue.enqueue(data.items);
         return json(result);
       }
       if (method === 'GET' && route === '/api/backup.zip') {
@@ -679,13 +811,16 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
       }
       if (route === '/api/items') {
         const result = await writeLibrary(storage, () => capture(storage, data));
-        if (result.created && result.source.url && !data.title?.trim()) {
-          if (youtubeId(result.source.url)) youtubeQueue.enqueue([result.source]);
-          else void enrichLinkTitle(storage, nativeFetch, result.source);
+        if (result.created && result.source.url) {
+          if (youtubeId(result.source.url)) {
+            if (!data.title?.trim()) youtubeQueue.enqueue([result.source]);
+          } else genericQueue.enqueue([load(storage).items.find(item => item.id === result.source.id)]);
         }
         return json(result, result.created ? 201 : 200);
       }
       if (route === '/api/collections' || route === '/api/collection-icon') return json(await writeLibrary(storage, () => saveCollection(storage, data, route.endsWith('icon'))));
+      const titleRoute = /^\/api\/items\/([0-9a-f-]{36})\/video-title$/.exec(route);
+      if (titleRoute) return json(await writeLibrary(storage, () => refreshVideoTitle(storage, titleRoute[1], data)));
       const itemRoute = /^\/api\/items\/([0-9a-f-]{36})$/.exec(route);
       if (itemRoute) return json(await writeLibrary(storage, () => edit(storage, itemRoute[1], data)));
       return json({error: 'This feature is unavailable in the browser library.'}, 404);
@@ -710,6 +845,7 @@ if (typeof window !== 'undefined') {
   let storage = {getItem: () => null};
   let youtubeQueue;
   let playlistQueue;
+  let genericQueue;
   const assets = new Map(), capturedAssets = new Map(), remoteUrls = new Map();
   let loadedAssets, assetPaths = Object.create(null), loadingAssets, assetIndexReady = false;
   const mimeTypes = {jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp', pdf:'application/pdf', md:'text/plain', txt:'text/plain', json:'text/plain'};
@@ -818,8 +954,9 @@ if (typeof window !== 'undefined') {
         write: value => writeValues('state', [['youtubeMetadata', value]]),
       });
       playlistQueue ||= localPlaylistQueue(view, window.fetch.bind(window));
+      genericQueue ||= localLinkPreviewQueue(view, window.fetch.bind(window), {read:() => readValue('state','linkPreviews'),write:value => writeValues('state',[['linkPreviews',value]])});
       if (input === '/api/catalog') await loadAssets();
-      const response = await createLocalFetch(view, window.fetch.bind(window), appBase, {metadataQueue: youtubeQueue, playlistQueue})(input, init);
+      const response = await createLocalFetch(view, window.fetch.bind(window), appBase, {metadataQueue: youtubeQueue, playlistQueue, linkPreviewQueue:genericQueue})(input, init);
       if (input === '/api/catalog') {
         for (const [path, asset] of capturedAssets) if (imagePaths.get(path) !== asset.value) capturedAssets.delete(path);
         for (const [key, asset] of assets) if (asset.capturedValue && imagePaths.get(asset.path) !== asset.capturedValue) {
@@ -862,14 +999,15 @@ if (typeof window !== 'undefined') {
     remoteUrls.clear();
     assets.clear(); capturedAssets.clear();
     youtubeQueue?.dispose();
+    genericQueue?.dispose();
     playlistQueue?.dispose();
     for (const document of documents.values()) URL.revokeObjectURL(document.url);
     documents.clear();
   });
-  window.addEventListener('online', () => { youtubeQueue?.resume(); playlistQueue?.resume(); });
-  window.addEventListener('offline', () => playlistQueue?.pause());
+  window.addEventListener('online', () => { youtubeQueue?.resume(); playlistQueue?.resume(); genericQueue?.resume(); });
+  window.addEventListener('offline', () => {playlistQueue?.pause();genericQueue?.pause();});
   globalThis.document?.addEventListener?.('visibilitychange', () => {
-    if (!document.hidden) { youtubeQueue?.resume(); playlistQueue?.resume(); }
-    else playlistQueue?.pause();
+    if (!document.hidden) { youtubeQueue?.resume(); playlistQueue?.resume(); genericQueue?.resume(); }
+    else {playlistQueue?.pause();genericQueue?.pause();}
   });
 }

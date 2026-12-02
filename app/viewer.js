@@ -274,7 +274,7 @@ function impactControl(source) {
       if (!await saveDraft(source)) {
         select.value = current === null ? '' : String(current);
         await openEditor(source);
-        $('#save-status').textContent = 'Notes could not be saved. Retry Save now before changing impact.';
+        editorSaveState('Notes could not be saved. Retry saving before changing impact.', true);
         return;
       }
     }
@@ -321,7 +321,7 @@ function archiveButton(source) {
     if (drafts.has(source.id)) {
       if (!await saveDraft(source)) {
         await openEditor(source);
-        $('#save-status').textContent = 'Notes could not be saved. Retry Save now before archiving or restoring.';
+        editorSaveState('Notes could not be saved. Retry saving before archiving or restoring.', true);
         return;
       }
     }
@@ -388,7 +388,7 @@ function sourceLink(source, text) {
 function editButton(source) {
   const button = element('button', 'edit-button', 'Notes / edit');
   button.setAttribute('aria-label', `Edit ${source.id}`);
-  button.addEventListener('click', () => openEditor(source, 'edit'));
+  button.addEventListener('click', () => openEditor(source));
   return button;
 }
 
@@ -473,12 +473,21 @@ function renderCollectionChecks(names) {
   for (const name of [...new Set([...sortedCollections(), ...names])]) {
     const label = element('label', 'check');
     const check = element('input'); check.type = 'checkbox'; check.value = name; check.checked = names.includes(name);
+    check.addEventListener('change', () => updateEditorCollections(checkedCollections()));
     label.append(check, collectionIconNode(name), document.createTextNode(collectionPath(name).join(' / '))); box.append(label);
   }
-  $('#edit-collection').value = '';
+  updateEditorCollections(names);
+}
+function updateEditorCollections(names) {
+  const value = $('#edit-collection-value');
+  value.textContent = names.length ? names.join(', ') : 'All items';
+  if (names.length) value.prepend(collectionIconNode(names[0]));
+  value.title = names.map(name => collectionPath(name).join(' / ')).join(', ');
 }
 function checkedCollections() {
-  return [...new Set([...$('#edit-collections').querySelectorAll('input:checked')].map(input => input.value).concat($('#edit-collection').value.trim() || []))];
+  const selected = new Set([...$('#edit-collections').querySelectorAll('input:checked')].map(input => input.value));
+  const previous = drafts.get(editing?.id)?.collections || (editing ? itemCollections(editing) : []);
+  return [...previous.filter(name => selected.has(name)), ...[...selected].filter(name => !previous.includes(name))];
 }
 function collectionNames() { return [...new Set([...sources.flatMap(source => itemCollections(source)), ...Object.keys(collectionParents), ...Object.values(collectionParents), ...Object.keys(collectionIcons)].filter(Boolean))].sort(); }
 
@@ -918,6 +927,88 @@ function attachMenu(menu, summary, options, above = false) {
   });
 }
 
+let deletedCollections = [];
+async function verifyCollectionLifecycleAccess(name, recovery) {
+  if (!browserLocalViewer) return; // Native mutations check the on-disk registry.
+  if (new URL(location.href).searchParams.has('library')) throw Error('Open your own library to change collections.');
+  const affected = new Set([name]);
+  for (const candidate of Object.keys(collectionParents)) if (collectionPath(candidate).includes(name)) affected.add(candidate);
+  for (const ancestor of collectionPath(name)) affected.add(ancestor);
+  if (recovery) {
+    const parent = recovery.parentId ? Object.keys(collectionIds).find(value => collectionIds[value] === recovery.parentId) : recovery.parent;
+    for (const ancestor of parent ? collectionPath(parent) : []) affected.add(ancestor);
+    for (const [previous, id] of Object.entries(recovery.childIds || {})) {
+      const child = id ? Object.keys(collectionIds).find(value => collectionIds[value] === id) : previous;
+      if (child) for (const ancestor of collectionPath(child)) affected.add(ancestor);
+    }
+  }
+  const ids = new Set([...affected].map(value => collectionIds[value]).filter(Boolean));
+  if (recovery?.collectionId) ids.add(recovery.collectionId);
+  let mounts;
+  try { mounts = JSON.parse(globalThis.localStorage?.getItem('inntake-collection-mounts-v1') || '[]'); }
+  catch { throw Error('Could not verify collection sharing access.'); }
+  if (!Array.isArray(mounts) || mounts.some(row => !row || typeof row !== 'object' || typeof row.collection_id !== 'string' || typeof row.collection_name !== 'string')) throw Error('Could not verify collection sharing access.');
+  const marked = [...affected].some(value => currentSharedRepositories[value]) || mounts.some(row => ids.has(row.collection_id) || ids.has(row.local_parent_id) || affected.has(row.collection_name));
+  // Stable UUIDs identify ordinary private collections too; they are not grants.
+  if (!browserSharingAvailable) {
+    if (marked) throw Error('Connect to the sharing service before changing this shared collection.');
+    return;
+  }
+  const module = await loadShareModule();
+  const client = module.createShareClient();
+  const listed = await client.listOwnerCollections();
+  if (!Array.isArray(listed?.collections) || listed.collections.some(row => !row || typeof row.collection_id !== 'string' || !row.collection_id || typeof row.name !== 'string' || !row.name)) throw Error('Could not verify collection sharing access.');
+  const registered = listed.collections.filter(row => ids.has(row.collection_id) || affected.has(row.name));
+  if (marked && !registered.length) throw Error('Could not verify collection sharing access.');
+  for (const row of registered) {
+    const check = await client.checkOwnerCollectionDeletion(row.collection_id);
+    if (check.safe !== true) throw Error('Close sharing for this collection and its subcollections before changing it.');
+  }
+}
+async function changeCollectionLifecycle(action, name, recoveryId) {
+  if (organizing) return;
+  const parent = collectionParents[name] || '';
+  if (action === 'delete' && !confirm(`Delete “${name}”?\n\nItems stay saved. Subcollections move to ${parent || 'the top level'}. Restore this collection and its memberships from Trash.`)) return;
+  organizing = true;
+  let result;
+  try {
+    const recovery = deletedCollections.find(row => row.recoveryId === recoveryId);
+    await verifyCollectionLifecycleAccess(name, recovery);
+    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action, name, revision: collectionIconRevision, ...(recoveryId ? {recoveryId} : {})})});
+    result = await response.json();
+    if (!response.ok) throw Error(result.error || 'Could not change this collection.');
+  } catch (error) { actionStatus(error.message); return; }
+  finally { organizing = false; }
+  if (action === 'delete' && $('#collection-filter').value === name) $('#collection-filter').value = parent;
+  await loadCatalog(true);
+  actionStatus(action === 'delete' ? 'Collection moved to Trash. Items kept.' : 'Collection restored.', 4000);
+  if (action === 'delete') {
+    const recovery = deletedCollections.findLast(row => row.name === name);
+    const undo = element('button', 'secondary-action', 'Undo');
+    undo.addEventListener('click', () => changeCollectionLifecycle('restore', name, recovery?.recoveryId));
+    $('#action-status').append(document.createTextNode(' '), undo);
+  }
+}
+function renderCollectionTrash() {
+  const section = $('#trash-collections');
+  const trash = $('#archive-filter').value === 'trash';
+  section.hidden = !trash || !deletedCollections.length;
+  $('#trash-items-heading').hidden = !trash;
+  const list = $('#trash-collection-list'); list.replaceChildren();
+  if (!trash) return;
+  for (const recovery of deletedCollections) {
+    const row = element('div', 'trash-collection-row');
+    const title = element('span', '', recovery.name);
+    title.prepend(collectionIconNode(recovery.name, recovery.icon));
+    if (recovery.count) title.append(element('small', 'hint', ` · ${recovery.count}`));
+    const restore = element('button', 'secondary-action', 'Restore');
+    restore.setAttribute('aria-label', `Restore collection ${recovery.name}`);
+    restore.addEventListener('click', () => changeCollectionLifecycle('restore', recovery.name, recovery.recoveryId));
+    row.append(title, restore); list.append(row);
+  }
+}
+
 function collectionMenu(name, inHeader = false) {
   const menu = element('details', 'collection-menu');
   const summary = element('summary', '', '⋯'); summary.setAttribute('aria-label', name ? `Collection actions for ${name}` : 'Library actions');
@@ -927,13 +1018,13 @@ function collectionMenu(name, inHeader = false) {
     ['Edit collection', () => openCollectionDialog(false, null, name)],
     ...(browserSharingAvailable ? [['Share…', () => openShareDialog(name)]] : []),
   ] : [];
-  if (name) actions.push(['Link playlist…', () => openPlaylistLink(name)]);
+  if (name) actions.push(['Link playlist…', () => openPlaylistLink(name)], ['Delete collection…', () => changeCollectionLifecycle('delete', name)]);
   if (inHeader) {
     const show = $('#archive-filter').value !== 'trash';
-    actions.push([show ? 'Trash' : 'Back to items', () => showTrash(show)]);
+    actions.push([show ? 'Go to trash' : 'Back to items', () => showTrash(show)]);
   }
   for (const [label, action] of actions) {
-    const button = element('button', '', label);
+    const button = element('button', label === 'Delete collection…' ? 'delete-action' : '', label);
     button.addEventListener('click', () => { menu.open = false; action(); });
     options.append(button);
   }
@@ -1301,7 +1392,6 @@ async function changeItem(source, patch) {
     else if (editing?.id === source.id) {
       editing = result.source; editorRevision = result.item.revision;
       renderCollectionChecks(result.item.collections);
-      updatePanelCollection(editing);
     }
     updateFilters(); render();
     const message = 'trashed' in patch ? (patch.trashed ? 'Moved to Trash.' : 'Item restored.') :
@@ -1509,18 +1599,13 @@ async function loadIconLibrary() {
     renderIconPicker();
     const refresh = () => {
       if (organizing || draggingItem || draggingCollection) { setTimeout(refresh, 150); return; }
-      if (sources.length) render(); if (editing) updatePanelCollection(editing);
+      if (sources.length) render();
     }; refresh();
   } catch { $('#icon-results').textContent = 'Built-in icons available. Reload this page to retry loading Lucide.'; }
 }
 renderIconPicker();
 $('#icon-custom').addEventListener('input', () => { pickerIcon = $('#icon-custom').value.trim() || null; refreshIconPreview(); });
 $('#icon-reset').addEventListener('click', () => { pickerIcon = null; $('#icon-custom').value = ''; refreshIconPreview(); });
-function updatePanelCollection(source) {
-  const label = $('#entry-collection-label'); label.replaceChildren();
-  for (const name of itemCollections(source)) { const tag = element('span', 'collection-tag', collectionPath(name).join(' / ')); tag.prepend(collectionIconNode(name)); label.append(tag); }
-}
-
 function renderSharedRepositories(repositories) {
   const nav = $('#shared-collections');
   nav.replaceChildren();
@@ -1596,13 +1681,7 @@ function updateFilters() {
   }
   select.value = collections.includes(previous) ? previous : '';
   drawCollectionShortcuts();
-  const suggestions = $('#collections');
-  suggestions.replaceChildren();
-  for (const name of new Set(['Apps', 'Programming languages', ...collections])) {
-    const option = element('option');
-    option.value = name;
-    suggestions.append(option);
-  }
+
 }
 
 function videoStart(value) {
@@ -1629,12 +1708,6 @@ function externalButton(source, className = '') {
   return link;
 }
 
-function setPanelMode(mode) {
-  $('#entry-overview').hidden = mode !== 'overview';
-  $('#edit-form').hidden = mode !== 'edit';
-  $('#overview-tab').setAttribute('aria-pressed', String(mode === 'overview'));
-  $('#edit-tab').setAttribute('aria-pressed', String(mode === 'edit'));
-}
 
 function appendInline(node, text, source) {
   const pattern = /\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`/g;
@@ -1714,6 +1787,8 @@ function linkPreviewImage(url) {
 }
 
 function showOverview(source) {
+  const projection = entryProjection(source);
+  source = {...source, title: projection.title, fullText: projection.body};
   const overview = $('#entry-overview'); overview.replaceChildren();
   const images = source.images || [];
   const linkPreview = genericLinkPreview(source);
@@ -1753,8 +1828,8 @@ function showOverview(source) {
     if (webLink(source.url)) actions.append(sourceLink(source, 'Open source ↗'));
     const copy = contextCopyButton(source); copy.textContent = copyKind(source) === 'link' ? 'Copy link' : 'Copy text'; actions.append(copy); overview.append(actions);
   }
-  const summary = (source.summary || '').replace(/!\[[^\]]*\]\([^)]+\)/g, '').trim();
-  const notes = itemData(source).notes?.trim();
+  const summary = projection.excerpt;
+  const notes = projection.notes;
   if (summary && (!linkPreview || summary !== notes)) { const text = element('p', 'preview-summary'); appendInline(text, summary.length > 550 ? summary.slice(0, 547) + '…' : summary, source); overview.append(text); }
   if (linkPreview) {
     const title = linkPreview.title !== source.title ? linkPreview.title : '';
@@ -1772,10 +1847,30 @@ function showOverview(source) {
   const content = element('div', 'full-note-body'); renderFullNote(source, content); fullNote.append(content); overview.append(fullNote);
 }
 
+function fitVideoCard(card) {
+  // An old span can create implicit tracks when the grid narrows. Release it
+  // before reading CSSOM, which includes those tracks in gridTemplateColumns.
+  card.style.gridColumnEnd = '';
+  const grid = getComputedStyle(cards);
+  const columns = grid.gridTemplateColumns.split(/\s+/).map(Number.parseFloat).filter(width => Number.isFinite(width) && width > 0);
+  const gap = Number.parseFloat(grid.columnGap) || 0;
+  const style = getComputedStyle(card);
+  const padding = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+  // Give YouTube's own controls room without creating extra grid columns on a
+  // narrow phone. Keep the chosen card-size preference for every other card.
+  let span = 0, width = -gap;
+  do { width += (columns[span] || 0) + gap; span++; }
+  while (span < columns.length && width - padding < 480);
+  const value = `span ${span}`;
+  if (card.style.gridColumnEnd !== value) card.style.gridColumnEnd = value;
+}
+
 function clearPlayer() {
   if (!activeVideo) return;
+  activeVideo.layoutObserver.disconnect();
   activeVideo.exitViewport(false);
   activeVideo.media.replaceChildren();
+  activeVideo.card.style.gridColumnEnd = '';
   activeVideo = null;
 }
 
@@ -1800,6 +1895,7 @@ function playVideo(source, media, card) {
   const url = new URL(`https://www.youtube.com/embed/${id}`);
   url.searchParams.set('autoplay', '1');
   url.searchParams.set('playsinline', '1');
+  url.searchParams.set('controls', '1');
   url.searchParams.set('fs', '1');
   url.searchParams.set('start', String(videoStart(source.url)));
   frame.src = url.href;
@@ -1859,9 +1955,16 @@ function playVideo(source, media, card) {
   });
   media.classList.add('playing');
   media.replaceChildren(frame, externalButton(source, 'media-external'), stop, fullscreen);
-  activeVideo = { id: source.id, media, card, exitViewport, updateFullscreen };
+  const sizePlayer = () => fitVideoCard(card);
+  const layoutObserver = new ResizeObserver(sizePlayer);
+  layoutObserver.observe(cards);
+  const previousTop = media.getBoundingClientRect().top;
+  activeVideo = { id: source.id, media, card, exitViewport, updateFullscreen, sizePlayer, layoutObserver };
   // Keep the playing card connected during catalog refreshes and note saves.
   render();
+  requestAnimationFrame(() => {
+    if (activeVideo?.media === media && !placeholder) window.scrollBy(0, media.getBoundingClientRect().top - previousTop);
+  });
 }
 
 function copyKind(source) {
@@ -1903,6 +2006,57 @@ function contextCopyButton(source, className = '') {
     } catch { actionStatus(`Could not copy this ${kind}. Check browser clipboard access and try again.`); }
   });
   return button;
+}
+
+function entryProjection(source) {
+  return globalThis.inntakeEntryText.projectEntry(source, itemData(source), drafts.get(source.id));
+}
+
+function entryTableNotes(source) {
+  const projected = entryProjection(source);
+  const original = (source.userNotes || []).map(note => note.text).join('\n');
+  return [...new Set([original, projected.excerpt, projected.notes].filter(Boolean))].join('\n\n');
+}
+
+function updateCardText(card, source) {
+  const projected = entryProjection(source);
+  const heading = card.querySelector('h2');
+  const title = card.querySelector('.card-title');
+  if (title) title.textContent = projected.title || source.linkPreview?.title || '';
+  else if (heading) heading.textContent = projected.title || '';
+  if (!heading || itemData(source).trashed) return;
+  let anchor = heading;
+  const summaryText = projected.excerpt?.trim() || '';
+  const notesText = projected.notes?.trim() || '';
+  let summary = card.querySelector(':scope > .summary');
+  if (summaryText && summaryText !== notesText) {
+    summary ||= element('p', 'summary'); summary.textContent = summaryText;
+    if (anchor.nextSibling !== summary) anchor.after(summary);
+    anchor = summary;
+  } else summary?.remove();
+  let notes = card.querySelector(':scope > .attached-note');
+  if (notesText && notesText !== summaryText) {
+    notes ||= element('p', 'attached-note compact-note');
+    notes.replaceChildren(element('span', 'note-label', 'Your notes'), document.createTextNode(notesText));
+    if (anchor.nextSibling !== notes) anchor.after(notes);
+  } else notes?.remove();
+  const drag = card.querySelector('.drag-handle');
+  if (drag) drag.setAttribute('aria-label', `Drag ${projected.title}`);
+}
+
+function updateDraftPreview(source) {
+  const latest = sources.find(item => item.id === source.id) || source;
+  // Patch only text nodes; the playing iframe, focused textarea and other cards stay put.
+  const card = [...cards.children].find(card => card.dataset.sourceId === source.id);
+  if (card) updateCardText(card, latest);
+  const row = [...rows.children].find(row => row.dataset.sourceId === source.id);
+  const projected = entryProjection(latest);
+  if (row) {
+    const title = row.querySelector('.row-source-title'); if (title) title.textContent = projected.title;
+    const notes = row.querySelector('[data-label="Notes"]');
+    if (notes) notes.textContent = entryTableNotes(latest) || '—';
+  }
+  if (editing?.id === source.id) $('#editor-title').textContent = projected.title;
 }
 
 function renderCard(source) {
@@ -1957,21 +2111,12 @@ function renderCard(source) {
   const title = element('button', 'card-title', source.title || linkPreview?.title);
   title.addEventListener('click', () => { if (!card.dataset.skipClick) open(); });
   heading.append(title);
-  const summary = source.summary?.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim() || linkPreview?.description;
   card.append(meta, heading);
-  if (summary && (!linkPreview || summary !== item.notes?.trim())) card.append(element('p', 'summary', summary));
-  if (item.notes && (linkPreview || item.notes.trim() !== source.summary?.trim())) {
-    const note = element('p', 'attached-note compact-note');
-    note.append(element('span', 'note-label', 'Your notes'), document.createTextNode(item.notes));
-    card.append(note);
-  }
+  updateCardText(card, source);
   const tags = element('div', 'tags');
   for (const tag of (source.tags || []).filter(tag => !itemCollections(source).includes(tag)).slice(0, 3)) tags.append(element('span', 'tag', tag));
   if (tags.childElementCount) card.append(tags);
   const footer = element('div', 'card-footer');
-  const categoryName = categories.find(([key]) => key === item.category)?.[1] || 'No category';
-  const label = element('span', 'category-label'); label.title = categoryName;
-  label.append(dot(item.category), element('span', 'category-name', categoryName));
   const footerStart = element('div', 'card-footer-start');
   const collections = element('div', 'card-collections');
   for (const name of itemCollections(source)) {
@@ -1980,13 +2125,24 @@ function renderCard(source) {
     tag.addEventListener('click', () => chooseCollection(name)); collections.append(tag);
   }
   if (collections.childElementCount) footerStart.append(collections);
-  footerStart.append(label);
+  if (item.category) {
+    const categoryName = categories.find(([key]) => key === item.category)?.[1] || item.category;
+    const label = element('span', 'category-label'); label.title = categoryName;
+    label.append(dot(item.category), element('span', 'category-name', categoryName));
+    footerStart.append(label);
+  }
   if (!videoId && !source.images?.length) card.append(contextCopyButton(source, 'card-copy'));
   const actions = element('span', 'item-actions');
   const menu = element('details', 'card-actions-menu'); const more = element('summary', '', '⋯'); more.setAttribute('aria-label', `Actions for ${source.title}`);
   const options = element('div');
   const edit = editButton(source); edit.className = ''; edit.textContent = 'Edit note'; options.append(edit);
   edit.addEventListener('click', () => { menu.open = false; });
+  if (browserLocalViewer && videoId) {
+    const refreshTitle = element('button', '', 'Refresh video title');
+    refreshTitle.disabled = refreshingVideoTitles.has(source.id);
+    refreshTitle.addEventListener('click', () => { menu.open = false; void refreshSavedVideoTitle(source, refreshTitle); });
+    options.append(refreshTitle);
+  }
   const move = element('button', '', 'Move to collection…'); move.addEventListener('click', () => { menu.open = false; openMoveDialog(source); }); options.append(move);
   const membership = membershipInView(source);
   if (membership) {
@@ -2000,6 +2156,30 @@ function renderCard(source) {
   footer.append(footerStart, actions);
   card.append(footer);
   return card;
+}
+
+const refreshingVideoTitles = new Set();
+async function refreshSavedVideoTitle(source, button) {
+  if (!browserLocalViewer || refreshingVideoTitles.has(source.id)) return;
+  const expected = {revision: itemData(source).revision, url: source.url, previousTitle: source.title};
+  refreshingVideoTitles.add(source.id); button.disabled = true;
+  actionStatus('Retrieving video title…');
+  try {
+    const {fetchYouTubeMetadata} = await import('./link-metadata.js');
+    const result = await fetchYouTubeMetadata(source.url, {fetch: nativeFetch, language: 'en'});
+    if (result.title === expected.previousTitle) { successStatus('Video title is up to date.'); return; }
+    if (!window.confirm(`Replace saved title with:\n\n${result.title}`)) { actionStatus(''); return; }
+    const response = await libraryFetch(`/api/items/${source.id}/video-title`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({...expected, title: result.title}),
+    });
+    const saved = await response.json();
+    if (!response.ok) throw Error(saved.error || 'Could not save the video title.');
+    refreshingVideoTitles.delete(source.id);
+    await loadCatalog(true);
+    successStatus('Video title updated.');
+  } catch (error) { actionStatus(error.message || 'Could not retrieve the video title.'); }
+  finally { refreshingVideoTitles.delete(source.id); button.disabled = false; }
 }
 
 function copyLinkButton(source) {
@@ -2054,6 +2234,7 @@ function copyLinkButton(source) {
 function renderRow(source) {
   const item = itemData(source);
   const row = element('tr');
+  row.dataset.sourceId = source.id;
   const name = element('td');
   if (item.trashed) {
     name.colSpan = 5;
@@ -2062,7 +2243,8 @@ function renderRow(source) {
     name.append(meta); row.append(name);
     return row;
   }
-  name.append(sourceLink(source, source.title));
+  const title = sourceLink(source, entryProjection(source).title); title.classList.add('row-source-title');
+  name.append(title);
   const meta = element('div', 'row-meta');
   meta.append(dot(item.category), element('span', '', source.id.slice(0, 8)), editButton(source), archiveButton(source), trashButton(source), impactControl(source));
   name.append(meta);
@@ -2079,9 +2261,9 @@ function renderRow(source) {
       link.append(element('br'), sourceLink(attachment, attachment.title || 'Read notes'));
     }
   }
-  const originalNotes = (source.userNotes || []).map(note => note.text).join('\n');
+  const writingNotes = entryTableNotes(source);
   row.append(name, link);
-  for (const [label, value] of [['Notes', [originalNotes, item.notes].filter(Boolean).join('\n\n')], ['Strengths', item.strengths], ['Limitations', item.limitations]]) {
+  for (const [label, value] of [['Notes', writingNotes], ['Strengths', item.strengths], ['Limitations', item.limitations]]) {
     const cell = element('td', '', value || '—');
     cell.dataset.label = label;
     if (!value) cell.dataset.empty = '';
@@ -2136,7 +2318,9 @@ function render() {
   rows.replaceChildren();
   const total = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection)))).length;
   count.textContent = `${visible.length}${visible.length !== total ? ` of ${total}` : ''} ${archiveFilter === 'archived' ? 'archived ' : archiveFilter === 'trash' ? 'deleted ' : ''}${total === 1 ? 'item' : 'items'}`;
-  empty.hidden = visible.length > 0;
+  renderCollectionTrash();
+  if (archiveFilter === 'trash' && deletedCollections.length) count.textContent += ` · ${deletedCollections.length} ${deletedCollections.length === 1 ? 'collection' : 'collections'}`;
+  empty.hidden = visible.length > 0 || archiveFilter === 'trash' && deletedCollections.length > 0;
   const emptyCollection = collection && !sources.some(s => itemCollections(s).some(name => inCollection(name, collection)));
   empty.replaceChildren(
     element('h2', '', archiveFilter === 'trash' && !total ? 'Trash is empty.' : emptyCollection ? 'This collection is ready.' : sources.length ? 'Nothing here matches yet.' : 'A little room for your next big idea.')
@@ -2159,9 +2343,11 @@ function render() {
     if (view === 'table') rows.append(renderRow(source));
     else {
       const card = activeVideo?.id === source.id ? activeVideo.card : renderCard(source);
+      if (activeVideo?.id === source.id) updateCardText(card, source);
       if (cards.children[index] !== card) cards.insertBefore(card, cards.children[index] || null);
     }
   }
+  activeVideo?.sizePlayer();
   if (view === 'cards') for (const card of cards.children) cardLayoutObserver.observe(card);
 }
 
@@ -2287,14 +2473,13 @@ imageStage.addEventListener('keydown', event => {
 const viewerLayoutObserver = new ResizeObserver(() => { if (imageDialog.open && viewerImage.naturalWidth) { if (imageFits) fitViewerImage(); else drawViewerImage(); } }); viewerLayoutObserver.observe(imageStage);
 const viewerToolbarObserver = new ResizeObserver(() => { imageStage.style.top = $('#image-viewer .viewer-toolbar').offsetHeight + 32 + 'px'; }); viewerToolbarObserver.observe($('#image-viewer .viewer-toolbar'));
 
-async function openEditor(source, mode = 'overview') {
+async function openEditor(source) {
   const transition = ++editorTransition;
   if (editing && editing.id !== source.id && !await saveDraft(editing)) return false;
   if (transition !== editorTransition) return false;
-  if (editing?.id !== source.id) { editor.scrollTop = 0; $('#entry-media').replaceChildren(); $('#entry-media').hidden = true; }
+  if (editing?.id !== source.id) { editor.scrollTop = 0; $('#entry-media').replaceChildren(); $('#entry-media').hidden = true; $('#entry-context').open = false; $('#edit-collection-picker').open = false; }
   editing = source;
-  showOverview(source);
-  setPanelMode(mode);
+  if ($('#entry-context').open) showOverview(source);
   const data = drafts.get(source.id) || itemData(source);
   if (data.body === undefined) data.body = (source.fullText || '') + (data.notes ? '\n\n## Recovered unsaved notes\n' + data.notes : '');
   editorRevision = data.revision;
@@ -2304,13 +2489,36 @@ async function openEditor(source, mode = 'overview') {
     else input.value = data[key] || '';
   }
   $('#entry-link').href = localPath(source.path);
-  $('#editor-title').textContent = source.title;
-  updatePanelCollection(source);
-  $('#save-status').textContent = drafts.has(source.id) ? 'Unsaved changes' : 'Autosave on';
+  $('#editor-title').textContent = entryProjection(source).title;
+  editorSaveState(drafts.has(source.id) ? 'Recovered unsaved changes.' : 'Autosave on', drafts.has(source.id));
   editor.hidden = false;
   document.body.classList.add('editor-open');
   syncWorkspaceLayout();
   return true;
+}
+
+function refreshCleanEditor(source) {
+  const latest = itemData(source);
+  if (latest.revision === editorRevision) return;
+  if (drafts.has(source.id)) {
+    editorSaveState('Entry changed elsewhere. Copy any draft, then load the latest entry to merge changes.', true);
+    return;
+  }
+  const input = fields.body, before = input.value;
+  const selected = document.activeElement === input ? [input.selectionStart, input.selectionEnd, input.selectionDirection] : null;
+  for (const [key, field] of Object.entries(fields)) {
+    if (key === 'collections') renderCollectionChecks(latest.collections || itemCollections(source));
+    else if (key === 'core') field.checked = Boolean(latest[key]);
+    else field.value = latest[key] || '';
+  }
+  if (selected) input.setSelectionRange(globalThis.inntakeEntryText.mapSelection(before, input.value, selected[0]), globalThis.inntakeEntryText.mapSelection(before, input.value, selected[1]), selected[2]);
+  editorRevision = latest.revision;
+  editorSaveState('Autosave on');
+}
+
+function editorSaveState(message, recover = false) {
+  $('#save-status').textContent = message;
+  $('#editor-recovery').hidden = !recover;
 }
 
 function captureDraft() {
@@ -2318,8 +2526,9 @@ function captureDraft() {
   const data = Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, key === 'core' ? input.checked : key === 'collections' ? checkedCollections() : input.value]));
   data.revision = drafts.get(editing.id)?.revision ?? editorRevision;
   drafts.set(editing.id, data);
+  updateDraftPreview(editing);
   persistDrafts();
-  $('#save-status').textContent = 'Waiting to save…';
+  editorSaveState('Waiting to save…');
   clearTimeout(autosaveTimer);
   const source = editing;
   autosaveTimer = setTimeout(() => saveDraft(source), 500);
@@ -2334,7 +2543,7 @@ async function saveDraft(source) {
   if (!draft) return true;
   saving = true;
   $('#save-item').disabled = true;
-  if (editing?.id === source.id) $('#save-status').textContent = 'Saving…';
+  if (editing?.id === source.id) editorSaveState('Saving…');
   const request = (async () => {
     try {
       const response = await libraryFetch(`/api/items/${source.id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) });
@@ -2346,13 +2555,13 @@ async function saveDraft(source) {
       else drafts.get(source.id).revision = result.item.revision;
       if (editing?.id === source.id) editorRevision = result.item.revision;
       persistDrafts();
-      if (editing?.id === source.id) $('#save-status').textContent = drafts.has(source.id) ? 'Waiting to save…' : 'Saved';
+      if (editing?.id === source.id) editorSaveState(drafts.has(source.id) ? 'Waiting to save…' : 'Saved');
       actionStatus(result.warning || '');
       updateFilters();
       render();
       return true;
     } catch (error) {
-      if (editing?.id === source.id) $('#save-status').textContent = `${error.message} Copy your draft before loading the latest entry, or retry Save now.`;
+      if (editing?.id === source.id) editorSaveState(`${error.message} Retry saving, or copy your draft before loading the latest entry.`, true);
       actionStatus('Changes are not saved yet. Your draft is retained; use Copy draft if you need to merge changes.');
       return false;
     }
@@ -2388,10 +2597,20 @@ for (const [key, , label] of categories) {
   $('#capture-category').append(option.cloneNode(true));
 }
 for (const input of Object.values(fields)) input.addEventListener('input', captureDraft);
-$('#edit-collection').addEventListener('input', captureDraft);
+const editorCollectionPicker = $('#edit-collection-picker');
+document.addEventListener('pointerdown', event => { if (!editorCollectionPicker.contains(event.target)) editorCollectionPicker.open = false; });
+editorCollectionPicker.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && editorCollectionPicker.open) { event.stopPropagation(); editorCollectionPicker.open = false; editorCollectionPicker.querySelector('summary').focus(); }
+});
 $('#close-editor').addEventListener('click', closeEditor);
-$('#overview-tab').addEventListener('click', () => { if (editing) { showOverview(sources.find(s => s.id === editing.id) || editing); setPanelMode('overview'); } });
-$('#edit-tab').addEventListener('click', () => setPanelMode('edit'));
+$('#entry-context').addEventListener('toggle', () => {
+  if ($('#entry-context').open && editing) showOverview(sources.find(source => source.id === editing.id) || editing);
+});
+$('#save-item').addEventListener('click', async () => {
+  if (!editing) return;
+  captureDraft();
+  await saveDraft(editing);
+});
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !editor.hidden && !document.querySelector('dialog[open]')) closeEditor(); });
 $('#edit-form').addEventListener('submit', async event => {
   event.preventDefault();
@@ -3363,6 +3582,7 @@ async function loadCatalog(manual = false) {
     // A save can begin while the fetch is in flight. Let its result win.
     if (saving || captureSaving || iconSaving || organizing || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
     catalogVersion = catalog.version;
+    deletedCollections = catalog.deletedCollections || [];
     collectionIds = catalog.collectionIds || {};
     currentSharedRepositories = catalog.sharedRepositories || {};
     renderSharedRepositories(currentSharedRepositories);
@@ -3381,15 +3601,11 @@ async function loadCatalog(manual = false) {
     if (editing) {
       const previous = editing;
       editing = sources.find(source => source.id === editing.id) || editing;
-      updatePanelCollection(editing);
-      if (editing.title !== previous.title) $('#editor-title').textContent = editing.title;
-      if (!$('#entry-overview').hidden && (editing.title !== previous.title || editing.summary !== previous.summary || ['title', 'description', 'image'].some(key => editing.linkPreview?.[key] !== previous.linkPreview?.[key]))) {
+      if (editing.title !== previous.title) $('#editor-title').textContent = entryProjection(editing).title;
+      if ($('#entry-context').open && (editing.title !== previous.title || editing.summary !== previous.summary || ['title', 'description', 'image'].some(key => editing.linkPreview?.[key] !== previous.linkPreview?.[key]))) {
         showOverview(editing);
       }
-      if (annotations[editing.id]) {
-        const latest = itemData(editing);
-        if (latest.revision !== editorRevision) $('#save-status').textContent = 'Entry changed elsewhere. Copy any draft, then load the latest entry to merge changes.';
-      }
+      if (annotations[editing.id]) refreshCleanEditor(editing);
     }
     updateFilters();
     render();
@@ -3678,10 +3894,10 @@ $('#reload-entry').addEventListener('click', async () => {
     collectionIcons = catalog.collectionIcons || {};
     collectionIconRevision = catalog.collectionIconsRevision ?? null;
     catalogVersion = catalog.version;
-    await openEditor(source, 'edit');
+    await openEditor(source);
     updateFilters();
     render();
-  } catch (error) { $('#save-status').textContent = error.message; }
+  } catch (error) { editorSaveState(error.message, true); }
 });
 let initialStyle;
 try { initialStyle = localStorage.getItem(styleKey); } catch {}

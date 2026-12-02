@@ -1,5 +1,8 @@
 // Deterministic public YouTube metadata. No API key, model or third-party proxy.
 const videoId = /^[A-Za-z0-9_-]{11}$/;
+// Derived results from an unqualified request are never assumed English.
+const storedMetadataKey = id => 'title:v2:en:' + id;
+const restoredMetadataKey = key => /^title:v2:en:[A-Za-z0-9_-]{11}$/.test(key) ? key.slice('title:v2:en:'.length) : null;
 const text = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
 
 export function youtubeVideoId(value) {
@@ -34,6 +37,36 @@ function metadata(value) {
   return {title, author: text(value.author_name || value.author), thumbnailUrl};
 }
 
+// Shared by automatic placeholder repair and an explicit, confirmed title refresh.
+export async function fetchYouTubeMetadata(url, {
+  fetch: network = globalThis.fetch?.bind(globalThis), language = 'en', signal,
+  timeoutMs = 8000, setTimer = setTimeout, clearTimer = clearTimeout,
+} = {}) {
+  const id = youtubeVideoId(url);
+  if (!id) throw Error('Choose a YouTube video.');
+  if (globalThis.navigator?.onLine === false) throw Error('You are offline. Try again when connected.');
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, {once: true});
+  const timer = setTimer(abort, timeoutMs);
+  try {
+    const endpoint = new URL('https://www.youtube.com/oembed');
+    endpoint.searchParams.set('url', 'https://www.youtube.com/watch?v=' + id);
+    endpoint.searchParams.set('format', 'json');
+    // This requests a preference; YouTube may return the original/default title.
+    const requestedLanguage = 'en';
+    endpoint.searchParams.set('hl', requestedLanguage);
+    const response = await network(endpoint, {mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: controller.signal, headers: {'Accept-Language': requestedLanguage}});
+    if (!response.ok) throw Error('YouTube metadata is temporarily unavailable.');
+    const raw = await response.text();
+    if (raw.length > 100000) throw Error('YouTube metadata response was too large.');
+    const result = metadata(JSON.parse(raw));
+    if (!result) throw Error('YouTube did not return a video title.');
+    return result;
+  } finally { clearTimer(timer); signal?.removeEventListener('abort', abort); }
+}
+
 export function createYouTubeMetadataQueue({
   fetch: network = globalThis.fetch?.bind(globalThis), readState = async () => null, writeState = async () => {},
   applyMetadata, now = Date.now, online = () => globalThis.navigator?.onLine !== false,
@@ -48,9 +81,10 @@ export function createYouTubeMetadataQueue({
   let disposed = false, wake, saving = Promise.resolve();
   const usable = () => !disposed && online() && visible();
   const ready = Promise.resolve().then(readState).then(saved => {
-    for (const [id, row] of Object.entries(saved?.cache || {}).slice(-200)) {
+    for (const [stored, row] of Object.entries(saved?.cache || {}).slice(-200)) {
+      const id = restoredMetadataKey(stored);
       const result = metadata(row);
-      if (videoId.test(id) && result && Number.isFinite(row.expiresAt) && row.expiresAt > now()) cache.set(id, {...result, expiresAt: row.expiresAt});
+      if (id && videoId.test(id) && result && Number.isFinite(row.expiresAt) && row.expiresAt > now()) cache.set(id, {...result, expiresAt: row.expiresAt});
     }
     for (const [id, row] of Object.entries(saved?.retries || {}).slice(-200)) {
       if (videoId.test(id) && Number.isInteger(row.attempts) && row.attempts >= 0 && row.attempts <= 3 &&
@@ -61,7 +95,7 @@ export function createYouTubeMetadataQueue({
   function persist() {
     while (cache.size > 200) cache.delete(cache.keys().next().value);
     while (retries.size > 200) retries.delete(retries.keys().next().value);
-    const snapshot = {version: 1, cache: Object.fromEntries(cache), retries: Object.fromEntries(retries)};
+    const snapshot = {version: 1, cache: Object.fromEntries([...cache].map(([key, value]) => [storedMetadataKey(key), value])), retries: Object.fromEntries(retries)};
     // Derived metadata failure must never block capture or overwrite library data.
     saving = saving.then(() => writeState(snapshot)).catch(() => {});
     return saving;
@@ -75,19 +109,10 @@ export function createYouTubeMetadataQueue({
   async function lookup(id) {
     const controller = new AbortController();
     controllers.add(controller);
-    const timer = setTimer(() => controller.abort(), timeoutMs);
     try {
-      const endpoint = new URL('https://www.youtube.com/oembed');
-      endpoint.searchParams.set('url', 'https://www.youtube.com/watch?v=' + id);
-      endpoint.searchParams.set('format', 'json');
-      const response = await network(endpoint, {mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: controller.signal});
-      if (!response.ok) throw Error('YouTube metadata is temporarily unavailable.');
-      const raw = await response.text();
-      if (raw.length > 100000) throw Error('YouTube metadata response was too large.');
-      const result = metadata(JSON.parse(raw));
-      if (!result) throw Error('YouTube did not return a video title.');
-      return result;
-    } finally { clearTimer(timer); controllers.delete(controller); }
+      return await fetchYouTubeMetadata('https://www.youtube.com/watch?v=' + id,
+        {fetch: network, signal: controller.signal, timeoutMs, setTimer, clearTimer});
+    } finally { controllers.delete(controller); }
   }
 
   function schedule() {

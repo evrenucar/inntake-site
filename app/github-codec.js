@@ -12,7 +12,7 @@ const forbiddenSettingsKeys = new Set([
 ]);
 const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds',
+  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
 ]);
 const has = (value, key) => Object.hasOwn(value, key);
 
@@ -142,6 +142,7 @@ function itemFrom(path, files, archive, skipImage = false) {
   if (image) item.image = 'data:image/' + image.type + ';base64,' + base64(image.bytes);
   if (meta.browser_capture_hash) item.captureHash = meta.browser_capture_hash;
   if (meta.youtube_author) item.youtubeAuthor = meta.youtube_author;
+  if (meta.browser_link_preview) item.linkPreview = meta.browser_link_preview;
   if (['manual', 'automatic', 'metadata'].includes(meta.browser_title_source)) item.titleSource = meta.browser_title_source;
   return {meta, item};
 }
@@ -251,6 +252,11 @@ function* encodeWorkspaceSteps(library, files, original) {
     if (item.captureHash && before?.captureHash !== item.captureHash) { meta.browser_capture_hash = item.captureHash; changed = true; }
     if (item.youtubeAuthor && before?.youtubeAuthor !== item.youtubeAuthor) { meta.youtube_author = item.youtubeAuthor; changed = true; }
     if (item.titleSource && before?.titleSource !== item.titleSource) { meta.browser_title_source = item.titleSource; changed = true; }
+    if (item.linkPreview && !equal(before?.linkPreview, item.linkPreview)) {
+      meta.browser_link_preview = item.linkPreview;
+      if (item.linkPreview.image) meta.source_paths = [...new Set([...(meta.source_paths || []),item.linkPreview.image])];
+      changed = true;
+    }
     if (item.image && item.image !== before?.image) {
       const image = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]+=*)$/.exec(item.image);
       if (!image) throw new Error('Invalid captured image.');
@@ -271,11 +277,17 @@ function* encodeWorkspaceSteps(library, files, original) {
       changed = true;
     }
   }
-  for (const key of ['youtubeRequests', 'youtubePlaylists']) {
+  for (const key of ['youtubeRequests', 'youtubePlaylists', 'collectionTrash']) {
     if (!equal(original.settings[key] || [], library.settings[key] || [])) {
       settings[key] = library.settings[key] || [];
       changed = true;
     }
+  }
+  if (has(library.settings, 'collectionTrash') && !library.settings.collectionRecovery?.pending && has(settings, 'collectionRecovery')) {
+    delete settings.collectionRecovery; changed = true;
+  }
+  if (library.settings.collectionRecovery?.pending && !equal(settings.collectionRecovery, library.settings.collectionRecovery)) {
+    settings.collectionRecovery = library.settings.collectionRecovery; changed = true;
   }
   const origIds = original.settings.collectionIds || {};
   const nextIds = library.settings.collectionIds || {};

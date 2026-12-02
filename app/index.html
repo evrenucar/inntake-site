@@ -168,7 +168,6 @@
     #icon-preview { display: inline-flex; align-items: center; justify-content: center; width: 42px; height: 42px; border: 1px solid var(--line); border-radius: 9px; margin-top: 12px; font-size: 22px; }
     #icon-preview svg { width: 25px; height: 25px; }
     #icon-status { font-size: 12px; color: var(--muted); }
-    #entry-collection-label { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; margin: 8px 0; }
     .drag-handle { border: 0; padding: 0 5px; background: transparent; color: var(--muted); cursor: grab; touch-action: none; }
     body.dragging-card { user-select: none; cursor: grabbing; }
     .card-actions-menu { position: relative; margin-left: auto; }
@@ -177,8 +176,10 @@
     :is(.card-actions-menu, .collection-menu):not([open]) > div { display: none; }
     :is(.card-actions-menu, .collection-menu) > div { visibility: hidden; overflow-y: auto; overscroll-behavior: contain; }
     :is(.card-actions-menu, .collection-menu)[open] > div[data-menu-positioned] { visibility: visible; }
-    .card-actions-menu button { display: block; width: 100%; text-align: left; border: 0; padding: 8px; background: transparent; font-size: 12px; overflow-wrap: anywhere; }
-    .card-actions-menu button:hover { background: #ffffff08; }
+    .card-actions-menu[open] > div { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
+    .card-actions-menu > div > button { display: block; box-sizing: border-box; width: 100%; height: 40px; min-height: 40px; margin: 0; padding: 10px 12px; border: 0; text-align: left; background: transparent; font-size: 12px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-actions-menu > div > button:is(:hover, :focus-visible) { background: #ffffff08; }
+    @media (max-width: 700px) { .card-actions-menu > div > button { height: 44px; min-height: 44px; padding-block: 12px; } }
     .delete-action { color: #ffb4ac; }
     #collection-breadcrumbs { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; font-size: 12px; }
     #collection-breadcrumbs button { border: 0; padding: 3px; background: transparent; font-size: 12px; }
@@ -228,8 +229,17 @@
     #settings-report a { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
     #backup-status:empty { margin: 0; }
     .collection-count { font-size: 11px; color: var(--muted); margin-left: 3px; font-variant-numeric: tabular-nums; }
-    #edit-collections { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; max-height: 210px; overflow: auto; }
-    #entry-collection-label { flex-wrap: wrap; }
+    #edit-collection-picker { position: relative; }
+    #edit-collection-picker > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; }
+    #edit-collection-picker > summary::-webkit-details-marker { display: none; }
+    #edit-collection-picker > summary::after { content: ''; width: 7px; height: 7px; flex: none; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(45deg) translateY(-2px); }
+    #edit-collection-value { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    #edit-collection-value .collection-icon { width: 17px; height: 17px; margin-right: 7px; vertical-align: middle; }
+    #edit-collections { position: absolute; z-index: 4; left: 0; right: 0; display: flex; flex-direction: column; gap: 4px; padding: 6px; margin-top: 5px; max-height: 240px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 8px; background: var(--card); box-shadow: 0 8px 24px #0005; }
+    #edit-collection-picker:not([open]) > #edit-collections { display: none; }
+    #edit-collections .check { min-height: 38px; padding: 6px; margin: 0; border-radius: 5px; }
+    #edit-collections .check:hover { background: #ffffff09; }
+    #edit-collections .collection-icon { width: 18px; height: 18px; flex: none; }
     :root { --accent: #b9cfaa; --glow-a: #345540; --glow-b: #52552c; --glow-c: #343c55; --background: #141b18; --card: #202723; --line: #c5d6ca22; --muted: #b3bcb4; }
     body { font-size: 16px; isolation: isolate; }
     .ambient { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
@@ -592,6 +602,11 @@ body.compact-navigation .ambient div { width: 120vw; }
     body[data-card-size="compact"] .media-external { top: 4px; right: 4px; width: 24px; height: 24px; font-size: 17px; }
     body[data-card-size="compact"] .media-copy { bottom: 4px; right: 4px; width: 24px; height: 24px; font-size: 16px; }
     body[data-card-size="compact"] .card .media-play { bottom: 4px; left: 4px; min-height: 26px; padding: 3px 6px; font-size: 11px; }
+    #trash-collections { margin: 0 0 28px; }
+    #trash-collections h2, #trash-items-heading { font-size: 15px; color: var(--muted); margin: 0 0 12px; }
+    .trash-collection-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+    .trash-collection-row > span { overflow-wrap: anywhere; min-width: 0; }
+    .trash-collection-row > button { flex: none; min-height: 40px; }
     #trash-back { display: inline-flex; align-items: center; gap: 6px; padding-inline: 9px; }
     #trash-back svg { flex: 0 0 16px; width: 16px; height: 16px; }
 
@@ -877,7 +892,7 @@ body.compact-navigation .ambient div { width: 120vw; }
       & .page-heading { grid-area: 1 / 1; }
       & #view-title { gap: 8px; }
       & .view-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      & .header-actions { grid-area: 1 / 2; width: 100%; min-width: 0; gap: 6px; }
+      & .header-actions { grid-area: 1 / 2; width: 100%; min-width: 0; gap: 14px; }
       & .header-actions #search { flex: 1; min-width: 0; width: 100%; }
       & .capture-buttons { grid-area: 1 / 3; justify-self: end; flex-wrap: nowrap; gap: 12px; }
       & #collection-breadcrumbs { margin-bottom: 4px; }
@@ -903,7 +918,7 @@ body.compact-navigation .ambient div { width: 120vw; }
       & .capture-buttons { grid-area: 1 / 2; gap: 8px; }
       & .capture-buttons button { font-size: 13px; padding-inline: 8px; }
       & .capture-buttons .work-glyph { width: 13px; height: 13px; margin-inline-end: 3px; }
-      & .header-actions { grid-area: 2 / 1 / auto / 3; }
+      & .header-actions { grid-area: 2 / 1 / auto / 3; gap: 8px; }
       & :is(.desk-destination, #linked-playlists) { grid-area: auto / 1 / auto / 3; }
     }
     :root[data-library-style="inn"] main.narrow-content .library-header .page-heading { padding: 5px 7px; }
@@ -1061,6 +1076,8 @@ body.compact-navigation .ambient div { width: 120vw; }
     </div>
     <p id="action-status" role="status" hidden></p>
     <p id="catalog-warning" role="status" hidden></p>
+    <section id="trash-collections" hidden aria-labelledby="trash-collections-heading"><h2 id="trash-collections-heading">Collections</h2><div id="trash-collection-list"></div></section>
+    <h2 id="trash-items-heading" hidden>Items</h2>
     <div id="cards" aria-label="References"></div>
     <div id="table-wrap" hidden><table><thead><tr><th>Name</th><th>Link</th><th>Notes</th><th>Strengths</th><th>Limitations</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="empty" hidden></div>
@@ -1071,22 +1088,26 @@ body.compact-navigation .ambient div { width: 120vw; }
     <div id="editor-divider" role="separator" aria-label="Resize notes panel" aria-orientation="vertical" tabindex="0"></div>
     <button class="close" id="close-editor" aria-label="Close item">×</button>
     <h2 id="editor-title"></h2>
-    <div id="entry-collection-label"></div>
     <a id="entry-link" target="_blank" rel="noopener noreferrer" hidden>Open Markdown entry ↗</a>
     <div id="entry-media" hidden></div>
-    <div class="panel-tabs"><button id="overview-tab" aria-pressed="true">Overview</button><button id="edit-tab" aria-pressed="false">Edit</button></div>
-    <div id="entry-overview"></div>
     <form id="edit-form">
       <label class="field">Category<select id="edit-category"><option value="">No category</option></select></label>
-      <label class="field">Collections (optional)</label><div id="edit-collections"></div>
-      <label class="field">New collection (optional)<input id="edit-collection" class="collection-input" list="collections" placeholder="Leave blank, or add a collection" maxlength="100"></label>
-      <datalist id="collections"></datalist>
+      <div class="field"><span id="edit-collections-label">Collections</span>
+        <details id="edit-collection-picker">
+          <summary aria-labelledby="edit-collections-label edit-collection-value"><span id="edit-collection-value">All items</span></summary>
+          <div id="edit-collections" role="group" aria-labelledby="edit-collections-label"></div>
+        </details>
+      </div>
       <label class="check field"><input id="edit-core" type="checkbox">Core idea or essential reference</label>
-      <label class="field">Full entry<textarea id="edit-body" maxlength="100000" style="min-height:380px" placeholder="Edit the full entry in Markdown…"></textarea></label>
-      <p class="hint">Markdown headings keep your notes, source claims, and decisions distinct. Original attachments stay unchanged.</p>
-      <div class="dialog-footer"><button id="save-item" type="submit">Save now</button><span id="save-status" role="status">Autosave on</span></div>
-      <div class="dialog-footer"><button id="copy-draft" class="secondary-action" type="button">Copy draft</button><button id="reload-entry" class="secondary-action" type="button">Load latest entry</button></div>
+      <label class="field">Full entry<textarea id="edit-body" maxlength="100000" style="min-height:380px" placeholder="Write your notes here…"></textarea></label>
+      <p id="save-status" class="hint" role="status">Autosave on</p>
+      <div id="editor-recovery" class="dialog-footer" hidden>
+        <button id="save-item" class="secondary-action" type="button">Retry save</button>
+        <button id="copy-draft" class="secondary-action" type="button">Copy draft</button>
+        <button id="reload-entry" class="secondary-action" type="button">Load latest entry</button>
+      </div>
     </form>
+    <details id="entry-context"><summary>Source &amp; preview</summary><div id="entry-overview"></div></details>
   </aside>
   <dialog id="capture-dialog" aria-labelledby="capture-title" closedby="any">
     <button class="close" id="capture-close" aria-label="Close link form">×</button>
