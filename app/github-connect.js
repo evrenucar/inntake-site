@@ -130,6 +130,7 @@ export function createServiceClient({
   const credentialListeners = new Set();
   function clearSyncCredentials() {
     credentialEpoch++;
+    transport = null;
     for (const clear of credentialListeners) clear();
   }
   globalThis.window?.addEventListener?.('inntake-connection-changed', clearSyncCredentials);
@@ -154,6 +155,7 @@ export function createServiceClient({
   }
 
   async function probeHealth() {
+    transport = null;
     try {
       const response = await network(urlFor('/api/health'), {
         method: 'GET',
@@ -167,7 +169,10 @@ export function createServiceClient({
       if (!data || data.app !== 'inntake-library-access') {
         return {available: false, status: response.status, app: data?.app || null};
       }
-      transport = data.capabilities?.transport === 'github-direct' ? 'github-direct' : 'archive';
+      const declaredTransport = data.capabilities?.transport;
+      const nonLiveArchive = data.providerMode === 'simulation' || data.simulated === true || (data.providerMode === 'live' && data.liveConfigured === false);
+      transport = declaredTransport === 'github-direct' ? 'github-direct' :
+        nonLiveArchive && (declaredTransport === undefined || declaredTransport === 'archive') ? 'archive' : null;
       return {
         available: true,
         app: data.app,
@@ -258,13 +263,24 @@ export function createServiceClient({
     origin,
     probeHealth,
     getTransport: async () => {
-      if (transport === null) await probeHealth();
-      return transport || 'archive';
+      const health = transport === null ? await probeHealth() : null;
+      if (transport === null) {
+        const error = new Error('Direct GitHub sync could not be verified. Changes are saved on this device. Try again later.');
+        error.code = 'sync_transport_unavailable'; error.retryable = true;
+        if (health?.status >= 400) error.status = health.status;
+        throw error;
+      }
+      return transport;
     },
     get credentialEpoch() { return credentialEpoch; },
     clearSyncCredentials,
     onCredentialsChanged: clear => { credentialListeners.add(clear); return () => credentialListeners.delete(clear); },
     getSyncToken: binding => request('/api/github/sync/token', {method: 'POST', body: binding}),
+    getPublicationStatus: () => request('/api/github/publication/status'),
+    createPublicationRepository: payload => request('/api/github/publication/create', {method: 'POST', body: payload}),
+    bindPublicationRepository: payload => request('/api/github/publication/bind', {method: 'POST', body: payload}),
+    unbindPublicationRepository: async () => { clearSyncCredentials(); return request('/api/github/publication/unbind', {method: 'POST', body: {}}); },
+    getPublicationToken: binding => request('/api/github/publication/token', {method: 'POST', body: binding}),
     ensureSession,
     request,
     getStatus: () => request('/api/github/status'),

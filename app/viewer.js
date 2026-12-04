@@ -1153,7 +1153,7 @@ function collectionMenu(name, inHeader = false) {
   const actions = name ? [
     ['New subcollection', () => openCollectionDialog(true, name)],
     ['Edit collection', () => openCollectionDialog(false, null, name)],
-    ...(browserSharingAvailable ? [['Share…', () => openShareDialog(name)]] : []),
+    ...((browserLocalViewer || browserSharingAvailable) ? [['Share…', () => openShareDialog(name)]] : []),
   ] : [];
   if (name) actions.push(['Link playlist…', () => openPlaylistLink(name)], ['Delete collection…', () => changeCollectionLifecycle('delete', name)]);
   if (inHeader) {
@@ -4205,6 +4205,7 @@ if (browserLocalViewer) {
 $('#share-dialog-close')?.addEventListener('click', () => $('#share-dialog')?.close());
 
 async function openShareDialog(collectionName) {
+  if (browserLocalViewer && window.__inntakeOpenPublication) return window.__inntakeOpenPublication(collectionName);
   if (!browserSharingAvailable) { actionStatus('Collection sharing is not available on this connection.'); return; }
   const mod = await loadShareModule();
   const client = mod.createShareClient({

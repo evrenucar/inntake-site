@@ -170,6 +170,7 @@ async function perform(manual) {
     }
     attention('');
     if (!result.unchanged) window.dispatchEvent(new Event('inntake-library-imported'));
+    window.dispatchEvent(new Event('inntake-own-sync-complete'));
     report(result.unchanged ? 'Up to date' : 'Synced ' + result.items + (result.items === 1 ? ' item · ' : ' items · ') + showTime(result.timestamp));
     return result;
   } catch (err) {
@@ -299,6 +300,7 @@ if (connectRoot) {
     onStatusChange: () => renderUpgrade(),
     onConnectionChanged: notifyConnectionChange,
     onSyncComplete: async () => {
+      window.dispatchEvent(new Event('inntake-own-sync-complete'));
       const wasUpgrading = Boolean(await upgrade.pending());
       await upgrade.complete();
       await restoreConnection();

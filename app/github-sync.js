@@ -410,6 +410,16 @@ function buildKnownBlobs(cached, limit = 48000) {
 
 export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, store = defaultStore} = {}) {
   const direct = await client?.getTransport?.() === 'github-direct';
+  function requirePublicationDirect(library) {
+    if (!direct && library.settings?.publications !== undefined) {
+      throw Object.assign(Error('Sharing settings are saved on this device. Direct GitHub sync must be available before they can sync.'), {code: 'publication_direct_required', retryable: true});
+    }
+  }
+  if (!direct) {
+    // Never put owner share keys/control records into a legacy broker archive.
+    const local = await store.exclusive(async () => load(await store.libraryView()));
+    requirePublicationDirect(local);
+  }
   if (direct) {
     const key = JSON.stringify([binding?.ownerId, binding?.bindingId, binding?.repoId, binding?.repoFullName, binding?.branch]);
     let cached = directClients.get(client);
@@ -540,6 +550,8 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       imports: (await store.readValue('state', 'assets'))?.pending || {},
     }));
     const local = load(view);
+    requirePublicationDirect(local);
+    requirePublicationDirect(remoteLibrary);
     const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes, resolutions);
     if (merged.conflicts) return merged;
 

@@ -1,0 +1,211 @@
+import {projectShare, sealShare, generateShareKey, generateShareId, encodeShareKey, decodeShareKey, makeShareUrl} from './share-bundle.js';
+import {createPublicationClient, validPublicationBinding, publicationBlobSha} from './publication-direct.js';
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const idPattern = /^[A-Za-z0-9_-]{22}$/;
+const keyPattern = /^[A-Za-z0-9_-]{43}$/;
+const clone = value => JSON.parse(JSON.stringify(value));
+function controls(library) {
+  const value = library.settings?.publications;
+  if (value === undefined) return {version: 1, binding: null, shares: {}};
+  if (!value || value.version !== 1 || typeof value.shares !== 'object' || Array.isArray(value.shares)) throw Error('Sharing settings need attention. Sync before making changes.');
+  for (const [root, row] of Object.entries(value.shares)) {
+    if (!uuid.test(root) || !row || !idPattern.test(row.id) || !['pending', 'published', 'stopping', 'stopped'].includes(row.state) ||
+        row.state !== 'stopped' && !keyPattern.test(row.key) || row.previousId && !idPattern.test(row.previousId)) throw Error('Sharing settings need attention. Sync before making changes.');
+  }
+  return clone(value);
+}
+function rootName(library, rootId) { return Object.keys(library.settings?.collectionIds || {}).find(name => library.settings.collectionIds[name] === rootId && library.collections.includes(name)); }
+async function snapshotDigest(snapshot) {
+  const sha = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(n => n.toString(16).padStart(2, '0')).join('');
+  const assets = [];
+  for (const asset of snapshot.assets) assets.push({id: asset.id, mime: asset.mime, sha256: await sha(asset.bytes)});
+  return sha(new TextEncoder().encode(JSON.stringify({...snapshot, assets})));
+}
+// All control records, including fragment keys, are normal private library settings.
+// Mutation intents reach the private repo before their public Git commit.
+export function createPublicationManager({broker, readLibrary, updateLibrary, readAsset, syncPrivate, baseUrl,
+  transportFactory = createPublicationClient, clock = () => new Date().toISOString()} = {}) {
+  let queue = Promise.resolve(), transportCache;
+  function transportFor(binding) {
+    if (transportCache?.bindingId !== binding.bindingId) {
+      transportCache?.client.dispose?.();
+      transportCache = {bindingId: binding.bindingId, client: transportFactory({broker, binding})};
+    }
+    return transportCache.client;
+  }
+  const inFlight = new Map();
+  const serial = work => { const result = queue.then(work); queue = result.catch(() => {}); return result; };
+  function oneAction(action, rootId, work) {
+    const key = action + ':' + rootId;
+    if (inFlight.has(key)) return inFlight.get(key);
+    const result = serial(work).finally(() => inFlight.delete(key));
+    inFlight.set(key, result);
+    return result;
+  }
+  async function change(work) {
+    return updateLibrary(library => {
+      const config = controls(library);
+      work(config, library);
+      library.settings.publications = clone(config);
+      return config;
+    });
+  }
+  async function connection(config) {
+    const status = await broker.getPublicationStatus();
+    const binding = status?.binding;
+    if (!validPublicationBinding(binding)) throw Error('Set up a public publishing repository first.');
+    if (config.binding && (binding.bindingId !== config.binding.bindingId || binding.repoId !== config.binding.repoId || binding.ownerId !== config.binding.ownerId)) throw Error('The publishing repository differs from your private sharing settings. Connect the original repository.');
+    return binding;
+  }
+  function link(config, row) {
+    if (!row?.key || !validPublicationBinding(config.binding)) return '';
+    const [owner, repo] = config.binding.repoFullName.split('/');
+    return makeShareUrl(baseUrl, {owner, repo, shareId: row.id, branch: config.binding.branch}, decodeShareKey(row.key));
+  }
+  async function state(rootId) {
+    const library = await readLibrary(), config = controls(library), row = config.shares[rootId];
+    return {name: rootName(library, rootId), binding: config.binding, publication: row || null, url: link(config, row)};
+  }
+  async function assertIntent(rootId, id, desiredState) {
+    const library = await readLibrary(), config = controls(library), row = config.shares[rootId];
+    if (!row || row.id !== id || row.state !== desiredState) throw Error('Sharing changed on another device. Review the current settings.');
+    return {library, config, row};
+  }
+  async function publishWork(rootId, {rotate = false, automatic = false} = {}) {
+    if (!uuid.test(rootId)) throw Error('Choose a saved collection to share.');
+    if (!automatic) await syncPrivate();
+    let library = await readLibrary(), config = controls(library), row = config.shares[rootId];
+    if (!rootName(library, rootId)) return row && row.state !== 'stopped' ? stopWork(rootId, true) : undefined;
+    if (automatic && row?.state === 'stopped') return;
+    if (automatic && row?.state === 'stopping') return stopWork(rootId, true);
+    if (automatic && !row) return;
+    const binding = await connection(config);
+    const snapshot = await projectShare(library, rootId, readAsset), digest = await snapshotDigest(snapshot);
+    if (!rotate && row?.state === 'published' && row.digest === digest) return state(rootId);
+    if (row?.state === 'pending' && row.pendingSha) {
+      const uploaded = await transportFor(binding).inspect(row.id, row.previousId);
+      if (uploaded.revoked) throw Object.assign(Error('This share was stopped. Sync before publishing a new link.'), {code: 'publication_conflict'});
+      if (uploaded.sha === row.pendingSha && !uploaded.previousExists) {
+        await change(next => {
+          const current = next.shares[rootId];
+          if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while recovering. Sync again.');
+          next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: row.pendingSha, digest: row.pendingDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
+        });
+        await syncPrivate();
+        return row.pendingDigest === digest ? state(rootId) : publishWork(rootId, {automatic: true});
+      }
+    }
+    const fresh = !row || row.state === 'stopped';
+    if (fresh || rotate) {
+      row = {id: generateShareId(), key: encodeShareKey(generateShareKey()), state: 'pending', action: rotate && !fresh ? 'rotate' : 'create', autoUpdate: row?.autoUpdate !== false,
+        ...(rotate && !fresh ? {previousId: row.previousId || row.id} : {})};
+    } else row = {...row, state: 'pending', action: row.action || 'update'};
+    const intent = row;
+    await change(next => { next.binding = binding; next.shares[rootId] = intent; });
+    await syncPrivate();
+    ({library, config, row} = await assertIntent(rootId, intent.id, 'pending'));
+    if (!rootName(library, rootId)) return stopWork(rootId, true);
+    // A private merge can change membership while persisting the upload intent.
+    // Seal again until the projection matches the final private sync, before any public write.
+    const transport = transportFor(binding);
+    let bytes, currentDigest, stable = false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await assertIntent(rootId, row.id, 'pending');
+      if (!rootName(current.library, rootId)) return stopWork(rootId, true);
+      const snapshot = await projectShare(current.library, rootId, readAsset);
+      currentDigest = await snapshotDigest(snapshot);
+      bytes = await sealShare(snapshot, row.key, row.id);
+      const pendingSha = await publicationBlobSha(bytes);
+      await change(next => {
+        const active = next.shares[rootId];
+        if (active?.id !== row.id || active.state !== 'pending') throw Error('Sharing changed while preparing. Sync again.');
+        next.shares[rootId] = {...active, pendingSha, pendingDigest: currentDigest};
+      });
+      await syncPrivate();
+      const latest = await assertIntent(rootId, row.id, 'pending');
+      if (latest.row.pendingSha !== pendingSha) throw Error('Sharing changed while syncing. Review the current settings.');
+      if (!rootName(latest.library, rootId)) return stopWork(rootId, true);
+      const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset));
+      if (latestDigest === currentDigest) { stable = true; break; }
+    }
+    if (!stable) throw Error('This collection is still changing. Wait for private sync, then retry publishing.');
+    const result = row.previousId ? await transport.rotate(row.previousId, row.id, bytes) :
+      await transport.put(row.id, bytes, {create: row.action === 'create', expectedSha: row.sha});
+    await change(next => {
+      const current = next.shares[rootId];
+      if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while publishing. Sync before trying again.');
+      next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: result.sha, digest: currentDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
+    });
+    await syncPrivate();
+    return state(rootId);
+  }
+  async function stopWork(rootId, alreadySynced = false) {
+    if (!alreadySynced) await syncPrivate();
+    const library = await readLibrary(), config = controls(library), row = config.shares[rootId];
+    if (!row || row.state === 'stopped') return state(rootId);
+    const binding = await connection(config);
+    await change(next => { next.shares[rootId] = {...row, state: 'stopping', autoUpdate: false}; });
+    await syncPrivate();
+    await assertIntent(rootId, row.id, 'stopping');
+    const transport = transportFor(binding);
+    await transport.remove(row.id, {previousId: row.previousId});
+    await change(next => {
+      if (next.shares[rootId]?.id !== row.id || next.shares[rootId]?.state !== 'stopping') throw Error('Sharing changed while stopping. Sync before trying again.');
+      next.shares[rootId] = {id: row.id, state: 'stopped', autoUpdate: false, stoppedAt: clock()};
+    });
+    await syncPrivate();
+    return state(rootId);
+  }
+  return {
+    state,
+    adoptBinding: binding => serial(async () => {
+      if (!validPublicationBinding(binding)) throw Error('Invalid publishing repository.');
+      await change(config => { if (config.binding && config.binding.bindingId !== binding.bindingId) throw Error('Sync your sharing settings first.'); config.binding = binding; });
+      await syncPrivate();
+    }),
+    ensureRoot: name => serial(async () => {
+      let rootId;
+      const existing = await readLibrary();
+      if (!existing.collections.includes(name)) throw Error('This collection no longer exists.');
+      if (existing.collections.every(collection => uuid.test(existing.settings.collectionIds?.[collection] || ''))) return existing.settings.collectionIds[name];
+      await updateLibrary(library => {
+        if (!library.collections.includes(name)) throw Error('This collection no longer exists.');
+        library.settings.collectionIds ??= {};
+        for (const collection of library.collections) library.settings.collectionIds[collection] ??= crypto.randomUUID();
+        rootId = library.settings.collectionIds[name];
+      });
+      return rootId;
+    }),
+    async status() { const library = await readLibrary(); return {config: controls(library), service: await broker.getPublicationStatus()}; },
+    setup: (mode, repoName) => serial(async () => {
+      const name = String(repoName || '').trim();
+      const response = mode === 'existing' ? await broker.bindPublicationRepository({repoFullName: name}) : await broker.createPublicationRepository({repoName: name});
+      const binding = response.binding;
+      if (!validPublicationBinding(binding)) throw Error('Could not verify the public publishing repository.');
+      await change(config => {
+        if (config.binding && config.binding.repoId !== binding.repoId && Object.values(config.shares).some(row => row.state !== 'stopped')) throw Error('Stop existing shares before changing publishing repositories.');
+        config.binding = binding;
+      });
+      await syncPrivate();
+      return binding;
+    }),
+    publish: rootId => oneAction('publish', rootId, () => publishWork(rootId)),
+    rotate: rootId => oneAction('rotate', rootId, () => publishWork(rootId, {rotate: true})),
+    stop: rootId => oneAction('stop', rootId, () => stopWork(rootId)),
+    setAutomatic: (rootId, value) => serial(async () => {
+      await change(config => { if (config.shares[rootId]) config.shares[rootId].autoUpdate = value === true; });
+      await syncPrivate();
+    }),
+    afterSync: () => serial(async () => {
+      if (globalThis.navigator?.onLine === false || globalThis.document?.hidden === true) return;
+      const library = await readLibrary(), config = controls(library), errors = [];
+      for (const [rootId, row] of Object.entries(config.shares)) {
+        try {
+          if (row.state === 'stopping' || row.state !== 'stopped' && !rootName(library, rootId)) await stopWork(rootId, true);
+          else if (row.state === 'pending' || row.state === 'published' && row.autoUpdate !== false) await publishWork(rootId, {automatic: true});
+        } catch (error) { errors.push({rootId, message: error.message, code: error.code}); }
+      }
+      return {errors};
+    }),
+  };
+}
