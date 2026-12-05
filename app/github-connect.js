@@ -120,6 +120,7 @@ export function createArchivePush(request, {pause = ms => new Promise(resolve =>
 export function createServiceClient({
   network = globalThis.fetch?.bind(globalThis),
   origin = resolveServiceOrigin(),
+  workspaceAccount, invalidateWorkspaceConnection,
   getCsrfToken,
   setCsrfToken,
 } = {}) {
@@ -259,8 +260,18 @@ export function createServiceClient({
     return data;
   }
 
+  const currentWorkspace = workspaceAccount && (options => workspaceAccount(() => request('/api/github/status'), options));
+  async function setupRequest(path, body, allowAdoption = false) {
+    if (!currentWorkspace && globalThis.location?.pathname?.startsWith('/app/')) throw Error('Could not verify the owner of this device library.');
+    const check = await currentWorkspace?.({allowAdoption});
+    await check?.();
+    return request(path, {method: 'POST', body, retriedCsrf: Boolean(check)});
+  }
+
   return {
     origin,
+    requiresWorkspaceLease: Boolean(workspaceAccount) || globalThis.location?.pathname?.startsWith('/app/') === true,
+    workspaceLease: currentWorkspace,
     probeHealth,
     getTransport: async () => {
       const health = transport === null ? await probeHealth() : null;
@@ -277,26 +288,30 @@ export function createServiceClient({
     onCredentialsChanged: clear => { credentialListeners.add(clear); return () => credentialListeners.delete(clear); },
     getSyncToken: binding => request('/api/github/sync/token', {method: 'POST', body: binding}),
     getPublicationStatus: () => request('/api/github/publication/status'),
-    createPublicationRepository: payload => request('/api/github/publication/create', {method: 'POST', body: payload}),
-    bindPublicationRepository: payload => request('/api/github/publication/bind', {method: 'POST', body: payload}),
-    unbindPublicationRepository: async () => { clearSyncCredentials(); return request('/api/github/publication/unbind', {method: 'POST', body: {}}); },
+    createPublicationRepository: payload => setupRequest('/api/github/publication/create', payload),
+    bindPublicationRepository: payload => setupRequest('/api/github/publication/bind', payload),
+    unbindPublicationRepository: async () => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/github/publication/unbind', {method: 'POST', body: {}}); },
     getPublicationToken: binding => request('/api/github/publication/token', {method: 'POST', body: binding}),
     ensureSession,
     request,
-    getStatus: () => request('/api/github/status'),
+    getStatus: async () => {
+      const status = await request('/api/github/status');
+      await workspaceAccount?.observeSession?.(status);
+      return status;
+    },
     getOnboarding: () => request('/api/github/onboarding'),
     updateOnboarding: patch => request('/api/github/onboarding', {method: 'PATCH', body: patch}),
     cancelOnboarding: () => request('/api/github/onboarding/cancel', {method: 'POST', body: {}}),
-    startConnect: intent => { clearSyncCredentials(); return request('/api/github/connect/start', {method: 'POST', body: intent}); },
+    startConnect: intent => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/github/connect/start', {method: 'POST', body: intent}); },
     simulateComplete: (state, outcome = 'approve') =>
       request('/api/github/connect/simulate-complete', {method: 'POST', body: {state, outcome}}),
     listInstallations: () => request('/api/github/installations'),
     listInstallationRepositories: installationId =>
       request(`/api/github/installations/${Number(installationId)}/repositories`),
-    createPrivateLibrary: payload => request('/api/github/repo/create', {method: 'POST', body: payload}),
-    bindExistingRepository: payload => request('/api/github/repo/bind', {method: 'POST', body: payload}),
-    unbindRepository: async () => { clearSyncCredentials(); return request('/api/github/repo/unbind', {method: 'POST', body: {}}); },
-    logout: async () => { clearSyncCredentials(); return request('/api/auth/logout', {method: 'POST', body: {}}); },
+    createPrivateLibrary: payload => setupRequest('/api/github/repo/create', payload, true),
+    bindExistingRepository: payload => setupRequest('/api/github/repo/bind', payload, true),
+    unbindRepository: async () => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/github/repo/unbind', {method: 'POST', body: {}}); },
+    logout: async () => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/auth/logout', {method: 'POST', body: {}}); },
     syncState: jobId => request('/api/github/sync/state' + (jobId ? '?job=' + encodeURIComponent(jobId) : ''), {timeoutMs: 6000}),
     syncCanonical: payload => request('/api/github/sync', {method: 'POST', body: payload || {}, timeoutMs: payload?.background ? 10000 : 60000}),
     pullArchive: payload => request('/api/github/sync/pull', {method: 'POST', body: payload || {}, timeoutMs: 60000}),
@@ -633,7 +648,7 @@ export function mountGitHubConnect(container, {
         client,
         binding,
         resolutions,
-        automatic: !manual,
+        automatic: !manual, allowAdoption: manual,
         report: reportProgress,
       });
       if (result?.conflicts) {
@@ -671,6 +686,11 @@ export function mountGitHubConnect(container, {
         setStatusMessage('Offline · changes saved on this device');
         return {pending: true};
       }
+      if (err.code === 'workspace_owner') {
+        issue = 'workspace';
+        setStatusMessage(err.message, true);
+        return {pause: true};
+      }
       if (err.code === 'background_pause') {
         issue = 'paused';
         setStatusMessage('Sync paused · changes saved on this device');
@@ -705,7 +725,7 @@ export function mountGitHubConnect(container, {
       isEnabled() && serviceStatus?.binding?.bound &&
       serviceStatus?.binding?.verified &&
       (mode !== 'canonical' || !busy) &&
-      issue !== 'auth' &&
+      issue !== 'auth' && issue !== 'workspace' &&
       (canonicalFollow || (issue !== 'conflict' && autoEnabled)) &&
       navigator.onLine &&
       !document.hidden
@@ -992,6 +1012,7 @@ export function mountGitHubConnect(container, {
       }
     }
 
+    if (mode === 'browser') container.append(el('p', 'hint', 'Signing out leaves this library readable in this browser profile. Use separate profiles on a shared device.'));
     const binding = serviceStatus.binding;
     const onboarding = serviceStatus.onboarding;
 

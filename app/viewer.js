@@ -1,3 +1,10 @@
+// Capabilities are selected before importing this renderer. Public shares never
+// import the owner adapter, IndexedDB, authentication or synchronization modules.
+const readOnlyViewer = document.documentElement.hasAttribute('data-readonly-share');
+Object.defineProperty(globalThis,'inntakeViewerCapabilities',{value:Object.freeze({readOnly:readOnlyViewer,refreshPublicationBadge:updatePublicationBadge}),writable:false,configurable:false});
+const memoryPreferences = () => { const values = new Map(); return {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,String(value)),removeItem:key=>values.delete(key)}; };
+const localStorage = (globalThis.inntakeViewerCapabilities?.readOnly === true) ? memoryPreferences() : globalThis.localStorage;
+const sessionStorage = (globalThis.inntakeViewerCapabilities?.readOnly === true) ? memoryPreferences() : globalThis.sessionStorage;
 const browserLocalViewer = document.documentElement.hasAttribute('data-browser-local');
 const nativeFetch = window.fetch.bind(window);
 let imageToolsPromise;
@@ -69,7 +76,7 @@ async function canonicalFetch(input, init = {}) {
   return response;
 }
 
-const libraryFetch = browserLocalViewer ? window.inntakeLocalFetch : canonicalFetch;
+const libraryFetch = (globalThis.inntakeViewerCapabilities?.readOnly === true) ? window.inntakeReadOnlyFetch : browserLocalViewer ? window.inntakeLocalFetch : canonicalFetch;
 const categories = [
   ['idea', 'Ideas', 'Ideas'],
   ['consideration', 'Important', 'Important notes / considerations'],
@@ -110,11 +117,14 @@ function replaceSources(next) {
 }
 let annotations = {};
 let collectionIds = {};
+let collectionRenameAvailable = false;
 let currentSharedRepositories = {};
+let publicationStates={};
 let activeCategory = '';
 let shareModulePromise = null;
 let browserSharingAvailable = !browserLocalViewer;
 window.addEventListener('inntake-service-capabilities', event => {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   browserSharingAvailable = event.detail?.collectionSharing === true;
   if (browserSharingAvailable) maybeResumePendingShare();
 });
@@ -192,10 +202,10 @@ function setSavedImage(image, path, {thumbnail = true, lazy = true, fallback = n
     pendingImageLoads.delete(image);
     let url;
     try { url = path ? await resolvedLocalPath(path, thumbnail) : null; } catch {}
-    if (!url && fallback && typeof window.inntakeRemoteThumbnailUrl === 'function') {
+    if (!(globalThis.inntakeViewerCapabilities?.readOnly === true) && !url && fallback && typeof window.inntakeRemoteThumbnailUrl === 'function') {
       try { url = await window.inntakeRemoteThumbnailUrl(fallback); } catch {}
     }
-    if (!url && fallback && navigator.onLine !== false) url = fallback;
+    if (!(globalThis.inntakeViewerCapabilities?.readOnly === true) && !url && fallback && navigator.onLine !== false) url = fallback;
     if (image._savedImageRequest !== request) return;
     if (!url) {
       if (fallback && navigator.onLine === false) {
@@ -265,6 +275,7 @@ function compareSources(a, b) {
 }
 
 function impactControl(source) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return element('span');
   const current = itemData(source).impact ?? null;
   const select = element('select', 'impact-score');
   select.title = 'Impact: NA or 0–7';
@@ -396,7 +407,7 @@ function sourceLink(source, text) {
 }
 
 function editButton(source) {
-  const button = element('button', 'edit-button', 'Notes / edit');
+  const button = element('button', 'edit-button', (globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'Read note' : 'Notes / edit');
   button.setAttribute('aria-label', `Edit ${source.id}`);
   button.addEventListener('click', () => openEditor(source));
   return button;
@@ -715,7 +726,7 @@ function accentOn(hex, surface) {
   return end ? '#ffffff' : '#000000';
 }
 function applyAppearance() {
-  const name = $('#collection-filter').value;
+  const name = $('#collection-filter').value || ((globalThis.inntakeViewerCapabilities?.readOnly === true) ? window.inntakeReadOnlyRootName : '');
   const appearance = appearanceFor(name), palette = paletteFor(name, appearance);
   document.documentElement.toggleAttribute('data-collection-active', Boolean(name));
   if (name) {
@@ -765,6 +776,7 @@ function chooseCollection(name) {
   render();
 }
 function setupDropTarget(node, destination) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   node.dataset.dropCollection = destination;
   node.addEventListener('dragover', event => {
     if (!draggingItem) return;
@@ -892,10 +904,12 @@ function createTouchDragController() {
 }
 let touchDragController = null;
 function setupTouchDrag(node, callbacks) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   (touchDragController ||= createTouchDragController()).bind(node, callbacks);
 }
 let updateDragNavigation = () => {};
 function setupCardDrag(card, source) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   let start = null, target = null;
   let preview = null, lastPoint = null, scrollFrame = 0;
   const targetAt = event => document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-drop-collection], [data-drop-remove]');
@@ -1103,6 +1117,7 @@ async function verifyCollectionLifecycleAccess(name, recovery) {
   }
 }
 async function changeCollectionLifecycle(action, name, recoveryId) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (organizing) return;
   const parent = collectionParents[name] || '';
   if (action === 'delete' && !confirm(`Delete “${name}”?\n\nItems stay saved. Subcollections move to ${parent || 'the top level'}. Restore this collection and its memberships from Trash.`)) return;
@@ -1147,6 +1162,7 @@ function renderCollectionTrash() {
 }
 
 function collectionMenu(name, inHeader = false) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return document.createDocumentFragment();
   const menu = element('details', 'collection-menu');
   const summary = element('summary', '', '⋯'); summary.setAttribute('aria-label', name ? `Collection actions for ${name}` : 'Library actions');
   const options = element('div', 'collection-menu-options');
@@ -1228,6 +1244,7 @@ async function maybeConfirmServiceReparent(name, oldParent, newParent) {
 }
 
 async function moveCollection(name, target, position, restore = null) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (organizing || name === target || (target && inCollection(target, name))) return;
   const before = {parent: collectionParents[name] || null, order: flattenedCollections()};
   const placement = restore || placedOrder(name, target, position);
@@ -1256,6 +1273,7 @@ async function moveCollection(name, target, position, restore = null) {
   finally { organizing = false; }
 }
 function setupCollectionDrag(row, name) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   let start = null, destination = null, scrollFrame = null, lastPoint = null;
   let preview = null;
   function targetAt(event) {
@@ -1453,9 +1471,9 @@ function drawTreeContext() {
   const allContainer = $('#collection-all'); allContainer.replaceChildren();
   const allRow = element('div', 'collection-row all-items-row' + (!selected ? ' selected' : ''));
   const all = element('button', 'collection-chip');
-  all.append(collectionIconNode('', 'icon:grid'), element('span', 'collection-name', 'All items'), element('span', 'collection-count', String(sources.filter(matchesArchive).length)));
+  all.append(collectionIconNode('', 'icon:grid'), element('span', 'collection-name', (globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'All shared items' : 'All items'), element('span', 'collection-count', String(sources.filter(matchesArchive).length)));
   all.dataset.collection = ''; all.setAttribute('aria-pressed', String(!selected)); all.addEventListener('click', () => chooseCollection(''));
-  if (selected) { all.dataset.dropRemove = 'true'; all.title = 'Drop here to remove from this collection. The item stays saved.'; }
+  if (selected && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) { all.dataset.dropRemove = 'true'; all.title = 'Drop here to remove from this collection. The item stays saved.'; }
   allRow.append(all); allRow.dataset.folderRoot = 'true'; allContainer.append(allRow);
   const names = collectionNames();
   $('#collection-list-title').textContent = `Collections · ${names.length}`;
@@ -1480,7 +1498,7 @@ function drawTreeContext() {
         path.setAttribute('d', 'm4 2 4 4-4 4'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.5'); path.setAttribute('fill', 'none');
         icon.append(path); toggle.append(icon); toggle.addEventListener('click', () => toggleCollectionBranch(name)); row.append(toggle);
       } else row.append(element('span', 'collection-spacer'));
-      row.append(collectionButton(name), collectionMenu(name)); setupCollectionDrag(row, name); item.append(row); list.append(item);
+      row.append(collectionButton(name)); if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) row.append(collectionMenu(name)); setupCollectionDrag(row, name); item.append(row); list.append(item);
       if (!collapsedCollections.has(name)) childrenOf(name, item, seen);
     }
     if (children.length) container.append(list);
@@ -1501,7 +1519,7 @@ function drawTreeContext() {
   }
   const title = $('#view-title');
   const trash = $('#archive-filter').value === 'trash';
-  const label = selected || (trash ? 'Trash' : 'All items');
+  const label = selected || ((globalThis.inntakeViewerCapabilities?.readOnly === true) ? window.inntakeReadOnlyRootName : trash ? 'Trash' : 'All items');
   const previousName = title.querySelector('.view-name');
   const viewName = previousName?.textContent === label ? previousName : element('span', 'view-name', label);
   const trashBack = $('#trash-back');
@@ -1550,6 +1568,7 @@ function removeFromViewPatch(source) {
 }
 
 async function changeItem(source, patch) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return false;
   if (organizing) return false;
   if (drafts.has(source.id) && !await saveDraft(source)) return false;
   organizing = true;
@@ -1586,6 +1605,7 @@ function trashButton(source, menu) {
   return button;
 }
 function openMoveDialog(source) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   movingSource = source; $('#move-item-title').textContent = source.title; $('#move-status').textContent = '';
   collectionSelect($('#move-collection'), itemData(source).collection, 'No collection');
   $('#move-dialog').showModal();
@@ -1601,6 +1621,7 @@ $('#move-save').addEventListener('click', async () => {
 });
 $('#move-dialog').addEventListener('cancel', event => { if (organizing) event.preventDefault(); });
 function openCollectionDialog(create = false, parent = null, selectedName = null) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const select = $('#organize-collection'); select.replaceChildren();
   const option = element('option', '', '+ New collection'); option.value = ''; select.append(option);
   for (const name of sortedCollections()) { const option = element('option', '', collectionPath(name).join(' / ')); option.value = name; select.append(option); }
@@ -1613,7 +1634,11 @@ function openCollectionDialog(create = false, parent = null, selectedName = null
 }
 function loadCollectionForm(parent = null) {
   const name = $('#organize-collection').value;
-  $('#new-collection-label').hidden = Boolean(name);
+  $('#new-collection-label').hidden = false;
+  $('#collection-name-label').textContent = name ? 'Name' : 'New collection name';
+  $('#new-collection-name').value = name;
+  $('#new-collection-name').disabled = Boolean(name && !collectionRenameAvailable);
+  if (name && !collectionRenameAvailable) $('#collection-save-status').textContent = 'Reload the app or restart the local library server to rename collections.';
   collectionSelect($('#collection-parent'), name ? collectionParents[name] : parent, 'Top level', name);
   $('#collection-pinned').checked = name ? pinnedCollections.includes(name) : false;
   const appearance = collectionAppearance[name];
@@ -1695,8 +1720,10 @@ $('#collection-dialog').addEventListener('cancel', event => { if (organizing) ev
 $('#collection-save').addEventListener('click', async () => {
   if (organizing) return;
   const selected = $('#organize-collection').value;
-  const name = selected || $('#new-collection-name').value.trim();
-  if (!name) { $('#collection-save-status').textContent = 'Enter a collection name.'; return; }
+  const name = $('#new-collection-name').value.trim();
+  if (selected && name !== selected && !collectionRenameAvailable) { $('#collection-save-status').textContent = 'Reload the app or restart the local library server to rename collections.'; return; }
+  if (!name) { $('#collection-save-status').textContent = 'Enter a collection name.'; $('#new-collection-name').focus(); return; }
+  if (name.length > 100 || /[\u0000-\u001f\u007f]/.test(name)) { $('#collection-save-status').textContent = 'Use a collection name up to 100 characters.'; return; }
   for (const field of document.querySelectorAll('.theme-colors input[type=text]')) {
     if (!/^#?[0-9a-f]{6}$/i.test(field.value)) {
       $('#collection-save-status').textContent = 'Enter a six-digit hex colour.';
@@ -1708,6 +1735,8 @@ $('#collection-save').addEventListener('click', async () => {
   try {
     const nextParent = $('#collection-parent').value || null;
     const oldParent = selected ? (collectionParents[selected] || null) : null;
+    if (selected && name !== selected && nextParent !== oldParent) throw Error('Rename the collection first, then move it.');
+    if (selected && name !== selected && editing && !await saveDraft(editing)) { $('#collection-save-status').textContent = 'Save or recover the open item before renaming its collection.'; return; }
     let reparentHandled = false;
     if (selected && nextParent !== oldParent) {
       const check = await maybeConfirmServiceReparent(selected, oldParent, nextParent);
@@ -1721,7 +1750,7 @@ $('#collection-save').addEventListener('click', async () => {
       successStatus('Collection saved.');
       return;
     }
-    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, parent: nextParent, pinned: $('#collection-pinned').checked, appearance, icon: pickerIcon, create: !selected, revision: treeRevision })});
+    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, ...(selected && name !== selected ? {previousName: selected} : {}), parent: nextParent, pinned: $('#collection-pinned').checked, appearance, icon: pickerIcon, create: !selected, revision: treeRevision })});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not save this collection.');
     collectionParents = result.settings.parents; pinnedCollections = result.settings.pinned;
@@ -1729,6 +1758,12 @@ $('#collection-save').addEventListener('click', async () => {
     collectionOrder = result.settings.order || [];
     collectionIcons = result.settings.icons; collectionIconRevision = result.revision;
     if (result.settings.collectionIds) collectionIds = result.settings.collectionIds;
+    if (selected && name !== selected) {
+      if (collapsedCollections.delete(selected)) { collapsedCollections.add(name); persistCollapsedCollections(); }
+      for (const draft of drafts.values()) if (draft.collections?.includes(selected)) draft.collections = draft.collections.map(value => value === selected ? name : value);
+      persistDrafts();
+      await loadCatalog(true, {allowCollectionSave: true});
+    }
     if (reparentHandled && browserLocalViewer) {
       await window.__inntakeSyncBoundWorkspace?.().catch(() => {});
     }
@@ -1766,7 +1801,7 @@ $('#icon-search').addEventListener('input', () => { iconResultLimit = 80; $('#ic
 $('#icon-more').addEventListener('click', () => { iconResultLimit += 80; renderIconPicker(); });
 async function loadIconLibrary() {
   try {
-    const response = await fetch(browserLocalViewer ? './lucide-icons.json' : '/lucide-icons.json'); if (!response.ok) throw new Error('Icon library unavailable');
+    const response = await fetch((globalThis.inntakeViewerCapabilities?.readOnly === true) ? '/app/lucide-icons.json' : browserLocalViewer ? './lucide-icons.json' : '/lucide-icons.json'); if (!response.ok) throw new Error('Icon library unavailable');
     const data = await response.json(); lucideIcons = data.icons; lucideTags = data.tags || {}; iconLibraryLoaded = true;
     renderIconPicker();
     const refresh = () => {
@@ -1779,6 +1814,7 @@ renderIconPicker();
 $('#icon-custom').addEventListener('input', () => { pickerIcon = $('#icon-custom').value.trim() || null; refreshIconPreview(); });
 $('#icon-reset').addEventListener('click', () => { pickerIcon = null; $('#icon-custom').value = ''; refreshIconPreview(); });
 function renderSharedRepositories(repositories) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) { $('#shared-collections').replaceChildren(); $('#shared-collections').hidden=true; return; }
   const nav = $('#shared-collections');
   nav._repositoriesKey = JSON.stringify([repositories, collectionIds]);
   nav.replaceChildren();
@@ -1820,7 +1856,7 @@ function renderSharedRepositories(repositories) {
   }).catch(() => {});
   nav.hidden = !nav.childElementCount;
 }
-let requestedCollection = browserLocalViewer && new URLSearchParams(location.search).get('library')
+let requestedCollection = (globalThis.inntakeViewerCapabilities?.readOnly === true) ? window.inntakeReadOnlyRootName : browserLocalViewer && new URLSearchParams(location.search).get('library')
   ? new URLSearchParams(location.search).get('collection') : null;
 function updateFilters() {
   const nav = $('#categories');
@@ -2302,7 +2338,8 @@ function renderCard(source, skipMedia = false) {
   const meta = element('div', 'source');
   const host = webLink(source.url)?.hostname.replace(/^www\./, '');
   const drag = element('button', 'drag-handle', '⠿'); drag.setAttribute('aria-label', `Drag ${source.title}`); drag.title = 'Drag to a collection';
-  meta.append(drag, element('span', 'source-label', videoId ? 'YouTube' : host || (source.images?.length ? 'Image' : 'Note')));
+  if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) meta.append(drag);
+  meta.append(element('span', 'source-label', videoId ? 'YouTube' : host || (source.images?.length ? 'Image' : 'Note')));
   if (item.core) meta.append(element('span', 'core-badge', 'Core'));
   if (!videoId && !source.images?.length) meta.append(externalButton(source));
   const heading = element('h2');
@@ -2330,6 +2367,7 @@ function renderCard(source, skipMedia = false) {
     footerStart.append(label);
   }
   if (!videoId && !source.images?.length) card.append(contextCopyButton(source, 'card-copy'));
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) { footer.append(footerStart); card.append(footer); return card; }
   const actions = element('span', 'item-actions');
   const menu = element('details', 'card-actions-menu'); const more = element('summary', '', '⋯'); more.setAttribute('aria-label', `Actions for ${source.title}`);
   const options = element('div');
@@ -2358,6 +2396,7 @@ function renderCard(source, skipMedia = false) {
 
 const refreshingVideoTitles = new Set();
 async function refreshSavedVideoTitle(source, button) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!browserLocalViewer || refreshingVideoTitles.has(source.id)) return;
   const expected = {revision: itemData(source).revision, url: source.url, previousTitle: source.title};
   refreshingVideoTitles.add(source.id); button.disabled = true;
@@ -2444,7 +2483,8 @@ function renderRow(source) {
   const title = sourceLink(source, entryProjection(source).title); title.classList.add('row-source-title');
   name.append(title);
   const meta = element('div', 'row-meta');
-  meta.append(dot(item.category), element('span', '', source.id.slice(0, 8)), editButton(source), archiveButton(source), trashButton(source), impactControl(source));
+  meta.append(dot(item.category), element('span', '', source.id.slice(0, 8)), editButton(source));
+  if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) meta.append(archiveButton(source), trashButton(source), impactControl(source));
   name.append(meta);
   const link = element('td');
   link.dataset.label = 'Link';
@@ -2550,12 +2590,25 @@ function reconcileItemNodes(container, visible, table = false, browseKey = null)
   }
 }
 
+function updatePublicationBadge() {
+  const badge=$('#publication-status');if(!badge)return;
+  const name=$('#collection-filter').value;
+  const root=!(globalThis.inntakeViewerCapabilities?.readOnly === true) && name && collectionPath(name).find(ancestor=>publicationStates[collectionIds[ancestor]]==='published');
+  badge.hidden=!root;
+  if(!root){badge.replaceChildren();return;}
+  const rootId=collectionIds[root];if(badge.dataset.root===rootId&&badge.childElementCount)return;
+  badge.dataset.root=rootId;badge.replaceChildren(element('span','','Shared'));
+  const link=element('button','','↗');link.type='button';link.title='Copy shared link';link.setAttribute('aria-label','Copy shared link for '+root);
+  link.addEventListener('click',async()=>{if(await window.__inntakeCopyPublicationLink?.(rootId))successStatus('Shared link copied.');});
+  badge.append(link);
+}
 function render() {
   cancelCurrentDrag?.();
   restoreViewPreference();
   document.body.dataset.cardSize = cardSize;
   $('#card-size').value = cardSize; $('#card-size').disabled = view === 'table';
   drawTreeContext();
+  globalThis.inntakeViewerCapabilities?.refreshPublicationBadge?.();
   const words = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const collection = $('#collection-filter').value;
   const archiveFilter = $('#archive-filter').value;
@@ -2587,7 +2640,7 @@ function render() {
     let hint = browserLocalViewer ? 'Paste a URL in the search field and choose Add link.' : 'Drop a note, link, or photo in Intake. Your saved ideas and references will appear here automatically.';
     if (sources.length) hint = 'Try another search or change the filters.';
     if (emptyCollection) hint = browserLocalViewer ? 'Add a link here or move a card into this collection.' : 'Drag cards here, use Move in a card’s menu, or save something here with Intake.';
-    empty.append(element('p', '', hint));
+    empty.append(element('p', '', (globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'There are no shared items matching this view.' : hint));
   }
   if (sources.length && (search.value || activeCategory || $('#core-only').checked || $('#archive-filter').value !== 'active')) {
     const reset = element('button', 'secondary-action', 'Clear search and filters');
@@ -2738,13 +2791,14 @@ async function openEditor(source) {
   if (data.body === undefined) data.body = (source.fullText || '') + (data.notes ? '\n\n## Recovered unsaved notes\n' + data.notes : '');
   editorRevision = data.revision;
   for (const [key, input] of Object.entries(fields)) {
-    if (key === 'collections') renderCollectionChecks(data.collections || itemCollections(source));
+    if (key === 'collections') { if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) renderCollectionChecks(data.collections || itemCollections(source)); }
     else if (key === 'core') input.checked = Boolean(data[key]);
     else input.value = data[key] || '';
   }
   $('#entry-link').href = localPath(source.path);
   $('#editor-title').textContent = entryProjection(source).title;
-  editorSaveState(drafts.has(source.id) ? 'Recovered unsaved changes.' : 'Autosave on', drafts.has(source.id));
+  fields.body.readOnly = (globalThis.inntakeViewerCapabilities?.readOnly === true);
+  editorSaveState((globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'Read only' : drafts.has(source.id) ? 'Recovered unsaved changes.' : 'Autosave on', !(globalThis.inntakeViewerCapabilities?.readOnly === true) && drafts.has(source.id));
   editor.hidden = false;
   document.body.classList.add('editor-open');
   syncWorkspaceLayout();
@@ -2777,6 +2831,7 @@ function editorSaveState(message, recover = false) {
 }
 
 function captureDraft() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!editing) return;
   const data = Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, key === 'core' ? input.checked : key === 'collections' ? checkedCollections() : input.value]));
   data.revision = drafts.get(editing.id)?.revision ?? editorRevision;
@@ -2790,6 +2845,7 @@ function captureDraft() {
 }
 
 async function saveDraft(source) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return true;
   clearTimeout(autosaveTimer);
   while (saveInFlight) {
     if (!await saveInFlight) return false;
@@ -3387,6 +3443,7 @@ $('#cards-view').addEventListener('click', () => { view = 'cards'; saveViewPrefe
 $('#table-view').addEventListener('click', () => { view = 'table'; saveViewPreference(); render(); });
 $('#card-size').addEventListener('change', () => { cardSize = $('#card-size').value; saveViewPreference(); render(); });
 function persistDrafts() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!libraryId) return;
   try { localStorage.setItem(`personal-library-drafts-${libraryId}`, JSON.stringify([...drafts])); }
   catch { actionStatus('Draft backup is unavailable in this browser. Keep this tab open or use Copy draft.'); }
@@ -3404,6 +3461,7 @@ let captureReading = false;
 let captureDestinationChanged = false;
 
 function savePendingCapture(payload) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   pendingCapture = payload;
   try {
     const key = `personal-library-capture-${libraryId}`;
@@ -3431,6 +3489,7 @@ function sizeCaptureDialog() {
 window.visualViewport?.addEventListener('resize', sizeCaptureDialog);
 
 function restorePendingCapture() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!pendingCapture) {
     try { pendingCapture = JSON.parse(sessionStorage.getItem(`personal-library-capture-${libraryId}`)); } catch {}
   }
@@ -3453,6 +3512,7 @@ function clipboardLink(text) {
 }
 
 search.addEventListener('paste', event => {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (search.selectionStart !== 0 || search.selectionEnd !== search.value.length) return;
   const text = event.clipboardData?.getData('text/plain') || event.clipboardData?.getData('text/uri-list') || '';
   const url = clipboardLink(text);
@@ -3505,6 +3565,7 @@ function focusCaptureCollection(option) {
 let captureTypeahead = '';
 let captureTypeaheadAt = 0;
 function openCaptureCollectionPicker() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   captureTypeahead = '';
   captureCollectionOptions.hidden = false;
   captureCollectionButton.setAttribute('aria-expanded', 'true');
@@ -3574,6 +3635,7 @@ function openCapture({message = '', url = '', collection = $('#collection-filter
   if (!captureDialog.open) captureDialog.showModal();
 }
 function quickCapture(url, collection, searchValue = null) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   restorePendingCapture();
   if (pendingCapture) { openCapture(); return; }
   if (isYouTubePlaylist(url)) return savePlaylistCapture(url, collection, {quick: true, searchValue});
@@ -3581,6 +3643,7 @@ function quickCapture(url, collection, searchValue = null) {
 }
 
 function quickCaptureText(value, collection, searchValue = null) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const note = value.trim();
   if (!note) return;
   const url = clipboardLink(note);
@@ -3648,6 +3711,7 @@ function closeSavedCapture() {
 }
 
 async function savePlaylistCapture(url, collection, {quick = false, searchValue = null} = {}) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   beginCapture('Importing playlist…', quick);
   let result;
   try {
@@ -3665,6 +3729,7 @@ async function savePlaylistCapture(url, collection, {quick = false, searchValue 
 }
 
 async function saveItemCapture(payload, {quick = false, searchValue = null} = {}) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (captureSaving) return;
   if (payload.url) payload = {...payload, url: captureLink(payload.url) || payload.url};
   const kind = payload.url ? 'Link' : 'Note';
@@ -3713,6 +3778,7 @@ captureForm.addEventListener('submit', event => {
 });
 
 async function readCaptureImage(file) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   // Compact only new captures; canonical originals already saved stay untouched.
   const compact = browserLocalViewer ? await (await imageTools()).compactCaptureImage(file) : file;
   if (compact.size > 12*1024*1024) throw new Error('Choose an image smaller than 12 MB.');
@@ -3724,6 +3790,7 @@ async function readCaptureImage(file) {
   });
 }
 async function captureImages(files, collection) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (captureSaving) { actionStatus('A save is in progress. Try again in a moment.'); return; }
   beginCapture('Saving image…',true);
   let saved = 0, errorMessage = '';
@@ -3746,9 +3813,11 @@ function transferredImages(data) {
   return Array.from(data?.files || []).filter(file => file.type.startsWith('image/'));
 }
 function imageCaptureEnabled() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return false;
   return libraryId && !document.querySelector('dialog[open]') && $('#archive-filter').value !== 'trash';
 }
 document.addEventListener('paste', event => {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!imageCaptureEnabled() || (event.target !== search && event.target.closest('input,textarea,[contenteditable=true]'))) return;
   const files = transferredImages(event.clipboardData);
   if (!files.length) return;
@@ -3756,9 +3825,11 @@ document.addEventListener('paste', event => {
   captureImages(files,$('#collection-filter').value);
 },true);
 document.addEventListener('dragover', event => {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
 },true);
 document.addEventListener('drop', event => {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
   if (!imageCaptureEnabled()) return;
@@ -3808,6 +3879,7 @@ $('#capture-paste').addEventListener('click', async () => {
 let requestedItem = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
 let visibleSyncState = '', visibleSyncProgress = null;
 function showSyncState(state) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   visibleSyncState = state;
   if (!['syncing', 'checking'].includes(state)) visibleSyncProgress = null;
   const indicator = $('#sync-indicator');
@@ -3828,8 +3900,8 @@ window.addEventListener('inntake-sync-progress', event => {
   visibleSyncProgress = {phase: progress.phase, completed: progress.completed, total: progress.total};
   showSyncState(['syncing', 'checking'].includes(visibleSyncState) ? 'syncing' : visibleSyncState);
 });
-async function loadCatalog(manual = false) {
-  if (loading || saving || captureSaving || iconSaving || organizing || draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') || pendingArchives.size || pendingImpacts.size) return false;
+async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
+  if (loading || saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') || pendingArchives.size || pendingImpacts.size) return false;
   loading = true;
   try {
     const response = await libraryFetch('/api/catalog', { cache: 'no-store' });
@@ -3838,9 +3910,10 @@ async function loadCatalog(manual = false) {
       : 'Could not load the library. Keep the launcher window open and try Refresh.');
     const catalog = await response.json();
     if (!browserLocalViewer && catalog.syncStatus !== undefined) showSyncState(catalog.syncStatus);
+    collectionRenameAvailable = catalog.capabilities?.collectionRename === true;
     libraryId = catalog.libraryId;
     updateCaptureButtons();
-    if (!draftsLoaded) {
+    if (!(globalThis.inntakeViewerCapabilities?.readOnly === true) && !draftsLoaded) {
       draftsLoaded = true;
       try {
         const saved = JSON.parse(localStorage.getItem(`personal-library-drafts-${libraryId}`) || '[]');
@@ -3850,10 +3923,11 @@ async function loadCatalog(manual = false) {
     }
     if (catalogVersion === catalog.version && !manual) return;
     // A save can begin while the fetch is in flight. Let its result win.
-    if (saving || captureSaving || iconSaving || organizing || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
+    if (saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
     catalogVersion = catalog.version;
     deletedCollections = catalog.deletedCollections || [];
     collectionIds = catalog.collectionIds || {};
+    publicationStates = catalog.publicationStates || {};
     const sharedRepositories = catalog.sharedRepositories || {};
     if ($('#shared-collections')._repositoriesKey !== JSON.stringify([sharedRepositories, collectionIds])) renderSharedRepositories(sharedRepositories);
     currentSharedRepositories = sharedRepositories;
@@ -3902,7 +3976,7 @@ const backupDownload = $('#backup-download');
 const backupRestore = $('#backup-restore');
 const backupStatus = $('#backup-status');
 
-if (browserLocalViewer) {
+if (browserLocalViewer && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
   let exportingBackup = false;
   backupDownload.addEventListener('click', async event => {
     event.preventDefault();
@@ -3973,7 +4047,7 @@ function enableBackdropDismiss(dialog, canClose = () => true) {
 enableBackdropDismiss(settingsDialog);
 
 const macSync = $('#mac-sync');
-if (macSync) {
+if (macSync && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
   async function refreshMacSync() {
     try {
       const response = await libraryFetch('/api/workspace-sync');
@@ -4017,6 +4091,7 @@ const playlistLinkForm = $('#link-playlist-form');
 let playlistLinkCollection = '';
 
 async function requestPlaylistChange(action, playlist, collection) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const response = await libraryFetch('/api/youtube-playlist', {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action, playlist, collection})
   });
@@ -4084,6 +4159,7 @@ function renderLinkedPlaylists(collection) {
 }
 
 function openPlaylistLink(collection) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   playlistLinkCollection = collection;
   playlistLinkForm.reset();
   playlistLinkForm.querySelector('[role="status"]').hidden = true;
@@ -4179,7 +4255,7 @@ try { initialStyle = localStorage.getItem(styleKey); } catch {}
 selectLibraryStyle(initialStyle);
 loadIconLibrary();
 loadCatalog();
-if (browserLocalViewer) {
+if (browserLocalViewer && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
   let refreshTimer;
   function queueLocalRefresh() {
     clearTimeout(refreshTimer);
@@ -4191,7 +4267,7 @@ if (browserLocalViewer) {
     if (event.key === null || event.key === 'inntake-local-library-v1') queueLocalRefresh();
   });
   window.addEventListener('inntake-metadata-saved', queueLocalRefresh);
-} else {
+} else if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
   setInterval(() => { if (!document.hidden) loadCatalog(); }, 3500);
   ensureServerCapabilities().then(caps => {
     if (!caps.accessServer) return;
@@ -4205,6 +4281,7 @@ if (browserLocalViewer) {
 $('#share-dialog-close')?.addEventListener('click', () => $('#share-dialog')?.close());
 
 async function openShareDialog(collectionName) {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (browserLocalViewer && window.__inntakeOpenPublication) return window.__inntakeOpenPublication(collectionName);
   if (!browserSharingAvailable) { actionStatus('Collection sharing is not available on this connection.'); return; }
   const mod = await loadShareModule();
@@ -4256,6 +4333,7 @@ async function openShareDialog(collectionName) {
 
 let resumingShare = false;
 async function maybeResumePendingShare() {
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (!browserSharingAvailable) return;
   if (resumingShare) return;
   const mod = await loadShareModule().catch(() => null);
@@ -4294,3 +4372,11 @@ window.addEventListener('inntake-sync-state', event => {
   if (event.detail === 'synced' || event.detail === 'pending') maybeResumePendingShare();
 });
 window.addEventListener('focus', () => loadCatalog());
+
+// Dispose plaintext and playback before BFCache/history can retain the page view.
+if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) window.inntakeDisposeReadOnlyViewer = () => {
+  clearPlayer(); sources = []; annotations = {}; drafts.clear(); editing = null;
+  cards.replaceChildren(); rows.replaceChildren(); fields.body.value = '';
+  $('#entry-overview').replaceChildren(); $('#entry-media').replaceChildren();
+  editor.hidden = true;
+};

@@ -1,6 +1,6 @@
 // Generated from inntake_site/VERSION by package_viewer.py. Do not edit.
 (() => {
-  const version = "0.1.5";
+  const version = "0.1.6";
   globalThis.inntakeVersion = version;
   document.querySelectorAll('[data-app-version]').forEach(node => {
     node.textContent = 'v' + version;

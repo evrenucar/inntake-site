@@ -1,6 +1,7 @@
 // Each mounted repository has its own records, Git blobs and sync history.
 export const mounted = typeof location === 'undefined' ? null : new URL(location.href).searchParams.get('library');
 export const namespace = mounted === null ? 'personal' : 'mount:' + mounted.toLowerCase();
+export const restoreReviewKey = 'workspace-restored-v1';
 const legacyKey = 'inntake-local-library-v1';
 let opening;
 const changes = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel('inntake:' + namespace) : null;
@@ -97,9 +98,11 @@ export async function libraryView() {
     raw: null, changed: false,
     archiveIndex: () => readValue('state','assets'),
     getBlob: id => readValue('blobs', id),
+    markRestored() { this.restoreId = crypto.randomUUID(); },
     stageArchive(index, blobs) { this.archive = {index, blobs}; },
     async refresh() {
       this.archive = null;
+      this.restoreId = null;
       const saved = await readValue('state', 'library');
       this.raw = saved ?? (mounted === null ? localStorage.getItem(legacyKey) : null);
       this.changed = false;
@@ -108,9 +111,11 @@ export async function libraryView() {
     setItem(key, value) { this.raw = value; this.changed = true; },
     async flush(more = [], syncWrite = false) {
       if (this.changed && !syncWrite) more = [...more, ['syncDirty', true]];
+      if (this.restoreId) more = [...more, [restoreReviewKey, this.restoreId]];
       if (this.archive) more = [...more, ['assets',this.archive.index]];
       if (this.changed || more.length) await writeValues('state', [...more, ['library', this.raw]],this.archive?.blobs);
       this.archive=null;
+      this.restoreId=null;
       if (this.changed) {
         changes?.postMessage(syncWrite ? 'sync' : 'edit');
         if (!syncWrite) window.dispatchEvent(new Event('inntake-local-edit'));

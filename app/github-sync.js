@@ -1,8 +1,9 @@
 import {createSyncCheckpoint, decodeWorkspaceAsync, encodeWorkspaceAsync} from './github-codec.js';
 import {exclusive, libraryView, mounted, namespace, readValue, writeValues} from './browser-store.js';
+import {workspaceAccount, checkTokenAccount} from './workspace-owner.js';
 import {gitBlobId} from './library-archive.js';
 import {createDirectArchiveClient} from './github-direct.js';
-import {load, normalizeLibrary, save, collectionTrashRecords} from './viewer-storage.js';
+import {load, normalizeLibrary, save, collectionTrashRecords, renameCollectionData} from './viewer-storage.js';
 import {preparePlaylistItemIds} from './youtube-playlist.js';
 import {youtubeVideoId} from './link-metadata.js';
 
@@ -82,7 +83,60 @@ async function mergeConcurrentPlaylistVideo(key, left, right) {
     createdAt: new Date(Math.min(Date.parse(left.createdAt), Date.parse(right.createdAt))).toISOString(),
     updatedAt: new Date(Math.max(Date.parse(left.updatedAt), Date.parse(right.updatedAt))).toISOString()};
 }
+async function alignCollectionRenames(local, remote, base, resolutions) {
+  const leftIds = local.settings.collectionIds || {}, rightIds = remote.settings.collectionIds || {};
+  const byId = values => new Map(Object.entries(values).map(([name, id]) => [id, name]));
+  const l = byId(leftIds), r = byId(rightIds), renames = [], conflicts = [];
+  const baseNames = Object.keys(base).filter(key => key.startsWith('collectionId:')).map(key => key.slice(13));
+  for (const [id, leftName] of l) {
+    const rightName = r.get(id);
+    if (!rightName || leftName === rightName) continue;
+    let previous;
+    for (const name of baseNames) {
+      const key = 'collectionId:' + name;
+      if ((await fingerprints(new Map([[key, {name, id}]])))[key] === base[key]) { previous = name; break; }
+    }
+    const key = 'collectionRename:' + id;
+    const hashes = await fingerprints(new Map([['left', {name: leftName, id}], ['right', {name: rightName, id}]]));
+    const pair = hashes.left + '/' + hashes.right;
+    const decision = resolutions[key];
+    const chosen = previous === leftName ? rightName : previous === rightName ? leftName :
+      decision?.pair === pair && ['local', 'remote'].includes(decision.side) ? (decision.side === 'local' ? leftName : rightName) : null;
+    if (!chosen || !previous) { conflicts.push({key, pair, label: 'Collection renamed differently · ' + leftName + ' / ' + rightName}); continue; }
+    renames.push({id, previous, chosen, leftName, rightName});
+  }
+  if (conflicts.length || !renames.length) return {local, remote, base, conflicts};
+  const copy = value => JSON.parse(JSON.stringify(value));
+  const aligned = [copy(local), copy(remote)];
+  try {
+    for (const row of renames) for (const [index, name] of [row.leftName, row.rightName].entries()) {
+      if (name !== row.chosen) renameCollectionData(aligned[index], name, row.chosen);
+    }
+    const reverted = aligned.map(copy);
+    for (const row of renames) for (const library of reverted) if (row.chosen !== row.previous) renameCollectionData(library, row.chosen, row.previous);
+    const [ah, bh, ar, br] = await Promise.all([...aligned, ...reverted].map(value => fingerprints(snapshot(value))));
+    const mapName = value => renames.find(row => row.previous === value)?.chosen || value;
+    const mapKey = key => {
+      for (const prefix of ['collection:', 'collectionId:']) if (key.startsWith(prefix)) return prefix + mapName(key.slice(prefix.length));
+      if (key.startsWith('youtubeLink:')) { const parts = JSON.parse(key.slice(12)); parts[0] = mapName(parts[0]); return 'youtubeLink:' + JSON.stringify(parts); }
+      return key;
+    };
+    const alignedBase = Object.create(null);
+    for (const [key, hash] of Object.entries(base)) {
+      const mapped = mapKey(key);
+      alignedBase[mapped] = ar[key] === hash ? ah[mapped] : br[key] === hash ? bh[mapped] : hash;
+    }
+    return {local: aligned[0], remote: aligned[1], base: alignedBase, conflicts: []};
+  } catch {
+    return {local, remote, base, conflicts: renames.map(row => ({key: 'collectionRename:' + row.id, pair: row.leftName + '/' + row.rightName,
+      label: 'Collection rename conflicts with another collection. Sync and review its name.'}))};
+  }
+}
+
 export async function mergeLibraries(local, remote, base = {}, resolutions = {}) {
+  const aligned = await alignCollectionRenames(local, remote, base, resolutions);
+  if (aligned.conflicts.length) return {conflicts: aligned.conflicts};
+  ({local, remote, base} = aligned);
   const left = snapshot(local), right = snapshot(remote);
   const [localHashes, remoteHashes] = await Promise.all([fingerprints(left), fingerprints(right)]);
   const rows = new Map(), conflicts = [];
@@ -103,6 +157,15 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {})
       }
     }
     if (picked !== undefined) rows.set(key, picked);
+  }
+  if (conflicts.length) return {conflicts};
+  // A legacy collection without a stable UUID cannot be guessed from its new
+  // label. Never let a stale membership/parent silently recreate a removed name.
+  for (const key of Object.keys(base).filter(key => key.startsWith('collection:') && !rows.has(key))) {
+    const name = key.slice(11);
+    const referenced = Object.hasOwn(remote.settings.sharedRepositories || {}, name) || [...rows.entries()].some(([kind, row]) => kind.startsWith('item:') ? row.collections?.includes(name) :
+      kind.startsWith('collection:') ? row.parent === name : kind.startsWith('youtubeLink:') || kind.startsWith('youtubeRequest:') ? row.collection === name : kind.startsWith('sharedRepository:') && row.name === name);
+    if (referenced) conflicts.push({key, pair: (localHashes[key] ?? '-') + '/' + (remoteHashes[key] ?? '-'), label: 'Collection renamed or removed · ' + name + '. Review its saved references.'});
   }
   if (conflicts.length) return {conflicts};
   const items = [], collections = [], youtubePlaylists = [], youtubeRequests = [], collectionTrash = [];
@@ -145,15 +208,16 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {})
     }
   }
   if (conflicts.length) return {conflicts};
-  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories:remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
+  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories: remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
   return {library, hashes:await fingerprints(snapshot(library))};
 }
 
-export function github(repo, token, network = fetch) {
+export function github(repo, token, network = fetch, beforeWrite) {
   if (!repoPattern.test(repo) || repo.split('/').some(part => ['.','..'].includes(part))) throw new Error('Enter a repository as owner/name.');
   if (!token.trim()) throw new Error('Enter a GitHub token for this repository.');
   const endpoint = 'https://api.github.com/repos/' + repo;
   const request = async (path, method = 'GET', body) => {
+    if (method !== 'GET') await beforeWrite?.(path);
     const response = await network(endpoint + path, {method, signal:AbortSignal.timeout(20000), cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
       headers:{Authorization:'Bearer ' + token.trim(), Accept:'application/vnd.github+json', 'X-GitHub-Api-Version':'2022-11-28',
         ...(body ? {'Content-Type':'application/json'} : {})}, ...(body ? {body:JSON.stringify(body)} : {})});
@@ -268,7 +332,19 @@ export async function publish(api, branch, remote, changes, cacheBlob) {
 export async function syncWorkspace({repo, branch, token, report, resolutions, automatic = false}) {
   repo = repo.trim().toLowerCase();
   if (mounted !== null && repo !== mounted.toLowerCase()) throw new Error('This shared library belongs to a different repository.');
-  const api = github(repo, token);
+  let accountCheck;
+  const api = github(repo, token, fetch, path => accountCheck.beforeWrite(path.includes('/git/refs')));
+  const identity = async () => {
+    const response = await fetch('https://api.github.com/user', {headers: {Authorization:'Bearer ' + token.trim()},
+      credentials:'omit', cache:'no-store', redirect:'error', referrerPolicy:'no-referrer', signal:AbortSignal.timeout(20000)});
+    if (!response.ok) throw Error('Could not verify the GitHub account for this token.');
+    const user = await response.json();
+    checkTokenAccount(user.id);
+    return {connected:true, githubUser:user};
+  };
+  const info = await api.verify();
+  if (!Number.isSafeInteger(info.owner?.id)) throw Error('Could not verify the GitHub repository owner.');
+  accountCheck = await workspaceAccount(identity, {ownerId: mounted === null ? info.owner.id : undefined, allowAdoption: !automatic});
   const binding = repo + '#' + branch;
   return navigator.locks.request('inntake-github:' + namespace, async () => {
     const prior = await readValue('state', 'sync');
@@ -281,7 +357,7 @@ export async function syncWorkspace({repo, branch, token, report, resolutions, a
       await writeValues('state', [['sync', {...prior, checked:Date.now()}]]);
       return {unchanged:true};
     }
-    await api.verify();
+    await accountCheck();
     report('Reading private library…');
     const cacheBlob = (id, bytes) => writeValues('blobs', [[id, bytes]]);
     const remote = await readWorkspace(api, branch, id => readValue('blobs', id), cacheBlob, report, ref);
@@ -319,7 +395,7 @@ export async function syncWorkspace({repo, branch, token, report, resolutions, a
     const head = await publish(api, branch, remote, changes, cacheBlob);
     for (const [path, bytes] of changes) remote.files.set(path, bytes);
     return finalizeSyncCommit({
-      store: defaultStore,
+      store: defaultStore, accountCheck,
       remoteFiles: remote.files,
       remotePaths: remote.paths,
       mergedLibrary: merged.library,
@@ -333,7 +409,7 @@ export async function syncWorkspace({repo, branch, token, report, resolutions, a
   });
 }
 
-async function finalizeSyncCommit({store, remoteFiles, remotePaths, mergedLibrary, local, view, imports, stateBase, changedCount,
+async function finalizeSyncCommit({store, accountCheck, remoteFiles, remotePaths, mergedLibrary, local, view, imports, stateBase, changedCount,
   decodedRemote, checkpoint = createSyncCheckpoint(), imageCache = new Map()}) {
   // Adopt the exact canonical representation so a retry starts from the same
   // data, including new attachment paths and normalized Markdown metadata.
@@ -370,6 +446,7 @@ async function finalizeSyncCommit({store, remoteFiles, remotePaths, mergedLibrar
     }
     for (const [path, id] of Object.entries(remaining)) if (!sourcePath(path)) originals[path] = id;
     const assets = {head: crypto.randomUUID(), files: originals, paths, pending: remaining};
+    await accountCheck?.();
     await view.flush([['sync', state], ['syncDirty', pending || Object.keys(remaining).length > 0], ['assets', assets]], true);
     return {changed: changedCount, items: data.items.length, timestamp, pending};
   });
@@ -408,7 +485,11 @@ function buildKnownBlobs(cached, limit = 48000) {
   return known;
 }
 
-export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, store = defaultStore} = {}) {
+export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, allowAdoption = false, store = defaultStore} = {}) {
+  if ((store === defaultStore || client?.requiresWorkspaceLease) && !client?.workspaceLease)
+    throw Error('Could not verify the owner of this device library.');
+  const accountCheck = await client?.workspaceLease?.({ownerId: binding?.ownerId, allowAdoption});
+  if (accountCheck && await client.getTransport() !== 'github-direct') throw Error('Verified direct GitHub sync is required for this device library.');
   const direct = await client?.getTransport?.() === 'github-direct';
   function requirePublicationDirect(library) {
     if (!direct && library.settings?.publications !== undefined) {
@@ -447,6 +528,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
   const withLock = store.syncLock || (fn => (globalThis.navigator?.locks ? globalThis.navigator.locks.request('inntake-github:' + namespace, fn) : fn()));
 
   return withLock(async () => {
+    await accountCheck?.();
     const prior = await store.readValue('state', 'sync');
     if (prior && prior.binding !== bindingKey) {
       throw new Error('This library is connected to ' + prior.binding + '. Disconnect or open another library separately.');
@@ -581,6 +663,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       const encodedChanges = await encodeServiceChanges(changes, direct);
       const pushed = await client.pushArchive({
         expectedHead: head,
+        ...(accountCheck ? {accountCheck} : {}),
         changes: encodedChanges,
         deletions,
         message: 'Sync Inntake library',
@@ -601,7 +684,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     }
 
     return finalizeSyncCommit({
-      store,
+      store, accountCheck,
       remoteFiles,
       remotePaths,
       mergedLibrary: merged.library,

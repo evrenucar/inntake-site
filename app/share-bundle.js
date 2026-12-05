@@ -5,6 +5,9 @@ const decoder = new TextDecoder('utf-8', {fatal:true});
 const MAGIC = encoder.encode('INTKSHR1');
 const HEADER = 24;
 export const SHARE_SCHEMA = 'inntake-share-snapshot-v1';
+export const SHARE_SCHEMA_V2 = 'inntake-share-snapshot-v2';
+// Envelope magic and AAD remain v1. Payload v2 is explicit and new readers
+// accept both schemas; an old closed-schema reader cannot read a v2 payload.
 export const SHARE_LIMITS = Object.freeze({collections:2048, entries:10000, assets:256,
   assetBytes:8*1024*1024, totalAssetBytes:24*1024*1024, manifestBytes:8*1024*1024,
   bundleBytes:32*1024*1024+HEADER+20, bodyChars:100000, imagePixels:40000000, imageDimension:16384});
@@ -96,18 +99,36 @@ export function rasterMime(value) {
   fail();
 }
 
+
+function optionalExact(value, required, optional) {
+  if (!object(value) || required.some(key=>!has(value,key)) || Object.keys(value).some(key=>!required.includes(key)&&!optional.includes(key))) fail();
+}
+function appearanceValue(value) {
+  optionalExact(value,['theme','motion'],['motionOverride','colors']);
+  if (!['auto','moss','ocean','ember','violet','graphite'].includes(value.theme) || typeof value.motion!=='boolean' || has(value,'motionOverride')&&typeof value.motionOverride!=='boolean') fail();
+  const out={theme:value.theme,motion:value.motion,motionOverride:value.motionOverride??false};
+  if(has(value,'colors')) { if(!Array.isArray(value.colors)||value.colors.length!==3||value.colors.some(color=>typeof color!=='string'||!/^#[0-9a-f]{6}$/i.test(color)))fail();out.colors=[...value.colors]; }
+  return out;
+}
+function iconValue(value) {
+  textValue(value,87,false); if(/[\u0000-\u001f\u007f<>]/.test(value))fail();
+  if(/^(?:icon|lucide):/.test(value) ? !/^(?:icon|lucide):[a-z][a-z0-9-]{0,79}$/.test(value) : value.length>32)fail();
+  if(FORBIDDEN.has(value.split(':').at(-1)))fail(); return value;
+}
+
 // Validate a closed schema before serializing AND after authenticating. Nothing is
 // returned from openShare until every entry, reference, length and asset has passed.
 export function validateShareSnapshot(value) {
   exact(value,['schema','rootId','collections','entries','assets']);
-  if (value.schema!==SHARE_SCHEMA) fail(); validId(value.rootId);
+  const presentation=value.schema===SHARE_SCHEMA_V2;
+  if (!presentation && value.schema!==SHARE_SCHEMA) fail(); validId(value.rootId);
   const cols=list(value.collections,SHARE_LIMITS.collections), entries=list(value.entries,SHARE_LIMITS.entries), assets=list(value.assets,SHARE_LIMITS.assets);
   if (!cols.length) fail();
   const colIds=new Set(), names=new Set(), byId=new Map();
   const collections=cols.map(c=>{
-    exact(c,['id','name','parentId']); validId(c.id); textValue(c.name,200,false);
+    if(presentation) optionalExact(c,['id','name','parentId'],['appearance','icon']); else exact(c,['id','name','parentId']); validId(c.id); textValue(c.name,200,false);
     if (colIds.has(c.id)||names.has(c.name)||FORBIDDEN.has(c.name)) fail(); colIds.add(c.id); names.add(c.name);
-    if (c.parentId!==null) validId(c.parentId); const out={id:c.id,name:c.name,parentId:c.parentId}; byId.set(c.id,out); return out;
+    if (c.parentId!==null) validId(c.parentId); const out={id:c.id,name:c.name,parentId:c.parentId}; if(presentation&&has(c,'appearance'))out.appearance=appearanceValue(c.appearance);if(presentation&&has(c,'icon'))out.icon=iconValue(c.icon);byId.set(c.id,out); return out;
   });
   if (!byId.has(value.rootId)||byId.get(value.rootId).parentId!==null || collections.some(c=>c.id!==value.rootId&&(c.parentId===null||!byId.has(c.parentId)))) fail();
   const visited=new Set([value.rootId]);
@@ -120,15 +141,17 @@ export function validateShareSnapshot(value) {
   });
   const entryIds=new Set(), referenced=new Set();
   const cleanEntries=entries.map(e=>{
-    exact(e,['id','title','body','url','collections','images','createdAt','category']); validId(e.id); if (entryIds.has(e.id)) fail(); entryIds.add(e.id);
+    if(presentation) optionalExact(e,['id','title','body','url','collections','images','createdAt','category'],['preview']);else exact(e,['id','title','body','url','collections','images','createdAt','category']); validId(e.id); if (entryIds.has(e.id)) fail(); entryIds.add(e.id);
     textValue(e.title,200,false); textValue(e.body,SHARE_LIMITS.bodyChars); textValue(e.createdAt,64,false); textValue(e.category,80);
     if (!Number.isFinite(Date.parse(e.createdAt)) || e.url!==''&&safeShareUrl(e.url)!==e.url) fail();
     const memberships=unique(list(e.collections,SHARE_LIMITS.collections)); if (!memberships.length||memberships.some(id=>!colIds.has(id))) fail();
     const images=unique(list(e.images,SHARE_LIMITS.assets)); if (images.some(id=>!assetIds.has(id))) fail(); for (const id of images) referenced.add(id);
-    return {id:e.id,title:e.title,body:e.body,url:e.url,collections:[...memberships],images:[...images],createdAt:e.createdAt,category:e.category};
+    const out={id:e.id,title:e.title,body:e.body,url:e.url,collections:[...memberships],images:[...images],createdAt:e.createdAt,category:e.category};
+    if(presentation&&has(e,'preview')) { exact(e.preview,['title','description','imageId']);textValue(e.preview.title,200);textValue(e.preview.description,600);if(e.preview.imageId!==null&&!images.includes(e.preview.imageId))fail();out.preview={...e.preview}; }
+    return out;
   });
   if (referenced.size!==assetIds.size) fail();
-  return {schema:SHARE_SCHEMA,rootId:value.rootId,collections,entries:cleanEntries,assets:cleanAssets};
+  return {schema:value.schema,rootId:value.rootId,collections,entries:cleanEntries,assets:cleanAssets};
 }
 
 function canonicalAsset(path,itemId) {
@@ -159,7 +182,7 @@ function safeBody(body,paths) {
   return result;
 }
 
-export async function projectShare(library,rootCollectionId,readAsset) {
+export async function projectShare(library,rootCollectionId,readAsset,{presentation=false,readPreview}={}) {
   validId(rootCollectionId);
   if (!object(library)||!object(library.settings)||!Array.isArray(library.collections)||!Array.isArray(library.items)) fail();
   const sourceNames=unique(list(library.collections,SHARE_LIMITS.collections).map(n=>textValue(n,200,false)));
@@ -180,6 +203,18 @@ export async function projectShare(library,rootCollectionId,readAsset) {
   const selected=new Set([root.name]);
   let changed=true; while(changed) { changed=false; for(const c of byName.values()) if(!selected.has(c.name)&&selected.has(c.parent)) { selected.add(c.name); changed=true; } }
   const collections=[...byName.values()].filter(c=>selected.has(c.name)).map(c=>({id:c.id,name:c.name,parentId:c.id===rootCollectionId?null:byName.get(c.parent).id}));
+  if(presentation) for(const c of collections) {
+    if(library.settings.appearance?.[c.name])c.appearance=appearanceValue(library.settings.appearance[c.name]);
+    if(c.id===rootCollectionId) {
+      // Preserve the selected root's effective appearance without serializing an
+      // unshared ancestor name. Resolve the regular viewer's four auto palettes.
+      let ancestor=c.name,seed=c.name,appearance;
+      while(ancestor!==null) {seed=ancestor;if(library.settings.appearance?.[ancestor]){appearance=appearanceValue(library.settings.appearance[ancestor]);break;}ancestor=parents[ancestor];}
+      c.appearance=appearance||{theme:'auto',motion:true,motionOverride:true};
+      if(c.appearance.theme==='auto') {const index=[...seed].reduce((n,ch)=>((n*31+ch.codePointAt(0))>>>0),0)%4;c.appearance={...c.appearance,theme:['moss','ocean','ember','violet'][index]};}
+    }
+    if(library.settings.icons?.[c.name])c.icon=iconValue(library.settings.icons[c.name]);
+  }
   const entries=[],assets=[],seenEntries=new Set(); let total=0;
   for (const item of library.items) {
     if (!object(item)) fail(); validId(item.id); if(seenEntries.has(item.id)) fail(); seenEntries.add(item.id);
@@ -204,11 +239,17 @@ export async function projectShare(library,rootCollectionId,readAsset) {
       if(!object(data)||rasterMime(data.bytes)!==pathMime(path)||data.mime!==pathMime(path)) fail();
       paths.set(path,add(data));
     }
+    if(presentation && !images.length && typeof readPreview==='function') {
+      const cached=await readPreview(item);
+      if(cached) { if(!object(cached)||!(cached.bytes instanceof Uint8Array)||cached.bytes.length>512*1024||rasterMime(cached.bytes)!==cached.mime)fail();add(cached); }
+    }
     const body=globalThis.inntakeEntryText?.canonicalBody?globalThis.inntakeEntryText.canonicalBody(item):(item.body??item.note??'');
-    entries.push({id:item.id,title:textValue(item.title,200,false),body:safeBody(body,paths),url:safeShareUrl(item.url??''),
-      collections:inside.map(n=>byName.get(n).id),images,createdAt:item.createdAt,category:item.category??''});
+    const entry={id:item.id,title:textValue(item.title,200,false),body:safeBody(body,paths),url:safeShareUrl(item.url??''),
+      collections:inside.map(n=>byName.get(n).id),images,createdAt:item.createdAt,category:item.category??''};
+    if(presentation&&item.linkPreview) entry.preview={title:textValue(item.linkPreview.title||'',200),description:textValue(item.linkPreview.description||'',600),imageId:paths.get(item.linkPreview.image)||null};
+    entries.push(entry);
   }
-  return validateShareSnapshot({schema:SHARE_SCHEMA,rootId:rootCollectionId,collections,entries,assets});
+  return validateShareSnapshot({schema:presentation?SHARE_SCHEMA_V2:SHARE_SCHEMA,rootId:rootCollectionId,collections,entries,assets});
 }
 
 // JSON.parse alone accepts duplicate keys. This bounded preflight rejects them,

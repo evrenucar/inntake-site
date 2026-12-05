@@ -47,11 +47,17 @@ export function createPublicationClient({broker, binding, network = globalThis.f
     if (globalThis.navigator?.onLine === false) throw fail('Offline · sharing changes are saved on this device.', 'publication_offline');
     if (globalThis.document?.hidden === true) throw fail('Sharing paused until this app is open.', 'publication_background');
   }
-  async function send(url, token, method = 'GET', body) {
+  async function send(url, token, method = 'GET', body, accountCheck) {
     online();
-    const response = await network(url, {method, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+    if (method !== 'GET') {
+      if (accountCheck?.beforeWrite) await accountCheck.beforeWrite(url.includes('/git/refs'));
+      else await accountCheck?.();
+    }
+    let response;
+    try { response = await network(url, {method, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
       headers: {Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(body ? {'Content-Type': 'application/json'} : {})},
-      ...(body ? {body: JSON.stringify(body)} : {}), ...(typeof AbortSignal?.timeout === 'function' ? {signal: AbortSignal.timeout(30000)} : {})});
+      ...(body ? {body: JSON.stringify(body)} : {}), ...(typeof AbortSignal?.timeout === 'function' ? {signal: AbortSignal.timeout(30000)} : {})}); }
+    catch (cause) { const error=fail(cause?.message || 'Could not reach GitHub.', 'publication_network');error.cause=cause;throw error; }
     return response;
   }
   async function token() {
@@ -85,9 +91,9 @@ export function createPublicationClient({broker, binding, network = globalThis.f
     })();
     try { return await issuing; } finally { issuing = null; }
   }
-  async function request(path, method = 'GET', body, allowMissing = false) {
+  async function request(path, method = 'GET', body, allowMissing = false, accountCheck) {
     const secret = await token(), started = generation;
-    const response = await send(base + path, secret, method, body);
+    const response = await send(base + path, secret, method, body, accountCheck);
     if (started !== generation || epoch !== broker.credentialEpoch) throw fail('GitHub connection changed. Try again.', 'publication_binding_changed');
     if (allowMissing && response.status === 404) return null;
     if (!response.ok) {
@@ -118,17 +124,25 @@ export function createPublicationClient({broker, binding, network = globalThis.f
     return result;
   }
   async function mutate({id, bytes, expectedSha, create = false, removeId, previousId}) {
+    if (broker.requiresWorkspaceLease && !broker.workspaceLease) throw Error('Could not verify the owner of this device library.');
+    const accountCheck = await broker.workspaceLease?.({ownerId: binding.ownerId});
+    const write = (path, method, body) => request(path, method, body, false, accountCheck);
     if (bytes && (!(bytes instanceof Uint8Array) || bytes.length < 32 || bytes.length > maximumBundle)) throw Error('The encrypted share exceeds the 48 MiB publication limit.');
     publicationPath(id); if (removeId) publicationPath(removeId); if (previousId) publicationPath(previousId);
     const head = await verify();
-    const commit = await request('/git/commits/' + head), treeSha = commit.tree?.sha;
+    // Independent reads share the same verified immutable head. All complete
+    // before any mutation; credential/marker/revocation checks and CAS remain.
+    const [commit,before,revoked,previousRevoked] = await Promise.all([
+      request('/git/commits/' + head),current(id,head),
+      bytes ? current(id,head,true) : null, bytes && removeId ? current(removeId,head,true) : null]);
+    const treeSha = commit.tree?.sha;
     if (!shaPattern.test(treeSha)) throw Error('Could not verify the publishing tree.');
-    const before = await current(id, head), changes = [], targetSha = bytes ? await publicationBlobSha(bytes) : null;
+    const changes = [], targetSha = bytes ? await publicationBlobSha(bytes) : null;
     if (bytes) {
-      if (await current(id, head, true) || removeId && await current(removeId, head, true)) throw fail('This share was stopped. Publish a new link after syncing.', 'publication_conflict');
+      if (revoked || previousRevoked) throw fail('This share was stopped. Publish a new link after syncing.', 'publication_conflict');
       if (before?.sha === targetSha && !removeId) return {sha: targetSha};
       if (create ? !!before : !before || !shaPattern.test(expectedSha) || before.sha !== expectedSha) throw fail('This share changed or was stopped. Sync before publishing a new link.', 'publication_conflict');
-      const blob = await request('/git/blobs', 'POST', {encoding: 'base64', content: await encoded(bytes)});
+      const blob = await write('/git/blobs', 'POST', {encoding: 'base64', content: await encoded(bytes)});
       if (blob.sha !== targetSha) throw Error('The encrypted upload checksum did not match.');
       changes.push({path: publicationPath(id), mode: '100644', type: 'blob', sha: targetSha});
     }
@@ -141,7 +155,7 @@ export function createPublicationClient({broker, binding, network = globalThis.f
         if (existing) changes.push({path: publicationPath(cancelledId), mode: '100644', type: 'blob', sha: null});
         if (!await current(cancelledId, head, true)) {
           if (!stored) {
-            const blob = await request('/git/blobs', 'POST', {encoding: 'base64', content: await encoded(cancelled)});
+            const blob = await write('/git/blobs', 'POST', {encoding: 'base64', content: await encoded(cancelled)});
             if (blob.sha !== cancelledSha) throw Error('Could not verify the stopped-share marker.');
             stored = true;
           }
@@ -150,11 +164,11 @@ export function createPublicationClient({broker, binding, network = globalThis.f
       }
     }
     if (!changes.length) return {removed: false};
-    const tree = await request('/git/trees', 'POST', {base_tree: treeSha, tree: changes});
+    const tree = await write('/git/trees', 'POST', {base_tree: treeSha, tree: changes});
     if (!shaPattern.test(tree.sha)) throw Error('Could not verify the encrypted upload tree.');
-    const next = await request('/git/commits', 'POST', {message: bytes ? 'Update encrypted Inntake share' : 'Stop encrypted Inntake share', tree: tree.sha, parents: [head]});
+    const next = await write('/git/commits', 'POST', {message: bytes ? 'Update encrypted Inntake share' : 'Stop encrypted Inntake share', tree: tree.sha, parents: [head]});
     if (!shaPattern.test(next.sha)) throw Error('Could not verify the sharing commit.');
-    await request('/git/refs/heads/' + binding.branch.split('/').map(encodeURIComponent).join('/'), 'PATCH', {sha: next.sha, force: false});
+    await write('/git/refs/heads/' + binding.branch.split('/').map(encodeURIComponent).join('/'), 'PATCH', {sha: next.sha, force: false});
     return bytes ? {sha: targetSha} : {removed: true};
   }
   return {
@@ -162,7 +176,8 @@ export function createPublicationClient({broker, binding, network = globalThis.f
     dispose() { clearCredential(); unsubscribe?.(); },
     async inspect(id, previousId) {
       const head = await verify();
-      return {sha: (await current(id, head))?.sha || null, revoked: !!(await current(id, head, true)), previousExists: previousId ? !!(await current(previousId, head)) : false};
+      const [before,revoked,previous]=await Promise.all([current(id,head),current(id,head,true),previousId?current(previousId,head):null]);
+      return {sha:before?.sha||null,revoked:!!revoked,previousExists:!!previous};
     },
     put: (id, bytes, options = {}) => mutate({id, bytes, ...options}),
     remove: (id, options = {}) => mutate({id, ...options}),

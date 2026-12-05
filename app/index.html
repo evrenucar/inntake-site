@@ -1022,6 +1022,9 @@ body.compact-navigation .ambient div { width: 120vw; }
       body.compact-navigation[data-navigation-drawer] #navigation-slot { --drawer-slide: .18s ease-out; }
       body.compact-navigation[data-navigation-drawer] #library-sidebar { transition: opacity .18s ease-out; }
     }
+    #publication-status { display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px; }
+    #publication-status[hidden] { display:none; }
+    #publication-status button { min-width:28px;min-height:28px;padding:2px 4px;color:inherit; }
     .publication-actions { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0; }
     .publication-fallback { margin-top:14px; }
     .publication-copy-link { display:block; width:100%; min-height:96px; margin-top:12px; font-size:16px; }
@@ -1052,7 +1055,7 @@ body.compact-navigation .ambient div { width: 120vw; }
   </div>
   <main>
     <header class="library-header">
-      <div class="page-heading"><nav id="collection-breadcrumbs" aria-label="Collection path"></nav><h1 id="view-title">All items</h1><p id="count-line"><span id="count" role="status">Loading…</span><span id="sync-indicator" role="status" hidden></span></p></div>
+      <div class="page-heading"><nav id="collection-breadcrumbs" aria-label="Collection path"></nav><h1 id="view-title">All items</h1><p id="count-line"><span id="count" role="status">Loading…</span><span id="sync-indicator" role="status" hidden></span><span id="publication-status" hidden></span></p></div>
       <div class="capture-desk">
       <div class="header-actions"><input id="search" type="search" placeholder="Search or add text or a link…" aria-label="Search references, or enter text or a link to save" autocomplete="off"><div id="current-collection-menu"></div></div>
         <label class="desk-destination">Collection <select id="collection-filter" aria-label="Browse and save to collection"><option value="">All items</option></select></label>
@@ -1197,7 +1200,7 @@ body.compact-navigation .ambient div { width: 120vw; }
     <button id="collection-dialog-close" class="close" aria-label="Close collection settings">×</button>
     <h2 id="collection-dialog-title">Edit collection</h2>
     <label class="field">Collection to organize<select id="organize-collection"></select></label>
-    <label class="field" id="new-collection-label">New collection name<input id="new-collection-name" maxlength="100" placeholder="e.g. Tutorials"></label>
+    <label class="field" id="new-collection-label"><span id="collection-name-label">Name</span><input id="new-collection-name" maxlength="100" placeholder="e.g. Tutorials" autocomplete="off"></label>
     <label class="field">Parent collection<select id="collection-parent"></select></label>
     <label class="check field"><input id="collection-pinned" type="checkbox">Pin for quick access</label>
     <details class="icon-editor"><summary><span id="icon-preview" aria-label="Icon preview"></span>Collection icon</summary><label class="field icon-search-field">Find an icon<input id="icon-search" type="search" placeholder="Search icons: robot, camera, code…" autocomplete="off"></label><p id="icon-results" class="hint" role="status">Loading icon library…</p><div id="icon-options" aria-label="Choose an icon"></div><button id="icon-more" class="secondary-action" hidden>Show more icons</button><p class="hint icon-credit">Icons by <a href="https://lucide.dev/guide/" target="_blank" rel="noopener noreferrer">Lucide</a> · available offline</p><label class="field">Or use an emoji or symbol<input id="icon-custom" maxlength="32" placeholder="e.g. 🌱"></label><button id="icon-reset" class="secondary-action">Use suggested icon</button></details>

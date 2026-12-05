@@ -1,9 +1,11 @@
-import {exclusive, libraryView, namespace, readValue} from './browser-store.js';
+import {exclusive, libraryView, namespace, readValue, readThumbnail} from './browser-store.js';
 import {load, save} from './viewer-storage.js';
 import {createServiceClient} from './github-connect.js';
 import {createPublicationManager} from './public-publishing.js';
+import {workspaceAccount,invalidateWorkspaceConnection} from './workspace-owner.js';
+import {youtubeVideoId} from './link-metadata.js';
 import {validPublicationBinding} from './publication-direct.js';
-const client = createServiceClient(), pendingKey = 'inntake-publication-setup:' + namespace;
+const client = createServiceClient({workspaceAccount,invalidateWorkspaceConnection}), pendingKey = 'inntake-publication-setup:' + namespace;
 const node = (tag, text, className) => { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (className) el.className = className; return el; };
 async function readLibrary() { return load(await libraryView()); }
 async function updateLibrary(work) {
@@ -14,8 +16,29 @@ async function updateLibrary(work) {
     return result;
   });
 }
+// Only an existing bounded derivative is read. Publishing never downloads a
+// thumbnail, and the anonymous reader never contacts a thumbnail/metadata host.
+async function readCachedPreview(item) {
+  const id=youtubeVideoId(item.url);if(!id)return null;
+  const url=`https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-1',new TextEncoder().encode('inntake-remote-thumbnail-v1:'+url)));
+  const key='thumbnail:v1:'+Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('');
+  const row=await readThumbnail(key);
+  return row?.kind==='remote-thumbnail' && row.bytes instanceof Uint8Array && row.bytes.length && row.bytes.length<=512*1024 && ['image/png','image/jpeg','image/webp'].includes(row.mime) ? {bytes:row.bytes,mime:row.mime} : null;
+}
+let progressLabel='',progressStarted=0;
+function publicationProgress({label,rootId}) {
+  if(!busy || rootId && rootId!==activeRoot)return;
+  progressLabel=label;paintProgress();
+}
+function paintProgress() {
+  if(!busy)return;
+  const seconds=Math.floor((Date.now()-progressStarted)/1000);
+  const status=document.querySelector('#share-dialog-status');
+  if(status)status.textContent=progressLabel+(seconds>=5?' · '+seconds+'s':'');
+}
 const manager = createPublicationManager({
-  broker: client, readLibrary, updateLibrary,
+  broker: client, readLibrary, updateLibrary, presentation:true, readPreview:readCachedPreview, onProgress:publicationProgress,
   readAsset: async path => {
     const index = await readValue('state', 'assets'), id = index?.paths?.[path];
     return id ? await readValue('blobs', id) || null : null;
@@ -25,9 +48,9 @@ const manager = createPublicationManager({
     if (!result || result.conflicts || result.retry || result.pause) throw Error('Sync your private library before publishing. Resolve any sync conflicts in Settings.');
     return result;
   },
-  baseUrl: new URL('./public-share.html', location.href).href,
+  baseUrl: new URL('../share/', location.href).href,
 });
-let busy = false, activeRoot = null;
+let busy = false, activeRoot = null, lastPrivateStatus=null, lastPublicationStatus=null;
 function remember(value) { try { sessionStorage.setItem(pendingKey, JSON.stringify(value)); } catch {} }
 function forget() { try { sessionStorage.removeItem(pendingKey); } catch {} }
 function pending() { try { return JSON.parse(sessionStorage.getItem(pendingKey)); } catch { return null; } }
@@ -35,6 +58,7 @@ function safeGitHub(value) { try { const url = new URL(value); return url.protoc
 export async function openPublicationDialog(collectionName) {
   const dialog = document.querySelector('#share-dialog'), body = document.querySelector('#share-dialog-body'), status = document.querySelector('#share-dialog-status');
   if (!dialog || busy) return;
+  let renderedPublicationState=null;
   body.replaceChildren(); status.textContent = 'Checking sharing settings…';
   document.querySelector('#share-dialog-title').textContent = 'Share ' + collectionName;
   if (!dialog.open) dialog.showModal();
@@ -42,11 +66,18 @@ export async function openPublicationDialog(collectionName) {
   catch (error) { status.textContent = error.message || 'Could not open sharing settings.'; }
   async function perform(work, message) {
     if (busy) return;
-    busy = true; status.textContent = message;
+    busy = true; progressLabel=message;progressStarted=Date.now();paintProgress();
+    const elapsedTimer=setInterval(paintProgress,1000);
     body.querySelectorAll('button,input,select').forEach(el => { el.disabled = true; });
     try { await work(); await render(); }
     catch (error) {
-      status.textContent = error.message || 'Could not finish sharing. Your library is saved.';
+      // Inspect local durable intent, not the broker, before offering a retry.
+      try { await render({localOnly:true}); } catch {}
+      const network=error.code==='publication_network'||['AbortError','TimeoutError'].includes(error.name)||error instanceof TypeError&&/fetch|network|load failed/i.test(error.message);
+      error.publicationPhase=progressLabel;
+      const saved=['pending','stopping'].includes(renderedPublicationState);
+      status.textContent = network ? saved ? 'Connection interrupted. Your progress is saved.' : 'Connection interrupted. Try again.' : error.message || 'Could not finish sharing. Your library is saved.';
+      if(network && ![...body.querySelectorAll('button')].some(el=>el.textContent.startsWith('Retry')))body.append(button('Retry',work,message));
       const fallback = error.details?.fallback;
       if (fallback) {
         const box = node('div', undefined, 'publication-fallback');
@@ -58,18 +89,19 @@ export async function openPublicationDialog(collectionName) {
         box.append(button('Check access', async () => { const draft = pending(); await manager.setup('existing', draft?.fullName || draft?.name); forget(); }, 'Checking repository access…'));
         body.append(box);
       }
-    } finally { busy = false; body.querySelectorAll('button,input,select').forEach(el => { el.disabled = false; }); }
+    } finally { clearInterval(elapsedTimer);busy = false; body.querySelectorAll('button,input,select').forEach(el => { el.disabled = false; }); }
   }
   function button(label, work, message = 'Updating sharing…') {
     const el = node('button', label, 'secondary-action'); el.type = 'button'; el.addEventListener('click', () => perform(work, message)); return el;
   }
-  async function render() {
+  async function render({localOnly=false}={}) {
     body.replaceChildren(); status.textContent = 'Checking sharing settings…';
     let state = await manager.state(activeRoot);
+    renderedPublicationState=state.publication?.state||null;
     body.append(node('p', 'Share this collection and all its subcollections as an unlisted link. Anyone with the full link can read it.', 'hint'));
     body.append(node('p', 'Stopping or rotating removes the current link for future access. Saved copies and Git history cannot be recalled.', 'hint'));
-    let privateStatus;
-    try { privateStatus = await client.getStatus(); } catch (error) { if (!error.authRequired && error.status !== 401) throw error; }
+    let privateStatus=lastPrivateStatus;
+    try { if(!localOnly)privateStatus = lastPrivateStatus = await client.getStatus(); } catch (error) { if (!error.authRequired && error.status !== 401) throw error; }
     if (!privateStatus?.binding?.bound || !privateStatus.binding.verified) {
       body.append(node('p', 'Connect GitHub to share this collection. Your private library sync keeps sharing settings available on your other devices.'));
       body.append(button('Connect GitHub', async () => {
@@ -81,8 +113,8 @@ export async function openPublicationDialog(collectionName) {
       status.textContent = '';
       return;
     }
-    let service;
-    try { service = await client.getPublicationStatus(); }
+    let service=lastPublicationStatus;
+    try { if(!localOnly)service = lastPublicationStatus = await client.getPublicationStatus(); }
     catch (error) {
       if (!error.authRequired && error.status !== 401) throw error;
       body.append(node('p', 'Connect GitHub once to create or connect a separate public publishing repository.'));
@@ -154,3 +186,11 @@ if (new URL(location.href).searchParams.get('publication') === 'setup') {
   const draft = pending(); history.replaceState(null, '', location.pathname + location.hash);
   if (draft?.collectionName) setTimeout(() => openPublicationDialog(draft.collectionName), 600);
 }
+
+// The owner badge copies an already-published ancestor link on an explicit click.
+window.__inntakeCopyPublicationLink=async rootId=>{
+  const state=await manager.state(rootId);
+  if(state.publication?.state!=='published'||!state.url)return false;
+  try {await navigator.clipboard.writeText(state.url);return true;}
+  catch {await openPublicationDialog(state.name);return false;}
+};

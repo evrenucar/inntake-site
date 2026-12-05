@@ -23,9 +23,11 @@ async function snapshotDigest(snapshot) {
 }
 // All control records, including fragment keys, are normal private library settings.
 // Mutation intents reach the private repo before their public Git commit.
-export function createPublicationManager({broker, readLibrary, updateLibrary, readAsset, syncPrivate, baseUrl,
+export function createPublicationManager({broker, readLibrary, updateLibrary, readAsset, readPreview, presentation = false, syncPrivate, baseUrl, onProgress = () => {},
   transportFactory = createPublicationClient, clock = () => new Date().toISOString()} = {}) {
   let queue = Promise.resolve(), transportCache;
+  const progress=(phase,label,rootId)=>{try{onProgress({phase,label,rootId});}catch{}};
+  const projectionOptions={presentation,readPreview};
   function transportFor(binding) {
     if (transportCache?.bindingId !== binding.bindingId) {
       transportCache?.client.dispose?.();
@@ -34,7 +36,20 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     return transportCache.client;
   }
   const inFlight = new Map();
-  const serial = work => { const result = queue.then(work); queue = result.catch(() => {}); return result; };
+  let activeLease=null;
+  function captureWorkspaceLease() {
+    try {
+      if(broker.requiresWorkspaceLease && typeof broker.workspaceLease!=='function')throw Error('Reconnect this workspace before sharing.');
+      return Promise.resolve(broker.workspaceLease?.() || (()=>{}));
+    } catch(error) { return Promise.reject(error); }
+  }
+  const checkWorkspaceLease=async()=>{if(activeLease)await activeLease();};
+  const serial = work => {
+    // Capture at invocation, not when this action eventually reaches the queue.
+    const lease=captureWorkspaceLease();lease.catch(()=>{});
+    const result=queue.then(async()=>{const check=await lease;await check();activeLease=check;try{return await work();}finally{activeLease=null;}});
+    queue=result.catch(()=>{});return result;
+  };
   function oneAction(action, rootId, work) {
     const key = action + ':' + rootId;
     if (inFlight.has(key)) return inFlight.get(key);
@@ -43,7 +58,8 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     return result;
   }
   async function change(work) {
-    return updateLibrary(library => {
+    return updateLibrary(async library => {
+      await checkWorkspaceLease();
       const config = controls(library);
       work(config, library);
       library.settings.publications = clone(config);
@@ -73,16 +89,21 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
   }
   async function publishWork(rootId, {rotate = false, automatic = false} = {}) {
     if (!uuid.test(rootId)) throw Error('Choose a saved collection to share.');
+    progress('private-sync','Checking your private library…',rootId);
     if (!automatic) await syncPrivate();
     let library = await readLibrary(), config = controls(library), row = config.shares[rootId];
     if (!rootName(library, rootId)) return row && row.state !== 'stopped' ? stopWork(rootId, true) : undefined;
     if (automatic && row?.state === 'stopped') return;
     if (automatic && row?.state === 'stopping') return stopWork(rootId, true);
     if (automatic && !row) return;
+    progress('access','Checking publishing access…',rootId);
     const binding = await connection(config);
-    const snapshot = await projectShare(library, rootId, readAsset), digest = await snapshotDigest(snapshot);
+    progress('preparing','Preparing this collection…',rootId);
+    const snapshot = await projectShare(library, rootId, readAsset, projectionOptions), digest = await snapshotDigest(snapshot);
     if (!rotate && row?.state === 'published' && row.digest === digest) return state(rootId);
     if (row?.state === 'pending' && row.pendingSha) {
+      progress('recovering','Checking the previous publish result…',rootId);
+      await checkWorkspaceLease();
       const uploaded = await transportFor(binding).inspect(row.id, row.previousId);
       if (uploaded.revoked) throw Object.assign(Error('This share was stopped. Sync before publishing a new link.'), {code: 'publication_conflict'});
       if (uploaded.sha === row.pendingSha && !uploaded.previousExists) {
@@ -91,6 +112,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
           if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while recovering. Sync again.');
           next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: row.pendingSha, digest: row.pendingDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
         });
+        progress('finalizing','Finishing your private sharing settings…',rootId);
         await syncPrivate();
         return row.pendingDigest === digest ? state(rootId) : publishWork(rootId, {automatic: true});
       }
@@ -101,6 +123,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
         ...(rotate && !fresh ? {previousId: row.previousId || row.id} : {})};
     } else row = {...row, state: 'pending', action: row.action || 'update'};
     const intent = row;
+    progress('saving-intent','Saving the sharing step to your private library…',rootId);
     await change(next => { next.binding = binding; next.shares[rootId] = intent; });
     await syncPrivate();
     ({library, config, row} = await assertIntent(rootId, intent.id, 'pending'));
@@ -112,8 +135,9 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     for (let attempt = 0; attempt < 4; attempt++) {
       const current = await assertIntent(rootId, row.id, 'pending');
       if (!rootName(current.library, rootId)) return stopWork(rootId, true);
-      const snapshot = await projectShare(current.library, rootId, readAsset);
+      const snapshot = await projectShare(current.library, rootId, readAsset, projectionOptions);
       currentDigest = await snapshotDigest(snapshot);
+      progress('encrypting','Encrypting the selected collection…',rootId);
       bytes = await sealShare(snapshot, row.key, row.id);
       const pendingSha = await publicationBlobSha(bytes);
       await change(next => {
@@ -121,14 +145,18 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
         if (active?.id !== row.id || active.state !== 'pending') throw Error('Sharing changed while preparing. Sync again.');
         next.shares[rootId] = {...active, pendingSha, pendingDigest: currentDigest};
       });
+      progress('syncing-prepared','Saving the prepared share to your private library…',rootId);
       await syncPrivate();
+      progress('rechecking','Rechecking the collection after private sync…',rootId);
       const latest = await assertIntent(rootId, row.id, 'pending');
       if (latest.row.pendingSha !== pendingSha) throw Error('Sharing changed while syncing. Review the current settings.');
       if (!rootName(latest.library, rootId)) return stopWork(rootId, true);
-      const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset));
+      const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset, projectionOptions));
       if (latestDigest === currentDigest) { stable = true; break; }
     }
     if (!stable) throw Error('This collection is still changing. Wait for private sync, then retry publishing.');
+    progress('publishing','Saving the encrypted share to GitHub…',rootId);
+    await checkWorkspaceLease();
     const result = row.previousId ? await transport.rotate(row.previousId, row.id, bytes) :
       await transport.put(row.id, bytes, {create: row.action === 'create', expectedSha: row.sha});
     await change(next => {
@@ -136,23 +164,29 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while publishing. Sync before trying again.');
       next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: result.sha, digest: currentDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
     });
+    progress('finalizing','Finishing your private sharing settings…',rootId);
     await syncPrivate();
     return state(rootId);
   }
   async function stopWork(rootId, alreadySynced = false) {
+    progress('private-sync','Checking your private library…',rootId);
     if (!alreadySynced) await syncPrivate();
     const library = await readLibrary(), config = controls(library), row = config.shares[rootId];
     if (!row || row.state === 'stopped') return state(rootId);
+    progress('access','Checking publishing access…',rootId);
     const binding = await connection(config);
     await change(next => { next.shares[rootId] = {...row, state: 'stopping', autoUpdate: false}; });
     await syncPrivate();
     await assertIntent(rootId, row.id, 'stopping');
     const transport = transportFor(binding);
+    progress('stopping','Stopping the public link on GitHub…',rootId);
+    await checkWorkspaceLease();
     await transport.remove(row.id, {previousId: row.previousId});
     await change(next => {
       if (next.shares[rootId]?.id !== row.id || next.shares[rootId]?.state !== 'stopping') throw Error('Sharing changed while stopping. Sync before trying again.');
       next.shares[rootId] = {id: row.id, state: 'stopped', autoUpdate: false, stoppedAt: clock()};
     });
+    progress('finalizing','Finishing stopped sharing settings…',rootId);
     await syncPrivate();
     return state(rootId);
   }
@@ -168,7 +202,8 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       const existing = await readLibrary();
       if (!existing.collections.includes(name)) throw Error('This collection no longer exists.');
       if (existing.collections.every(collection => uuid.test(existing.settings.collectionIds?.[collection] || ''))) return existing.settings.collectionIds[name];
-      await updateLibrary(library => {
+      await updateLibrary(async library => {
+        await checkWorkspaceLease();
         if (!library.collections.includes(name)) throw Error('This collection no longer exists.');
         library.settings.collectionIds ??= {};
         for (const collection of library.collections) library.settings.collectionIds[collection] ??= crypto.randomUUID();

@@ -338,7 +338,7 @@ function catalog(data, playlistJobs = []) {
   imagePaths.clear();
   const records = data.items.map(display);
   return {sources: records.map(record => record.source), items: Object.fromEntries(records.map(record => [record.source.id, record.item])),
-    errors: [], version: data.revision, libraryId, sharedRepositories:data.settings.sharedRepositories, collectionIds: data.settings.collectionIds || {},
+    errors: [], version: data.revision, libraryId, capabilities: {collectionRename: true}, publicationStates:Object.fromEntries(Object.entries(data.settings.publications?.shares||{}).map(([id,row])=>[id,row.state])), sharedRepositories:data.settings.sharedRepositories, collectionIds: data.settings.collectionIds || {},
     deletedCollections: collectionTrashRecords(data.settings).map(value => ({name:value.name, recoveryId:value.recoveryId, deletedAt:value.deletedAt || null, collectionId:value.collectionIds || null, icon:value.icons || null, parent:value.parent, parentId:value.parentId || null, childIds:value.childIds, count:value.items.length})),
     collectionIcons: data.settings.icons, collectionIconsRevision: data.settingsRevision,
     collectionParents: data.settings.parents, pinnedCollections: data.settings.pinned, collectionAppearance: data.settings.appearance, collectionOrder: data.settings.order, youtubePlaylists: playlistRows(data.settings, playlistJobs)};
@@ -638,13 +638,54 @@ function changeCollectionLifecycle(storage, input) {
   return {settings: checked.settings, revision: checked.settingsRevision};
 }
 
+// Rename the label attached to a stable collection, never copy its items.
+export function renameCollectionData(data, previousName, collection) {
+  const settings = data.settings, id = settings.collectionIds?.[previousName];
+  if (previousName === collection) return data;
+  if (!data.collections.includes(previousName)) throw new LocalError('Unknown collection.');
+  if (data.collections.includes(collection)) throw new LocalError('A collection with that name already exists.', 409);
+  if (settings.collectionRecovery?.pending) throw new LocalError('Restore the interrupted collection change first.', 409);
+  const replace = value => value === previousName ? collection : value;
+  data.collections = data.collections.map(replace);
+  for (const key of ['parents', 'icons', 'appearance', 'collectionIds', 'sharedRepositories']) {
+    const values = settings[key];
+    if (!object(values)) continue;
+    settings[key] = dictionary(Object.fromEntries(Object.entries(values).map(([name, value]) => [replace(name), key === 'parents' ? replace(value) : value])));
+  }
+  for (const key of ['pinned', 'order']) settings[key] = (settings[key] || []).map(replace);
+  for (const key of ['youtubePlaylists', 'youtubeRequests']) for (const row of settings[key] || []) row.collection = replace(row.collection);
+  for (const row of [...(settings.collectionTrash || []), ...(settings.collectionRecovery ? [settings.collectionRecovery] : [])]) {
+    if (row.parent === previousName && (!row.parentId || row.parentId === id)) row.parent = collection;
+    if (row.children?.includes(previousName) && (!row.childIds?.[previousName] || row.childIds[previousName] === id)) {
+      row.children = row.children.map(replace);
+      if (row.childIds && has(row.childIds, previousName)) { row.childIds[collection] = row.childIds[previousName]; delete row.childIds[previousName]; }
+    }
+  }
+  for (const item of data.items) {
+    if (!item.collections.includes(previousName)) continue;
+    item.collections = item.collections.map(replace); item.collection = item.collections[0] || '';
+    // The logical membership did not change; retain content timestamps/flags.
+    item.revision = crypto.randomUUID();
+  }
+  return data;
+}
+
 function saveCollection(storage, input, iconOnly) {
   if (!iconOnly && input.action) return changeCollectionLifecycle(storage, input);
   const data = load(storage);
   if (input.revision !== data.settingsRevision) throw new LocalError('Collections changed elsewhere. Refresh and try again.', 409);
   const collection = name(iconOnly ? input.collection : input.name);
   const settings = data.settings;
-  const exists = data.collections.includes(collection);
+  let exists = data.collections.includes(collection);
+  const previous = !iconOnly && has(input, 'previousName') ? name(input.previousName) : collection;
+  if (!iconOnly && input.create && previous !== collection) throw new LocalError('Choose a valid new collection.');
+  if (!iconOnly && !input.create && previous !== collection) {
+    if (!data.collections.includes(previous)) throw new LocalError('Unknown collection.');
+    if (exists) throw new LocalError('A collection with that name already exists.', 409);
+    settings.collectionIds[previous] ??= crypto.randomUUID();
+    renameCollectionData(data, previous, collection);
+    exists = true;
+  }
   if (iconOnly) {
     if (!exists) throw new LocalError('Unknown collection.');
   } else {
@@ -741,6 +782,7 @@ async function restore(storage, {backup,files}) {
   }
   const fileCount = await prepareFiles(storage,files,added,empty);
   if (added.length || newCollections.length || fileCount || data.settings.youtubePlaylists.length !== linkCount || settingsUpdated) {
+    storage.markRestored?.();
     data.items.push(...added);
     save(storage, data, newCollections.length > 0 || settingsUpdated);
   }

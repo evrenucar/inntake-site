@@ -1,4 +1,5 @@
 import {mounted, notifyConnectionChange, notifySyncOptions, readValue, writeValues} from './browser-store.js';
+import {workspaceAccount, invalidateWorkspaceConnection} from './workspace-owner.js';
 import {syncWorkspace, syncWorkspaceViaService} from './github-sync.js';
 import {autoSync} from './github-schedule.js';
 import {createServiceClient, mountGitHubConnect} from './github-connect.js';
@@ -174,6 +175,7 @@ async function perform(manual) {
     report(result.unchanged ? 'Up to date' : 'Synced ' + result.items + (result.items === 1 ? ' item · ' : ' items · ') + showTime(result.timestamp));
     return result;
   } catch (err) {
+    if (err.code === 'workspace_owner') { issue = 'workspace'; report(err.message); return {pause:true}; }
     if (err.authRequired || err.status === 401 || err.status === 403) {
       issue = 'auth';
       attention('Reconnect to GitHub in Settings');
@@ -220,6 +222,7 @@ remember.addEventListener('change', async () => {
   else if (connected && sessionToken) await saveCredential(sessionToken);
 });
 forget.addEventListener('click', async () => {
+  invalidateWorkspaceConnection();
   connected = false; scheduler.stop(); sessionToken = ''; token.value = ''; remember.checked = false;
   await writeValues('state', [['githubCredential', null], ['githubOptions',{automatic:automatic.checked}]]);
   notifyConnectionChange();
@@ -271,7 +274,7 @@ confirmUpgrade.addEventListener('click', async () => {
     await serviceController.manualSync();
   } catch (error) { report(error.message || 'Could not connect this device.'); }
 });
-const serviceClient = createServiceClient();
+const serviceClient = createServiceClient({workspaceAccount, invalidateWorkspaceConnection});
 if (connectRoot) {
   serviceController = mountGitHubConnect(connectRoot, {
     client: serviceClient,

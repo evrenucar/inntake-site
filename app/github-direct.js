@@ -83,11 +83,13 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
   function headers(secret) {
     return {Authorization: 'Bearer ' + secret, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'};
   }
-  async function send(url, secret, method = 'GET', body) {
+  async function send(url, secret, method = 'GET', body, accountCheck) {
     checkOnline();
     if (method !== 'GET') {
       await pause(Math.max(0, lastMutation + 1000 - clock()));
       checkOnline();
+      if (accountCheck?.beforeWrite) await accountCheck.beforeWrite(url.includes('/git/refs'));
+      else await accountCheck?.();
       lastMutation = clock();
     }
     if (url.startsWith(repoUrl) && (epoch !== broker.credentialEpoch || token?.value !== secret)) {
@@ -155,13 +157,13 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
     })();
     try { return await issuing; } finally { issuing = null; }
   }
-  async function request(path, method = 'GET', body, expectedHead) {
-    let response = await send(repoUrl + path, await credential(), method, body);
+  async function request(path, method = 'GET', body, expectedHead, accountCheck) {
+    let response = await send(repoUrl + path, await credential(), method, body, accountCheck);
     if (response.status === 401) {
       const fresh = await credential(true);
       // A write is retried only after checking that its observed branch is current.
       if (method !== 'GET' && await head() !== expectedHead) throw conflict();
-      response = await send(repoUrl + path, fresh, method, body);
+      response = await send(repoUrl + path, fresh, method, body, accountCheck);
     }
     if (!response.ok) {
       if (method !== 'GET' && [409, 422].includes(response.status)) throw conflict();
@@ -259,7 +261,12 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       progress(true);
       return {...remote, files, partial: missing.length > files.length};
     },
-    async pushArchive({expectedHead, changes = [], deletions = [], message = 'Sync Inntake library'}) {
+    async pushArchive({expectedHead, changes = [], deletions = [], message = 'Sync Inntake library', accountCheck}) {
+      if (broker.requiresWorkspaceLease && !accountCheck) {
+        if (!broker.workspaceLease) throw Error('Could not verify the owner of this device library.');
+        accountCheck = await broker.workspaceLease({ownerId: binding.ownerId});
+      }
+      const write = (path, method, body, head) => request(path, method, body, head, accountCheck);
       let current = await readManifest();
       if (current.head !== expectedHead) throw conflict();
       const records = [];
@@ -285,7 +292,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
           empty = Array.isArray(refs) && refs.length === 0;
         } catch (error) { if (error.status !== 409) throw error; empty = true; }
         if (empty) {
-          const seed = await request('/contents/collections.json', 'PUT', {
+          const seed = await write('/contents/collections.json', 'PUT', {
             message: 'Initialize Inntake library', content: await base64(utf8.encode('{"version":1,"parents":{}}\n'), yieldForInput),
           }, null);
           expectedHead = branch === defaultBranch ? hash(seed.commit?.sha) : null;
@@ -314,7 +321,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
           continue;
         }
         if (!alreadyStored) {
-          const result = await request('/git/blobs', 'POST', {encoding: 'base64', content: await base64(bytes, yieldForInput)}, expectedHead);
+          const result = await write('/git/blobs', 'POST', {encoding: 'base64', content: await base64(bytes, yieldForInput)}, expectedHead);
           if (hash(result.sha) !== id) throw Error('GitHub returned a different file checksum.');
           checkpoint.blobs[id] = true;
           await store.writeValues('state', [['directUpload', checkpoint]]);
@@ -327,7 +334,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       let uploadedTree = current.tree, chunk = [], chunkBytes = 128;
       async function uploadChunk() {
         if (!chunk.length) return;
-        const updated = await request('/git/trees', 'POST', {...(uploadedTree ? {base_tree: uploadedTree} : {}), tree: chunk}, expectedHead);
+        const updated = await write('/git/trees', 'POST', {...(uploadedTree ? {base_tree: uploadedTree} : {}), tree: chunk}, expectedHead);
         uploadedTree = hash(updated.sha);
         for (const entry of chunk) if (Object.hasOwn(entry, 'content')) staged.add(entry.path);
         progress(true);
@@ -344,11 +351,11 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       report?.('Verifying uploaded library…', {phase: 'committing', completed: records.length, total: records.length});
       await verifyTree(uploadedTree, expected);
       if (await head() !== expectedHead) throw conflict();
-      const commit = await request('/git/commits', 'POST', {message, tree: uploadedTree, parents: current.head ? [current.head] : []}, expectedHead);
+      const commit = await write('/git/commits', 'POST', {message, tree: uploadedTree, parents: current.head ? [current.head] : []}, expectedHead);
       const committed = hash(commit.sha);
       if (await head() !== expectedHead) throw conflict();
-      if (expectedHead) await request(writeRefPath, 'PATCH', {sha: committed, force: false}, expectedHead);
-      else await request('/git/refs', 'POST', {ref: 'refs/heads/' + branch, sha: committed}, expectedHead);
+      if (expectedHead) await write(writeRefPath, 'PATCH', {sha: committed, force: false}, expectedHead);
+      else await write('/git/refs', 'POST', {ref: 'refs/heads/' + branch, sha: committed}, expectedHead);
       manifest = null;
       await store.writeValues('state', [['directUpload', null]]);
       return {head: committed};

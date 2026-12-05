@@ -1,0 +1,16 @@
+/* The regular viewer supplies every visual component. These are capabilities,
+   not a second shared-reader design. */
+html[data-readonly-share] :is(#collection-new,.capture-buttons,#current-collection-menu,.collection-menu,.card-actions-menu,.drag-handle,.item-actions,#trash-back,#archive-filter,#core-only,#edit-collection-picker,#edit-category,#edit-core,#editor-recovery,#entry-link) { display:none !important; }
+html[data-readonly-share] #settings-dialog > :is(p,.settings-sections,#refresh,#backup-status) { display:none !important; }
+html[data-readonly-share] #settings-dialog .hint { display:none; }
+html[data-readonly-share] #edit-form > :is(.field,.check):not(:has(#edit-body)) { display:none; }
+html[data-readonly-share] #edit-body { cursor:text; }
+html[data-readonly-share] #capture-paste,html[data-readonly-share] #capture-open { display:none !important; }
+html[data-readonly-share] .library-header { grid-template-columns:minmax(0,1fr) clamp(160px,calc(50% - 104px),640px); }
+
+html[data-readonly-share] main.narrow-content .library-header { grid-template-columns:minmax(0,1fr); }
+html[data-readonly-share] main.narrow-content .library-header .header-actions { grid-area:2/1; }
+
+html[data-readonly-share] label:has(#archive-filter),html[data-readonly-share] label:has(#core-only) { display:none; }
+
+html[data-readonly-share] #settings-dialog > h3 { display:none; }
