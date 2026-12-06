@@ -1,9 +1,9 @@
-import {exclusive, libraryView, namespace, readValue, readThumbnail} from './browser-store.js';
+import {exclusive, libraryView, namespace, readValue, writeThumbnail} from './browser-store.js';
 import {load, save} from './viewer-storage.js';
 import {createServiceClient} from './github-connect.js';
 import {createPublicationManager} from './public-publishing.js';
 import {workspaceAccount,invalidateWorkspaceConnection} from './workspace-owner.js';
-import {youtubeVideoId} from './link-metadata.js';
+import {createPublicationPreviewSession} from './publication-thumbnails.js';
 import {validPublicationBinding} from './publication-direct.js';
 const client = createServiceClient({workspaceAccount,invalidateWorkspaceConnection}), pendingKey = 'inntake-publication-setup:' + namespace;
 const node = (tag, text, className) => { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (className) el.className = className; return el; };
@@ -15,16 +15,6 @@ async function updateLibrary(work) {
     window.dispatchEvent(new Event('inntake-metadata-saved'));
     return result;
   });
-}
-// Only an existing bounded derivative is read. Publishing never downloads a
-// thumbnail, and the anonymous reader never contacts a thumbnail/metadata host.
-async function readCachedPreview(item) {
-  const id=youtubeVideoId(item.url);if(!id)return null;
-  const url=`https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-  const digest=new Uint8Array(await crypto.subtle.digest('SHA-1',new TextEncoder().encode('inntake-remote-thumbnail-v1:'+url)));
-  const key='thumbnail:v1:'+Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('');
-  const row=await readThumbnail(key);
-  return row?.kind==='remote-thumbnail' && row.bytes instanceof Uint8Array && row.bytes.length && row.bytes.length<=512*1024 && ['image/png','image/jpeg','image/webp'].includes(row.mime) ? {bytes:row.bytes,mime:row.mime} : null;
 }
 let progressLabel='',progressStarted=0;
 function publicationProgress({label,rootId}) {
@@ -38,7 +28,9 @@ function paintProgress() {
   if(status)status.textContent=progressLabel+(seconds>=5?' · '+seconds+'s':'');
 }
 const manager = createPublicationManager({
-  broker: client, readLibrary, updateLibrary, presentation:true, readPreview:readCachedPreview, onProgress:publicationProgress,
+  broker: client, readLibrary, updateLibrary, presentation:true, onProgress:publicationProgress,
+  createPreviewSession:({assertCurrent})=>createPublicationPreviewSession({assertCurrent,
+    readCached:key=>readValue('state',key),writeCached:writeThumbnail}),
   readAsset: async path => {
     const index = await readValue('state', 'assets'), id = index?.paths?.[path];
     return id ? await readValue('blobs', id) || null : null;

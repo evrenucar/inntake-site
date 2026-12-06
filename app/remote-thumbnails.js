@@ -20,7 +20,7 @@ function imageBytes(bytes, mime) {
   );
 }
 
-async function cacheKey(url) {
+export async function thumbnailCacheKey(url) {
   // Domain separation keeps URL-derived keys distinct from original Git blobs.
   const digest = await crypto.subtle.digest('SHA-1', new TextEncoder().encode('inntake-remote-thumbnail-v1:' + url));
   return 'thumbnail:v1:' + [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -71,7 +71,7 @@ export function createRemoteThumbnailCache({network = globalThis.fetch?.bind(glo
     async get(value) {
       const url = youtubeThumbnailUrl(value);
       if (!url) return null;
-      const key = await cacheKey(url);
+      const key = await thumbnailCacheKey(url);
       let record;
       try { record = await readCached(key); } catch {}
       const valid = record?.kind === 'remote-thumbnail' && record.bytes?.length <= maximumCached && imageTypes.has(record.mime) &&

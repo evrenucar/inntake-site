@@ -243,7 +243,13 @@
     #edit-collections .check { min-height: 38px; padding: 6px; margin: 0; border-radius: 5px; }
     #edit-collections .check:hover { background: #ffffff09; }
     #edit-collections .collection-icon { width: 18px; height: 18px; flex: none; }
-    :root { --accent: #b9cfaa; --glow-a: #345540; --glow-b: #52552c; --glow-c: #343c55; --background: #141b18; --card: #202723; --line: #c5d6ca22; --muted: #b3bcb4; }
+    @property --glow-a { syntax: '<color>'; inherits: true; initial-value: #345540; }
+    @property --glow-b { syntax: '<color>'; inherits: true; initial-value: #52552c; }
+    @property --glow-c { syntax: '<color>'; inherits: true; initial-value: #343c55; }
+    @property --background { syntax: '<color>'; inherits: true; initial-value: #141b18; }
+    @property --card { syntax: '<color>'; inherits: true; initial-value: #202723; }
+    :root { --accent: #b9cfaa; --glow-a: #345540; --glow-b: #52552c; --glow-c: #343c55; --background: #141b18; --card: #202723; --line: #c5d6ca22; --muted: #b3bcb4;
+      transition: --glow-a .18s ease-out, --glow-b .18s ease-out, --glow-c .18s ease-out, --background .18s ease-out, --card .18s ease-out; }
     body { font-size: 16px; isolation: isolate; }
     .ambient { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
     .ambient div { position: absolute; width: 60vw; height: 65vh; border-radius: 50%; filter: blur(85px); opacity: .46; animation: drift 16s ease-in-out infinite alternate; }
@@ -1023,16 +1029,19 @@ body.compact-navigation .ambient div { width: 120vw; }
       body.compact-navigation[data-navigation-drawer] #navigation-slot { --drawer-slide: .18s ease-out; }
       body.compact-navigation[data-navigation-drawer] #library-sidebar { transition: opacity .18s ease-out; }
     }
-    #publication-status { display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px; }
+    :root[data-library-style] #search { color:var(--accent); caret-color:var(--accent); }
+    :root[data-library-style] #search::placeholder { color:var(--accent); opacity:1; }
+    #publication-status { display:inline-flex;align-items:center;gap:4px;color:var(--accent);font-size:12px; }
     #publication-status[hidden] { display:none; }
-    #publication-status button { min-width:28px;min-height:28px;padding:2px 4px;color:inherit; }
+    #publication-status button { display:inline-flex;align-items:center;gap:2px;min-width:0;min-height:28px;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;color:inherit; }
+    #publication-status button:focus-visible { outline:2px solid currentColor;outline-offset:2px; }
     .publication-actions { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0; }
     .publication-fallback { margin-top:14px; }
     .publication-copy-link { display:block; width:100%; min-height:96px; margin-top:12px; font-size:16px; }
   </style>
 </head>
 <body data-navigation-drawer="closed">
-  <div class="ambient" aria-hidden="true"><div></div><div></div><div></div><canvas class="inn-rays"></canvas></div>
+  <div class="ambient" aria-hidden="true"><div></div><div></div><div></div><canvas class="inn-rays"></canvas><canvas class="inn-rays inn-rays-previous" style="opacity:0"></canvas></div>
   <div class="library-layout">
   <button id="navigation-toggle" type="button" aria-controls="library-sidebar" aria-expanded="false" aria-label="Library navigation" title="Show library navigation">
     <svg class="navigation-menu-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M3 4.5h12M3 9h12M3 13.5h12"/></svg>

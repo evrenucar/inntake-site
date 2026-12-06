@@ -23,7 +23,7 @@ async function snapshotDigest(snapshot) {
 }
 // All control records, including fragment keys, are normal private library settings.
 // Mutation intents reach the private repo before their public Git commit.
-export function createPublicationManager({broker, readLibrary, updateLibrary, readAsset, readPreview, presentation = false, syncPrivate, baseUrl, onProgress = () => {},
+export function createPublicationManager({broker, readLibrary, updateLibrary, readAsset, readPreview, createPreviewSession, presentation = false, syncPrivate, baseUrl, onProgress = () => {},
   transportFactory = createPublicationClient, clock = () => new Date().toISOString()} = {}) {
   let queue = Promise.resolve(), transportCache;
   const progress=(phase,label,rootId)=>{try{onProgress({phase,label,rootId});}catch{}};
@@ -88,6 +88,13 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     return {library, config, row};
   }
   async function publishWork(rootId, {rotate = false, automatic = false} = {}) {
+    // Freeze both bytes and misses across every merge/reprojection in this
+    // action. A retry gets a fresh bounded session, preserving its saved intent.
+    const session=createPreviewSession?.({assertCurrent:checkWorkspaceLease});
+    try {return await publishPrepared(rootId,{rotate,automatic},session?{presentation,readPreview:session.readPreview}:projectionOptions);}
+    finally {session?.dispose();}
+  }
+  async function publishPrepared(rootId, {rotate = false, automatic = false} = {}, options=projectionOptions) {
     if (!uuid.test(rootId)) throw Error('Choose a saved collection to share.');
     progress('private-sync','Checking your private library…',rootId);
     if (!automatic) await syncPrivate();
@@ -99,7 +106,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     progress('access','Checking publishing access…',rootId);
     const binding = await connection(config);
     progress('preparing','Preparing this collection…',rootId);
-    const snapshot = await projectShare(library, rootId, readAsset, projectionOptions), digest = await snapshotDigest(snapshot);
+    const snapshot = await projectShare(library, rootId, readAsset, options), digest = await snapshotDigest(snapshot);
     if (!rotate && row?.state === 'published' && row.digest === digest) return state(rootId);
     if (row?.state === 'pending' && row.pendingSha) {
       progress('recovering','Checking the previous publish result…',rootId);
@@ -114,7 +121,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
         });
         progress('finalizing','Finishing your private sharing settings…',rootId);
         await syncPrivate();
-        return row.pendingDigest === digest ? state(rootId) : publishWork(rootId, {automatic: true});
+        return row.pendingDigest === digest ? state(rootId) : publishPrepared(rootId, {automatic: true},options);
       }
     }
     const fresh = !row || row.state === 'stopped';
@@ -135,7 +142,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     for (let attempt = 0; attempt < 4; attempt++) {
       const current = await assertIntent(rootId, row.id, 'pending');
       if (!rootName(current.library, rootId)) return stopWork(rootId, true);
-      const snapshot = await projectShare(current.library, rootId, readAsset, projectionOptions);
+      const snapshot = await projectShare(current.library, rootId, readAsset, options);
       currentDigest = await snapshotDigest(snapshot);
       progress('encrypting','Encrypting the selected collection…',rootId);
       bytes = await sealShare(snapshot, row.key, row.id);
@@ -151,7 +158,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       const latest = await assertIntent(rootId, row.id, 'pending');
       if (latest.row.pendingSha !== pendingSha) throw Error('Sharing changed while syncing. Review the current settings.');
       if (!rootName(latest.library, rootId)) return stopWork(rootId, true);
-      const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset, projectionOptions));
+      const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset, options));
       if (latestDigest === currentDigest) { stable = true; break; }
     }
     if (!stable) throw Error('This collection is still changing. Wait for private sync, then retry publishing.');

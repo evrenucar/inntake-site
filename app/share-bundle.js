@@ -70,10 +70,10 @@ export function makeShareUrl(baseUrl,{owner,repo,shareId:id,branch='main'},key) 
 
 // Magic signatures are checked against the declared type. SVG/HTML and remote media
 // never enter a bundle; consumers must only create image Blobs with these types.
-export function rasterMime(value) {
+export function rasterMime(value,{imageDimension=SHARE_LIMITS.imageDimension,imagePixels=SHARE_LIMITS.imagePixels}={}) {
   const b=bytes(value,SHARE_LIMITS.assetBytes);
   const view=new DataView(b.buffer,b.byteOffset,b.byteLength);
-  const dimensions=(w,h)=>{if(!w||!h||w>SHARE_LIMITS.imageDimension||h>SHARE_LIMITS.imageDimension||w*h>SHARE_LIMITS.imagePixels)fail();};
+  const dimensions=(w,h)=>{if(!w||!h||w>Math.min(imageDimension,SHARE_LIMITS.imageDimension)||h>Math.min(imageDimension,SHARE_LIMITS.imageDimension)||w*h>Math.min(imagePixels,SHARE_LIMITS.imagePixels))fail();};
   if (b.length>=33 && b[0]===137 && b[1]===80 && b[2]===78 && b[3]===71 && b[4]===13 && b[5]===10 && b[6]===26 && b[7]===10 && view.getUint32(8,false)===13 && String.fromCharCode(...b.subarray(12,16))==='IHDR') {
     dimensions(view.getUint32(16,false),view.getUint32(20,false));return 'image/png';
   }
@@ -215,7 +215,7 @@ export async function projectShare(library,rootCollectionId,readAsset,{presentat
     }
     if(library.settings.icons?.[c.name])c.icon=iconValue(library.settings.icons[c.name]);
   }
-  const entries=[],assets=[],seenEntries=new Set(); let total=0;
+  const entries=[],assets=[],seenEntries=new Set(),previewCandidates=[]; let total=0;
   for (const item of library.items) {
     if (!object(item)) fail(); validId(item.id); if(seenEntries.has(item.id)) fail(); seenEntries.add(item.id);
     if (item.trashed===true||item.archived===true) continue;
@@ -239,15 +239,30 @@ export async function projectShare(library,rootCollectionId,readAsset,{presentat
       if(!object(data)||rasterMime(data.bytes)!==pathMime(path)||data.mime!==pathMime(path)) fail();
       paths.set(path,add(data));
     }
-    if(presentation && !images.length && typeof readPreview==='function') {
-      const cached=await readPreview(item);
-      if(cached) { if(!object(cached)||!(cached.bytes instanceof Uint8Array)||cached.bytes.length>512*1024||rasterMime(cached.bytes)!==cached.mime)fail();add(cached); }
-    }
     const body=globalThis.inntakeEntryText?.canonicalBody?globalThis.inntakeEntryText.canonicalBody(item):(item.body??item.note??'');
     const entry={id:item.id,title:textValue(item.title,200,false),body:safeBody(body,paths),url:safeShareUrl(item.url??''),
       collections:inside.map(n=>byName.get(n).id),images,createdAt:item.createdAt,category:item.category??''};
     if(presentation&&item.linkPreview) entry.preview={title:textValue(item.linkPreview.title||'',200),description:textValue(item.linkPreview.description||'',600),imageId:paths.get(item.linkPreview.image)||null};
     entries.push(entry);
+    if(presentation && !images.length && typeof readPreview==='function')previewCandidates.push({item,entry});
+  }
+  // Required selected attachments have priority. Optional derivatives cannot
+  // consume the slots/bytes needed by a later attachment or fail its share.
+  if(previewCandidates.length && assets.length<SHARE_LIMITS.assets && total<SHARE_LIMITS.totalAssetBytes) {
+    await readPreview.prepare?.(previewCandidates.map(row=>row.item),{maxAssets:SHARE_LIMITS.assets-assets.length,maxBytes:SHARE_LIMITS.totalAssetBytes-total});
+    const reused=new Map();
+    for(const {item,entry} of previewCandidates) {
+      const cached=await readPreview(item); // Lease/cancellation errors propagate.
+      if(!cached)continue;
+      let data;
+      try {
+        if(!object(cached)||!(cached.bytes instanceof Uint8Array)||!cached.bytes.length||cached.bytes.length>512*1024||rasterMime(cached.bytes)!==cached.mime)continue;
+        data=cached.bytes;
+      } catch {continue;}
+      if(reused.has(data)){entry.images.push(reused.get(data));continue;}
+      if(assets.length>=SHARE_LIMITS.assets||total+data.length>SHARE_LIMITS.totalAssetBytes)continue;
+      const id='a'+assets.length;assets.push({id,mime:cached.mime,bytes:new Uint8Array(data)});total+=data.length;entry.images.push(id);reused.set(data,id);
+    }
   }
   return validateShareSnapshot({schema:presentation?SHARE_SCHEMA_V2:SHARE_SCHEMA,rootId:rootCollectionId,collections,entries,assets});
 }

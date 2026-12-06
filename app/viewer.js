@@ -678,8 +678,28 @@ function paintInnLight(canvas, colors, time) {
   ctx.globalAlpha = 1;
 }
 const innLightCanvas = $('body > .ambient .inn-rays');
+const innLightPrevious = $('body > .ambient .inn-rays-previous');
+const innLightScratch = document.createElement('canvas');
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
 let innLightTimer, innLightKey = '';
+let innLightFade, innLightColors = '', innLightActive = false;
+function snapshotInnLight() {
+  // Capture the current blend once when retargeted, including an interrupted
+  // fade. The browser animates opacity; no extra draw loop is introduced.
+  innLightScratch.width=innLightCanvas.width;innLightScratch.height=innLightCanvas.height;
+  const ctx=innLightScratch.getContext('2d');
+  ctx.globalAlpha=Number(getComputedStyle(innLightCanvas).opacity);ctx.drawImage(innLightCanvas,0,0);
+  ctx.globalAlpha=Number(getComputedStyle(innLightPrevious).opacity);ctx.drawImage(innLightPrevious,0,0);
+  innLightFade?.forEach(animation=>animation.cancel());innLightFade=null;
+  innLightPrevious.width=innLightScratch.width;innLightPrevious.height=innLightScratch.height;
+  innLightPrevious.getContext('2d').drawImage(innLightScratch,0,0);
+}
+function fadeInnLight() {
+  const frames=[innLightCanvas.animate([{opacity:0},{opacity:1}],{duration:180,easing:'ease-out'}),
+    innLightPrevious.animate([{opacity:1},{opacity:0}],{duration:180,easing:'ease-out'})];
+  innLightFade=frames;
+  frames[0].finished.then(()=>{if(innLightFade===frames){frames.forEach(animation=>animation.cancel());innLightFade=null;innLightPrevious.width=innLightScratch.width=1;innLightPrevious.height=innLightScratch.height=1;}}).catch(()=>{});
+}
 function updateInnLight() {
   const active = currentStyle === 'inn' && !document.hidden;
   const root = document.documentElement.style;
@@ -690,6 +710,11 @@ function updateInnLight() {
   const height = Math.max(1,Math.round(innerHeight*width/Math.max(innerWidth,1)));
   const key = JSON.stringify([active, moving, colors, width, height]);
   if (key === innLightKey) return;
+  const nextColors=JSON.stringify(colors),fade=active&&innLightActive&&innLightPrevious&&nextColors!==innLightColors&&
+    width===innLightCanvas.width&&height===innLightCanvas.height&&typeof innLightCanvas.animate==='function';
+  if(fade)snapshotInnLight();
+  else {innLightFade?.forEach(animation=>animation.cancel());innLightFade=null;if(innLightPrevious)innLightPrevious.width=innLightPrevious.height=1;innLightScratch.width=innLightScratch.height=1;}
+  innLightActive=active;innLightColors=nextColors;
   innLightKey = key;
   clearTimeout(innLightTimer);
   if (!active) return;
@@ -699,6 +724,7 @@ function updateInnLight() {
     if (moving) innLightTimer = setTimeout(draw,100);
   }
   draw();
+  if(fade)fadeInnLight();
 }
 window.addEventListener('resize', updateInnLight);
 document.addEventListener('visibilitychange', updateInnLight);
@@ -2597,10 +2623,11 @@ function updatePublicationBadge() {
   badge.hidden=!root;
   if(!root){badge.replaceChildren();return;}
   const rootId=collectionIds[root];if(badge.dataset.root===rootId&&badge.childElementCount)return;
-  badge.dataset.root=rootId;badge.replaceChildren(element('span','','Shared'));
-  const link=element('button','','↗');link.type='button';link.title='Copy shared link';link.setAttribute('aria-label','Copy shared link for '+root);
+  badge.dataset.root=rootId;
+  const link=element('button');link.type='button';link.title='Copy shared link';link.setAttribute('aria-label','Copy shared link for '+root);
+  const arrow=element('span','','↗');arrow.setAttribute('aria-hidden','true');link.append(arrow,element('span','','Shared'));
   link.addEventListener('click',async()=>{if(await window.__inntakeCopyPublicationLink?.(rootId))successStatus('Shared link copied.');});
-  badge.append(link);
+  badge.replaceChildren(link);
 }
 function render() {
   cancelCurrentDrag?.();
