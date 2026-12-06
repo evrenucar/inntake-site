@@ -10,6 +10,7 @@
   <meta name="description" content="Save links and notes in your own Inntake library.">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' blob: https://www.youtube.com/oembed https://www.reddit.com/oembed https://i.ytimg.com https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; frame-src https://www.youtube.com; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="stylesheet" href="./entry-image-editor.css">
   <style>#settings-open[data-sync-attention="true"]::after { content: ""; display:inline-block; width:0.45em; height:0.45em; margin-left:0.35em; border-radius:50%; background:var(--accent); }</style>
   <link rel="icon" href="./icon-192.png">
   <link rel="apple-touch-icon" href="./icon-192.png">
@@ -1038,6 +1039,10 @@ body.compact-navigation .ambient div { width: 120vw; }
     .publication-fallback { margin-top:14px; }
     .publication-copy-link { display:block; width:100%; min-height:96px; margin-top:12px; font-size:16px; }
   </style>
+  <link rel="stylesheet" href="./layout-views.css">
+  <link rel="stylesheet" href="./theme-simple.css">
+  <link rel="stylesheet" href="./theme-inn.css">
+  <link rel="stylesheet" href="./theme-phosphor.css">
 </head>
 <body data-navigation-drawer="closed">
   <div class="ambient" aria-hidden="true"><div></div><div></div><div></div><canvas class="inn-rays"></canvas><canvas class="inn-rays inn-rays-previous" style="opacity:0"></canvas></div>
@@ -1090,6 +1095,7 @@ body.compact-navigation .ambient div { width: 120vw; }
       <div class="view-controls"><div class="view-switch" aria-label="View">
         <button id="cards-view" aria-pressed="true">Cards</button>
         <button id="table-view" aria-pressed="false">Table</button>
+        <button id="content-view" aria-pressed="false" aria-label="Content only" title="Content only">Content</button>
       </div><select id="card-size" aria-label="Card size"><option value="compact">Compact</option><option value="medium">Medium</option><option value="large">Large</option></select></div>
     </div>
     <p id="action-status" role="status" hidden></p>
@@ -1097,7 +1103,7 @@ body.compact-navigation .ambient div { width: 120vw; }
     <section id="trash-collections" hidden aria-labelledby="trash-collections-heading"><h2 id="trash-collections-heading">Collections</h2><div id="trash-collection-list"></div></section>
     <h2 id="trash-items-heading" hidden>Items</h2>
     <div id="cards" aria-label="References"></div>
-    <div id="table-wrap" hidden><table><thead><tr><th>Name</th><th>Link</th><th>Notes</th><th>Strengths</th><th>Limitations</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div id="table-wrap" hidden><table><thead><tr><th>Name</th><th>Entry</th><th>Collections</th><th>Impact</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="empty" hidden></div>
   </main>
   </div>
@@ -1105,7 +1111,7 @@ body.compact-navigation .ambient div { width: 120vw; }
   <aside id="editor" aria-labelledby="editor-title" hidden>
     <div id="editor-divider" role="separator" aria-label="Resize notes panel" aria-orientation="vertical" tabindex="0"></div>
     <button class="close" id="close-editor" aria-label="Close item">×</button>
-    <h2 id="editor-title"></h2>
+    <h2 id="editor-title" class="sr-only"></h2>
     <a id="entry-link" target="_blank" rel="noopener noreferrer" hidden>Open Markdown entry ↗</a>
     <div id="entry-media" hidden></div>
     <form id="edit-form">
@@ -1116,8 +1122,9 @@ body.compact-navigation .ambient div { width: 120vw; }
           <div id="edit-collections" role="group" aria-labelledby="edit-collections-label"></div>
         </details>
       </div>
+      <label class="field">Impact<select id="edit-impact"><option value="">NA</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option></select></label>
       <label class="check field"><input id="edit-core" type="checkbox">Core idea or essential reference</label>
-      <label class="field">Full entry<textarea id="edit-body" maxlength="100000" style="min-height:380px" placeholder="Write your notes here…"></textarea></label>
+      <div class="field"><span id="entry-body-label">Full entry</span><textarea id="edit-body" maxlength="100000" hidden></textarea><div id="entry-rich" role="group" aria-labelledby="entry-body-label"></div><button id="entry-add-image" type="button">Add image</button><input id="entry-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></div>
       <p id="save-status" class="hint" role="status">Autosave on</p>
       <div id="editor-recovery" class="dialog-footer" hidden>
         <button id="save-item" class="secondary-action" type="button">Retry save</button>
@@ -1125,6 +1132,7 @@ body.compact-navigation .ambient div { width: 120vw; }
         <button id="reload-entry" class="secondary-action" type="button">Load latest entry</button>
       </div>
     </form>
+    <div id="entry-reference" class="entry-reference" hidden></div>
     <details id="entry-context"><summary>Source &amp; preview</summary><div id="entry-overview"></div></details>
   </aside>
   <dialog id="capture-dialog" aria-labelledby="capture-title" closedby="any">
@@ -1165,6 +1173,8 @@ body.compact-navigation .ambient div { width: 120vw; }
       </button>
     </div>
     <fieldset class="style-picker"><legend>Library style</legend><div id="library-style"></div></fieldset>
+    <label class="field" for="video-title-language">Video title language<select id="video-title-language" aria-describedby="video-title-language-hint"><option value="en">English</option><option value="tr">Türkçe</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="ja">日本語</option></select></label>
+    <p id="video-title-language-hint" class="hint">Preferred when available. Existing titles stay unchanged.</p>
     <button id="refresh" title="Refresh library">Refresh library</button>
     <p class="hint">Paste or drop images into the library to save them in the current collection.</p>
     <h3>Backup your library</h3>

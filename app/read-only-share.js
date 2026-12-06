@@ -1,6 +1,7 @@
 import './entry-text.js';
 import {loadPublicShare} from './public-share.js';
 import {validateShareSnapshot} from './share-bundle.js';
+import {imageMarkdown} from './entry-images.js';
 
 // This adapter is intentionally independent of browser-store/viewer-storage.
 // A public author is not trusted with any visitor-owned state or capabilities.
@@ -15,12 +16,17 @@ export function createReadOnlyAdapter(value, {createUrl = blob => URL.createObje
       return {path,title:entry.title};
     });
     const previewImage = entry.preview?.imageId ? images[entry.images.indexOf(entry.preview.imageId)]?.path : null;
-    const source = {id:entry.id,title:entry.title,fullText:entry.body,summary:entry.preview?.description || globalThis.inntakeEntryText.bodyText(entry.body).excerpt,
+    // Translate only this validated entry's packaged assets into its local view.
+    // The rich reader renders figures rather than exposing wire-only Markdown.
+    const ownImages = new Map(entry.images.map((id,index)=>[id,images[index].path]));
+    const body = entry.body.replace(/!\[([^\]\r\n]{0,200})\]\(share-asset:(a(?:0|[1-9][0-9]{0,5}))\)/g,(_,label,id)=>
+      ownImages.has(id) ? imageMarkdown(ownImages.get(id),label || entry.title) : '[image omitted]');
+    const source = {id:entry.id,title:entry.title,fullText:body,summary:entry.preview?.description || globalThis.inntakeEntryText.bodyText(body).excerpt,
       category:entry.category,collection:memberships[0],collections:memberships,tags:[],url:entry.url,urls:entry.url?[entry.url]:[],
       addedAt:entry.createdAt,updatedAt:entry.createdAt,path:`entries/${entry.id}.md`,sourceType:entry.url?'note':images.length?'image':'note',
       images:images.filter(image=>image.path!==previewImage),attachments:[],relatedIds:[]};
     if (entry.preview) source.linkPreview={title:entry.preview.title,description:entry.preview.description,image:previewImage};
-    items[entry.id]={body:entry.body,category:entry.category,collection:memberships[0],collections:memberships,notes:'',strengths:'',limitations:'',archived:false,trashed:false,core:false,impact:null,revision:entry.id};
+    items[entry.id]={body,category:entry.category,collection:memberships[0],collections:memberships,notes:'',strengths:'',limitations:'',archived:false,trashed:false,core:false,impact:null,revision:entry.id};
     return source;
   });
   const catalog = {sources,items,errors:[],version:snapshot.rootId,libraryId:'public-share:'+snapshot.rootId,
@@ -52,7 +58,7 @@ function limitCapabilities() {
   // acquire clipboard, file, mutation or owner-connection capabilities even if
   // an event is dispatched synthetically rather than by a normal click.
   document.addEventListener('click',event=>{
-    if(event.target.closest(ownerControls) && !event.target.closest('#edit-body')) {event.preventDefault();event.stopImmediatePropagation();}
+    if(event.target.closest(ownerControls) && !event.target.closest('#edit-body,#entry-rich,#entry-rich .entry-inline-image')) {event.preventDefault();event.stopImmediatePropagation();}
   },true);
   for(const type of ['submit','drop','dragstart'])document.addEventListener(type,event=>{event.preventDefault();event.stopImmediatePropagation();},true);
   for(const el of document.querySelectorAll(ownerControls)) {

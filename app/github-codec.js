@@ -1,3 +1,4 @@
+import {imageMarker,imageTokens} from './entry-images.js';
 // The private repository uses the same Markdown and attachment paths as the Mac library.
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal: true});
@@ -243,6 +244,7 @@ function* encodeWorkspaceSteps(library, files, original) {
     set('trashed', 'trashed', !!item.trashed);
     set('core', 'core', !!item.core);
     set('impact', 'impact', item.impact ?? null);
+    if (Array.isArray(item.sourcePaths)) set('sourcePaths', 'source_paths', item.sourcePaths);
     if (set('collections', 'collections', item.collections || [])) {
       meta.collection = (item.collections || [])[0] || '';
       if (meta.queue === 'watch-later') delete meta.queue;
@@ -265,6 +267,12 @@ function* encodeWorkspaceSteps(library, files, original) {
       changes.set(asset, bytes);
       meta.source_paths = [...new Set([...(meta.source_paths || []), asset])];
       changed = true;
+    }
+    if(String(item.body||'').includes(imageMarker)) {
+      const active=new Set(imageTokens(item.body).map(image=>image.path));
+      const selected=(meta.source_paths||[]).filter(path=>! /\.(?:png|jpe?g|gif|webp)$/i.test(path)||active.has(path));
+      if(!equal(meta.source_paths,selected)){meta.source_paths=selected;changed=true;}
+      if(meta.browser_link_preview?.image&&!active.has(meta.browser_link_preview.image)){meta.browser_link_preview={...meta.browser_link_preview};delete meta.browser_link_preview.image;changed=true;}
     }
     if (changed) changes.set(path, serialize(meta, item.body));
     yield;

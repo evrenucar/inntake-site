@@ -4,6 +4,13 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const idPattern = /^[A-Za-z0-9_-]{22}$/;
 const keyPattern = /^[A-Za-z0-9_-]{43}$/;
 const clone = value => JSON.parse(JSON.stringify(value));
+// Bind semantic identity to the exact public blob revision. Older clients may
+// preserve unknown settings while replacing a snapshot; that stale marker must
+// never suppress a real update. No marker means one conservative refresh.
+function contentDigestFor(marker, sha) {
+  return marker?.version === 1 && /^[0-9a-f]{64}$/.test(marker.digest) &&
+    typeof sha === 'string' && /^[0-9a-f]{40}$/.test(sha) && marker.sha === sha ? marker.digest : undefined;
+}
 function controls(library) {
   const value = library.settings?.publications;
   if (value === undefined) return {version: 1, binding: null, shares: {}};
@@ -28,6 +35,11 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
   let queue = Promise.resolve(), transportCache;
   const progress=(phase,label,rootId)=>{try{onProgress({phase,label,rootId});}catch{}};
   const projectionOptions={presentation,readPreview};
+  async function project(library,rootId,options) {
+    let contentDigest;
+    const snapshot=await projectShare(library,rootId,readAsset,{...options,onContentSnapshot:async content=>{contentDigest=await snapshotDigest(content);}});
+    return {snapshot,contentDigest,digest:await snapshotDigest(snapshot)};
+  }
   function transportFor(binding) {
     if (transportCache?.bindingId !== binding.bindingId) {
       transportCache?.client.dispose?.();
@@ -106,8 +118,14 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     progress('access','Checking publishing access…',rootId);
     const binding = await connection(config);
     progress('preparing','Preparing this collection…',rootId);
-    const snapshot = await projectShare(library, rootId, readAsset, options), digest = await snapshotDigest(snapshot);
-    if (!rotate && row?.state === 'published' && row.digest === digest) return state(rootId);
+    // On unchanged automatic checks, do not inspect/download optional thumbnails.
+    // Real attachment bytes, metadata, membership and presentation still count.
+    if (automatic && row?.state === 'published') {
+      const previousContent=contentDigestFor(row.content,row.sha);
+      if (previousContent && previousContent === await snapshotDigest(await projectShare(library,rootId,readAsset,{presentation}))) { await checkWorkspaceLease();return state(rootId); }
+    }
+    const {digest,contentDigest} = await project(library,rootId,options);
+    if (!rotate && row?.state === 'published' && row.digest === digest && contentDigestFor(row.content,row.sha) === contentDigest) return state(rootId);
     if (row?.state === 'pending' && row.pendingSha) {
       progress('recovering','Checking the previous publish result…',rootId);
       await checkWorkspaceLease();
@@ -117,7 +135,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
         await change(next => {
           const current = next.shares[rootId];
           if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while recovering. Sync again.');
-          next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: row.pendingSha, digest: row.pendingDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
+          next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: row.pendingSha, digest: row.pendingDigest, content: contentDigestFor(row.pendingContent,row.pendingSha) ? row.pendingContent : undefined, pendingSha: undefined, pendingDigest: undefined, pendingContent: undefined, publishedAt: clock()};
         });
         progress('finalizing','Finishing your private sharing settings…',rootId);
         await syncPrivate();
@@ -138,19 +156,19 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     // A private merge can change membership while persisting the upload intent.
     // Seal again until the projection matches the final private sync, before any public write.
     const transport = transportFor(binding);
-    let bytes, currentDigest, stable = false;
+    let bytes, currentDigest, currentContentDigest, stable = false;
     for (let attempt = 0; attempt < 4; attempt++) {
       const current = await assertIntent(rootId, row.id, 'pending');
       if (!rootName(current.library, rootId)) return stopWork(rootId, true);
-      const snapshot = await projectShare(current.library, rootId, readAsset, options);
-      currentDigest = await snapshotDigest(snapshot);
+      const projected = await project(current.library,rootId,options), snapshot=projected.snapshot;
+      currentDigest = projected.digest;currentContentDigest=projected.contentDigest;
       progress('encrypting','Encrypting the selected collection…',rootId);
       bytes = await sealShare(snapshot, row.key, row.id);
       const pendingSha = await publicationBlobSha(bytes);
       await change(next => {
         const active = next.shares[rootId];
         if (active?.id !== row.id || active.state !== 'pending') throw Error('Sharing changed while preparing. Sync again.');
-        next.shares[rootId] = {...active, pendingSha, pendingDigest: currentDigest};
+        next.shares[rootId] = {...active, pendingSha, pendingDigest: currentDigest, pendingContent:{version:1,digest:currentContentDigest,sha:pendingSha}};
       });
       progress('syncing-prepared','Saving the prepared share to your private library…',rootId);
       await syncPrivate();
@@ -169,7 +187,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     await change(next => {
       const current = next.shares[rootId];
       if (current?.id !== row.id || current.state !== 'pending') throw Error('Sharing changed while publishing. Sync before trying again.');
-      next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: result.sha, digest: currentDigest, pendingSha: undefined, pendingDigest: undefined, publishedAt: clock()};
+      next.shares[rootId] = {...current, state: 'published', action: undefined, previousId: undefined, sha: result.sha, digest: currentDigest, content:{version:1,digest:currentContentDigest,sha:result.sha}, pendingSha: undefined, pendingDigest: undefined, pendingContent: undefined, publishedAt: clock()};
     });
     progress('finalizing','Finishing your private sharing settings…',rootId);
     await syncPrivate();

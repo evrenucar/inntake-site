@@ -1,8 +1,20 @@
 // Deterministic public YouTube metadata. No API key, model or third-party proxy.
+export const videoTitleLanguages = Object.freeze(['en', 'tr', 'es', 'de', 'fr', 'ja']);
+export const videoTitleLanguage = value => videoTitleLanguages.includes(value) ? value : 'en';
+export function preferredVideoTitleLanguage() {
+  if (typeof window === 'undefined') return 'en';
+  try { return videoTitleLanguage(globalThis.localStorage?.getItem('inntake-video-title-language')); } catch { return 'en'; }
+}
+const metadataKey = (id, language) => language === 'en' ? id : language + ':' + id;
+const validMetadataKey = key => /^(?:(?:tr|es|de|fr|ja):)?[A-Za-z0-9_-]{11}$/.test(key);
+// Only cache results fetched under the explicit-language request contract.
+// Old unqualified results may reflect a browser/region preference.
+const storedMetadataKey = key => 'title:v2:' + (key.includes(':') ? key : 'en:' + key);
+const restoredMetadataKey = key => {
+  const match = /^title:v2:(en|tr|es|de|fr|ja):([A-Za-z0-9_-]{11})$/.exec(key);
+  return match ? metadataKey(match[2], match[1]) : null;
+};
 const videoId = /^[A-Za-z0-9_-]{11}$/;
-// Derived results from an unqualified request are never assumed English.
-const storedMetadataKey = id => 'title:v2:en:' + id;
-const restoredMetadataKey = key => /^title:v2:en:[A-Za-z0-9_-]{11}$/.test(key) ? key.slice('title:v2:en:'.length) : null;
 const text = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
 
 export function youtubeVideoId(value) {
@@ -55,7 +67,7 @@ export async function fetchYouTubeMetadata(url, {
     endpoint.searchParams.set('url', 'https://www.youtube.com/watch?v=' + id);
     endpoint.searchParams.set('format', 'json');
     // This requests a preference; YouTube may return the original/default title.
-    const requestedLanguage = 'en';
+    const requestedLanguage = videoTitleLanguage(language);
     endpoint.searchParams.set('hl', requestedLanguage);
     const response = await network(endpoint, {mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: controller.signal, headers: {'Accept-Language': requestedLanguage}});
     if (!response.ok) throw Error('YouTube metadata is temporarily unavailable.');
@@ -69,7 +81,7 @@ export async function fetchYouTubeMetadata(url, {
 
 export function createYouTubeMetadataQueue({
   fetch: network = globalThis.fetch?.bind(globalThis), readState = async () => null, writeState = async () => {},
-  applyMetadata, now = Date.now, online = () => globalThis.navigator?.onLine !== false,
+  applyMetadata, getLanguage = preferredVideoTitleLanguage, now = Date.now, online = () => globalThis.navigator?.onLine !== false,
   visible = () => globalThis.document?.hidden !== true,
   setTimer = setTimeout, clearTimer = clearTimeout, timeoutMs = 8000,
   retryMs = 3000, cooldownMs = 10 * 60 * 1000, cacheTtlMs = 7 * 24 * 60 * 60 * 1000,
@@ -84,10 +96,10 @@ export function createYouTubeMetadataQueue({
     for (const [stored, row] of Object.entries(saved?.cache || {}).slice(-200)) {
       const id = restoredMetadataKey(stored);
       const result = metadata(row);
-      if (id && videoId.test(id) && result && Number.isFinite(row.expiresAt) && row.expiresAt > now()) cache.set(id, {...result, expiresAt: row.expiresAt});
+      if (id && validMetadataKey(id) && result && Number.isFinite(row.expiresAt) && row.expiresAt > now()) cache.set(id, {...result, expiresAt: row.expiresAt});
     }
     for (const [id, row] of Object.entries(saved?.retries || {}).slice(-200)) {
-      if (videoId.test(id) && Number.isInteger(row.attempts) && row.attempts >= 0 && row.attempts <= 3 &&
+      if (validMetadataKey(id) && Number.isInteger(row.attempts) && row.attempts >= 0 && row.attempts <= 3 &&
           Number.isFinite(row.nextAt) && row.nextAt > now() && row.nextAt <= now() + cooldownMs) retries.set(id, row);
     }
   }).catch(() => {});
@@ -106,19 +118,19 @@ export function createYouTubeMetadataQueue({
     retries.set(id, {attempts, nextAt: now() + (attempts >= 3 ? cooldownMs : retryMs * 2 ** (attempts - 1))});
   }
 
-  async function lookup(id) {
+  async function lookup(id, language) {
     const controller = new AbortController();
     controllers.add(controller);
     try {
       return await fetchYouTubeMetadata('https://www.youtube.com/watch?v=' + id,
-        {fetch: network, signal: controller.signal, timeoutMs, setTimer, clearTimer});
+        {fetch: network, language, signal: controller.signal, timeoutMs, setTimer, clearTimer});
     } finally { controllers.delete(controller); }
   }
 
   function schedule() {
     clearTimer(wake); wake = undefined;
     if (!usable() || !pending.size || active.size >= concurrency) return;
-    const due = [...pending.values()].filter(item => !active.has(item.video)).map(item => retries.get(item.video)?.nextAt || now());
+    const due = [...pending.values()].filter(item => !active.has(item.key)).map(item => retries.get(item.key)?.nextAt || now());
     if (!due.length) return;
     const delay = Math.max(1, Math.min(...due) - now());
     wake = setTimer(pump, delay);
@@ -129,7 +141,8 @@ export function createYouTubeMetadataQueue({
     let row = cache.get(id);
     if (!row || row.expiresAt <= now()) {
       try {
-        const result = await lookup(id);
+        const candidate = [...pending.values()].find(item => item.key === id);
+        const result = await lookup(candidate.video, candidate.language);
         if (disposed) return;
         row = {...result, expiresAt: now() + cacheTtlMs};
         cache.delete(id); cache.set(id, row); retries.delete(id);
@@ -142,7 +155,7 @@ export function createYouTubeMetadataQueue({
           // After three attempts, leave the cooldown in derived storage rather
           // than letting unavailable videos occupy every queue slot forever.
           if (retries.get(id).attempts >= 3) {
-            for (const [key, item] of pending) if (item.video === id) pending.delete(key);
+            for (const [key, item] of pending) if (item.key === id) pending.delete(key);
           }
           await persist();
         }
@@ -150,7 +163,7 @@ export function createYouTubeMetadataQueue({
       }
     }
     for (const [key, item] of pending) {
-      if (item.video !== id) continue;
+      if (item.key !== id) continue;
       pending.delete(key);
       if (!usable()) { pending.set(key, item); break; }
       // The owner must recheck URL/title under its normal library write lock.
@@ -162,11 +175,11 @@ export function createYouTubeMetadataQueue({
     clearTimer(wake); wake = undefined;
     if (!usable()) return;
     while (active.size < concurrency) {
-      const item = [...pending.values()].find(item => !active.has(item.video) && (retries.get(item.video)?.nextAt || 0) <= now());
+      const item = [...pending.values()].find(item => !active.has(item.key) && (retries.get(item.key)?.nextAt || 0) <= now());
       if (!item) break;
-      const work = process(item.video);
-      active.set(item.video, work);
-      void work.finally(() => { active.delete(item.video); pump(); }).catch(() => {});
+      const work = process(item.key);
+      active.set(item.key, work);
+      void work.finally(() => { active.delete(item.key); pump(); }).catch(() => {});
     }
     schedule();
   }
@@ -178,10 +191,10 @@ export function createYouTubeMetadataQueue({
       for (const item of items || []) {
         if (added >= perEnqueue || pending.size >= maxQueued) break;
         if (typeof item?.id !== 'string' || !isYouTubePlaceholder(item)) continue;
-        const video = youtubeVideoId(item.url);
-        if (retries.get(video)?.attempts >= 3 && retries.get(video).nextAt > now()) continue;
+        const video = youtubeVideoId(item.url), language = videoTitleLanguage(item.titleLanguage || getLanguage()), key = metadataKey(video, language);
+        if (retries.get(key)?.attempts >= 3 && retries.get(key).nextAt > now()) continue;
         const previous = pending.get(item.id);
-        pending.set(item.id, {id: item.id, url: item.url, title: item.title, video});
+        pending.set(item.id, {id: item.id, url: item.url, title: item.title, video, language, key});
         if (previous) continue;
         added++;
       }

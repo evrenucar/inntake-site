@@ -1,6 +1,7 @@
 // Execution state stays on this device. GitHub carries linked-library data,
 // never instructions for a connected Mac to perform the import.
 import {playlistId, preparePlaylistItemIds, validatePlaylistRequest} from './youtube-playlist.js';
+import {preferredVideoTitleLanguage, videoTitleLanguage} from './link-metadata.js';
 export {playlistId};
 const validKey = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const linkedKey = (id, collection) => JSON.stringify([id, collection]);
@@ -71,7 +72,7 @@ function infrastructureError(error) {
 
 export function createDevicePlaylistQueue({
   client, readState, patchState, readLibrary, applySnapshot, unlink, migrateLegacy, claim = async () => {},
-  report = () => {}, now = Date.now, uuid = () => crypto.randomUUID(),
+  report = () => {}, getLanguage = preferredVideoTitleLanguage, now = Date.now, uuid = () => crypto.randomUUID(),
   online = () => globalThis.navigator?.onLine !== false, visible = () => globalThis.document?.hidden !== true,
   lock = async (key, operation) => {
     if (!globalThis.navigator?.locks) { await operation(); return true; }
@@ -149,7 +150,7 @@ export function createDevicePlaylistQueue({
       await patch({update: [running]});
       if (!state.jobs.some(row => row.key === job.key)) return;
       emit(job, {phase: 'reading', completed: job.checkpoint?.videos?.length || 0, total: job.checkpoint?.total ?? null});
-      const snapshot = await client.read(job.id, {checkpoint: job.checkpoint, signal: controller.signal,
+      const snapshot = await client.read(job.id, {checkpoint: job.checkpoint, language: videoTitleLanguage(getLanguage()), signal: controller.signal,
         report: detail => emit(job, detail),
         async persist(checkpoint) {
           await patch({update: [{...running, checkpoint}]});

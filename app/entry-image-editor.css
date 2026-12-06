@@ -1,0 +1,83 @@
+/* Portable Markdown editing, with image figures inside the Full entry surface. */
+#entry-rich { border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--card);min-height:240px; }
+#entry-rich { white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55; }
+#entry-rich .entry-text-line { min-height:1.55em;white-space:pre-wrap; }
+#entry-rich > :first-child:not(figure) { font-size:22px;font-weight:650;line-height:1.3;margin-bottom:8px; }
+#entry-rich::first-line { font-size:22px;font-weight:650; }
+#entry-rich:empty::before { content:"Write here…";color:var(--muted); }
+#entry-rich:focus-within { outline:2px solid var(--accent);outline-offset:2px; }
+.entry-image-figure { position:relative;margin:12px 0 0; }
+.entry-inline-image { display:block;width:100%;padding:0;border:0;background:#1115;cursor:zoom-in;overflow:hidden;border-radius:6px; }
+.entry-inline-image img { display:block;width:100%;max-height:420px;object-fit:contain; }
+#entry-rich .entry-image-remove { position:absolute;top:6px;right:6px;z-index:1;display:grid;place-items:center;width:34px;height:34px;min-height:34px;padding:0;border:1px solid #fff4;border-radius:50%;background:#151515cf;color:#fff;font:24px/1 system-ui;opacity:0;transition:opacity .12s; }
+.entry-image-figure:hover .entry-image-remove,.entry-image-figure:focus-within .entry-image-remove { opacity:1; }
+#entry-add-image { font-size:12px;padding:5px 8px; }
+@media (hover:none) { #entry-rich .entry-image-remove { opacity:1; } }
+.entry-image-focus { width:min(920px,calc(100vw - 24px));max-height:94dvh;padding:14px;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:10px;overflow:auto; }
+.entry-image-focus::backdrop { background:#000b; }
+.entry-image-toolbar { display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-bottom:12px; }
+.entry-image-toolbar button { min-height:36px;padding:7px 12px; }
+.entry-crop-stage { position:relative;width:fit-content;margin:auto;max-width:100%; }
+.entry-crop-stage img { display:block;max-width:100%;max-height:65dvh;object-fit:contain;user-select:none; }
+.entry-crop-stage.cropping { touch-action:none; }
+.entry-crop-selection { position:absolute;border:2px solid white;box-shadow:0 0 0 2000px #0007;cursor:move;touch-action:none; }
+.entry-crop-stage { overflow:hidden; }
+.entry-crop-handle { position:absolute;width:24px;height:24px;min-height:24px;padding:0;border:0;border-radius:0;background:transparent;touch-action:none;transform:translate(-50%,-50%); }
+.entry-crop-handle::after { content:"";position:absolute;inset:7px;border:1px solid #333;background:#fff; }
+.entry-crop-nw { left:0;top:0;cursor:nwse-resize; }.entry-crop-n { left:50%;top:0;cursor:ns-resize; }.entry-crop-ne { left:100%;top:0;cursor:nesw-resize; }.entry-crop-e { left:100%;top:50%;cursor:ew-resize; }.entry-crop-se { left:100%;top:100%;cursor:nwse-resize; }.entry-crop-s { left:50%;top:100%;cursor:ns-resize; }.entry-crop-sw { left:0;top:100%;cursor:nesw-resize; }.entry-crop-w { left:0;top:50%;cursor:ew-resize; }
+.entry-crop-stage .entry-crop-save { position:absolute;right:12px;bottom:12px;z-index:2;min-height:40px;padding:8px 12px;border:1px solid #fff8;background:#20251feb;color:white;box-shadow:0 2px 8px #0006; }
+.entry-crop-save[hidden],.entry-crop-selection[hidden] { display:none; }
+.entry-crop-selection:focus-visible,.entry-crop-handle:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }
+.entry-gallery { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;aspect-ratio:16/9;overflow:hidden; }
+.entry-gallery[data-count="1"] { grid-template-columns:1fr; }
+.entry-gallery-item { position:relative;display:block;padding:0;border:0;border-radius:0;min-width:0;min-height:0;overflow:hidden;background:#1116; }
+.entry-gallery-item img { display:block;width:100%;height:100%;object-fit:contain; }
+.entry-gallery[data-count="3"] .entry-gallery-item:first-child { grid-row:span 2; }
+/* Single images keep their complete shape. Tall images fit within the viewport;
+   shallow crops shorten the card instead of being recropped into 16:9. */
+.entry-gallery.entry-natural-preview,
+.card .card-media.entry-natural-preview:not(.playing) {
+  --entry-preview-max-height:min(65dvh,600px);
+  width:min(100%,calc(var(--entry-preview-ratio,1.7777778) * var(--entry-preview-max-height)));
+  max-width:100%;height:auto;min-height:44px;max-height:var(--entry-preview-max-height);
+  aspect-ratio:var(--entry-preview-ratio,1.7777778);margin-inline:auto;background:transparent;
+}
+.card .card-media.entry-natural-preview:not(.playing):has(> .media-play) { min-height:56px; }
+.card-media.entry-natural-preview:not(.playing) > .entry-gallery[data-count="1"] { width:100%;height:100%;aspect-ratio:auto; }
+.entry-gallery.entry-natural-preview .entry-gallery-item img,
+.card .card-media.entry-natural-preview:not(.playing) :is(.entry-gallery-item img,img.photo) {
+  width:100%;height:100%;max-height:100%;aspect-ratio:auto!important;object-fit:contain;
+}
+body[data-card-size="compact"] :is(.entry-gallery.entry-natural-preview,.card .card-media.entry-natural-preview:not(.playing)) { --entry-preview-max-height:160px; }
+/* Landscape pairs read top-to-bottom at their saved ratios; portrait or mixed
+   groups retain the bounded mosaic. Natural row heights also account for gaps. */
+.entry-gallery[data-layout="stack"] { grid-template-columns:minmax(0,1fr);aspect-ratio:auto; }
+.entry-gallery[data-layout="stack"] .entry-gallery-item { width:100%;height:auto;aspect-ratio:var(--entry-image-ratio);grid-row:auto; }
+.entry-gallery.entry-natural-preview[data-layout="stack"],
+.card .card-media.entry-natural-preview:not(.playing):has(> .entry-gallery[data-layout="stack"]) {
+  width:min(100%,calc(var(--entry-preview-ratio) * (var(--entry-preview-max-height) - var(--entry-stack-gap))));
+  aspect-ratio:auto;
+}
+.card-media.entry-natural-preview:not(.playing) > .entry-gallery[data-layout="stack"] { width:100%;height:auto; }
+.gallery-more { position:absolute;inset:auto 6px 6px auto;padding:2px 6px;border-radius:4px;background:#000a;color:white; }
+#entry-reference { margin-top:16px; }
+@media (max-width:700px) { .entry-image-toolbar { gap:8px; } .entry-image-toolbar button { min-height:40px; }  }
+
+#editor-title.sr-only { position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap; }
+.entry-crop-controls[hidden], .entry-crop-selection[hidden] { display:none; }
+
+/* Keep the complete 24px touch target inside the image even at its edges. */
+.entry-crop-nw { transform:none; }.entry-crop-n { transform:translateX(-50%); }.entry-crop-ne { transform:translateX(-100%); }.entry-crop-e { transform:translate(-100%,-50%); }.entry-crop-se { transform:translate(-100%,-100%); }.entry-crop-s { transform:translate(-50%,-100%); }.entry-crop-sw { transform:translateY(-100%); }.entry-crop-w { transform:translateY(-50%); }
+:root[data-library-style] .entry-image-focus .entry-crop-handle { padding:0;background:transparent;border:0;box-shadow:none; }
+:root[data-library-style] .entry-image-focus .entry-crop-save { background:#20251feb;color:white;border:1px solid #fff8; }
+:root[data-library-style] #entry-rich .entry-image-remove { background:#151515cf;color:white; }
+
+/* Owner-only editor controls; the gallery composition rules remain independent. */
+#entry-rich .entry-image-remove { opacity:.78;z-index:3;pointer-events:auto; }
+#entry-rich .entry-image-remove:hover,#entry-rich .entry-image-remove:focus-visible { opacity:1; }
+#entry-rich .entry-image-grip { position:absolute;left:6px;top:6px;z-index:3;width:36px;height:36px;min-height:36px;padding:0;border:1px solid #fff4;border-radius:6px;background:#151515cf;color:#fff;font:22px/1 system-ui;cursor:grab;touch-action:none;user-select:none; }
+#entry-rich .entry-image-grip:active { cursor:grabbing; }
+#entry-rich .entry-image-grip:focus-visible,#entry-rich .entry-image-remove:focus-visible { outline:2px solid var(--accent);outline-offset:2px; }
+.entry-image-drop-target { position:fixed;z-index:10020;height:3px;border-radius:2px;background:var(--accent);box-shadow:0 0 0 1px #0008;pointer-events:none; }
+.entry-image-drop-target[hidden] { display:none; }
+:root[data-library-style] #entry-rich .entry-image-grip { background:#151515cf;color:white; }

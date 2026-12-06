@@ -28,7 +28,7 @@
     const excerpt = main.join('\n').replace(/!\[[^\]]*\]\([^)]*\)/g, '')
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/^ {0,3}#{1,6}[ \t]+/gm, '')
       .replace(/(?:\*\*|__|~~|`)/g, '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
-    return {excerpt: excerpt.length > 600 ? excerpt.slice(0, 597) + '…' : excerpt, notes: notes.join('\n').trim()};
+    return {excerpt: excerpt.length > 600 ? excerpt.slice(0, 597) + '…' : excerpt, notes: notes.join('\n').replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/<!-- inntake:images -->/g, '').trim()};
   }
   function generatedHeading(title, url) {
     if (!title) return false;

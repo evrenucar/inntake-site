@@ -1,3 +1,4 @@
+import {imageMarker,imageTokens,safeImagePath} from './entry-images.js';
 // Public sharing is a strict projection, never a serialization of the private library.
 // One authenticated binary object holds the JSON manifest and all referenced raster bytes.
 const encoder = new TextEncoder();
@@ -169,7 +170,10 @@ function safeBody(body,paths) {
   // The reader displays this as text, never HTML. Rewrite source paths even in
   // reference-style Markdown/code, and discard local destinations and HTML tags.
   let result=textValue(body,SHARE_LIMITS.bodyChars);
-  result=result.replace(/(?:\.\.\/|\.\/|\/)?sources\/[^\s<>\)\]"'`]+/g,path=>paths.get(path)?'share-asset:'+paths.get(path):'[attachment omitted]');
+  result=result.replace(/(?:\.\.\/|\.\/|\/files\/|\/)?sources\/[^\s<>\)\]\"'`]+/g,path=>{
+    const id=paths.get(safeImagePath(path)||path.replace(/^(?:\.\.\/|\.\/|\/files\/|\/)/,''));
+    return id?'share-asset:'+id:'[attachment omitted]';
+  });
   result=result.replace(/<[^>]*>/g,tag=>safeShareUrl(tag.slice(1,-1))?tag:'');
   result=result.replace(/(!?)\[([^\]\n]*)\]\(([^\n]*?)\)/g,(_,image,label,dest)=>{
     const target=dest.trim().replace(/^<|>$/g,'');
@@ -182,7 +186,7 @@ function safeBody(body,paths) {
   return result;
 }
 
-export async function projectShare(library,rootCollectionId,readAsset,{presentation=false,readPreview}={}) {
+export async function projectShare(library,rootCollectionId,readAsset,{presentation=false,readPreview,onContentSnapshot}={}) {
   validId(rootCollectionId);
   if (!object(library)||!object(library.settings)||!Array.isArray(library.collections)||!Array.isArray(library.items)) fail();
   const sourceNames=unique(list(library.collections,SHARE_LIMITS.collections).map(n=>textValue(n,200,false)));
@@ -229,23 +233,35 @@ export async function projectShare(library,rootCollectionId,readAsset,{presentat
       total+=data.length; if(total>SHARE_LIMITS.totalAssetBytes) fail();
       const id='a'+assets.length; assets.push({id,mime:value.mime,bytes:new Uint8Array(data)}); images.push(id); return id;
     };
-    if (item.image) { const id=add(imageData(item.image)); for(const p of item.sourcePaths||[]) if(canonicalAsset(p,item.id)&&/\/image\.(png|jpe?g|gif|webp)$/i.test(p)) paths.set(p,id); }
+    const body=globalThis.inntakeEntryText?.canonicalBody?globalThis.inntakeEntryText.canonicalBody(item):(item.body??item.note??'');
+    const managed=String(body).includes(imageMarker);
     const sourcePaths=item.sourcePaths??[]; if(!Array.isArray(sourcePaths)) fail();
-    for (const path of new Set(sourcePaths)) {
-      if(!canonicalAsset(path,item.id)||paths.has(path)) continue;
+    // Managed Markdown names the visible order. sourcePaths remains a private
+    // undo/history inventory and must not export removed or uncropped originals.
+    const activeImage=path=>safeImagePath(path)===path && path.startsWith('sources/'+item.id+'/') && !/[\u0000-\u001f\u007f]/.test(path);
+    const activePaths=managed?[...new Set(imageTokens(body).map(token=>token.path).filter(activeImage))]:sourcePaths;
+    if (!managed && item.image) { const id=add(imageData(item.image)); for(const p of sourcePaths) if(canonicalAsset(p,item.id)&&/\/image\.(png|jpe?g|gif|webp)$/i.test(p)) paths.set(p,id); }
+    for (const path of new Set(activePaths)) {
+      if((managed?!activeImage(path):!canonicalAsset(path,item.id))||paths.has(path)) continue;
+      if (managed && item.image && /^sources\/[0-9a-f-]{36}\/image\.(?:png|jpe?g|gif|webp)$/i.test(path)) {
+        const inline=imageData(item.image),primary='sources/'+item.id+'/image.'+(inline.mime==='image/jpeg'?'jpg':inline.mime.split('/')[1]);
+        if(path===primary){paths.set(path,add(inline));continue;}
+      }
       if(typeof readAsset!=='function') continue;
       const loaded=await readAsset(path,item); if(loaded===null||loaded===undefined) continue;
       const data=loaded instanceof Uint8Array?{bytes:loaded,mime:pathMime(path)}:loaded;
       if(!object(data)||rasterMime(data.bytes)!==pathMime(path)||data.mime!==pathMime(path)) fail();
       paths.set(path,add(data));
     }
-    const body=globalThis.inntakeEntryText?.canonicalBody?globalThis.inntakeEntryText.canonicalBody(item):(item.body??item.note??'');
     const entry={id:item.id,title:textValue(item.title,200,false),body:safeBody(body,paths),url:safeShareUrl(item.url??''),
       collections:inside.map(n=>byName.get(n).id),images,createdAt:item.createdAt,category:item.category??''};
     if(presentation&&item.linkPreview) entry.preview={title:textValue(item.linkPreview.title||'',200),description:textValue(item.linkPreview.description||'',600),imageId:paths.get(item.linkPreview.image)||null};
     entries.push(entry);
-    if(presentation && !images.length && typeof readPreview==='function')previewCandidates.push({item,entry});
+    if(presentation && !managed && !images.length && typeof readPreview==='function')previewCandidates.push({item,entry});
   }
+  // Publication identity includes real attachments but excludes optional device-cache
+  // derivatives. Capture it before those raster bytes enter the wire projection.
+  if(typeof onContentSnapshot==='function') await onContentSnapshot(validateShareSnapshot({schema:presentation?SHARE_SCHEMA_V2:SHARE_SCHEMA,rootId:rootCollectionId,collections,entries,assets}));
   // Required selected attachments have priority. Optional derivatives cannot
   // consume the slots/bytes needed by a later attachment or fail its share.
   if(previewCandidates.length && assets.length<SHARE_LIMITS.assets && total<SHARE_LIMITS.totalAssetBytes) {

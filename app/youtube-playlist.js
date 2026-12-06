@@ -2,7 +2,7 @@ import './entry-text.js';
 // Device-side playlist data operations. Transport must prove a complete
 // inventory before calling applyPlaylistSnapshot; a feed or player window is
 // not automatically a complete playlist.
-import {isYouTubePlaceholder, youtubeVideoId} from './link-metadata.js';
+import {isYouTubePlaceholder, youtubeVideoId, videoTitleLanguage} from './link-metadata.js';
 
 const playlistPattern = /^[A-Za-z0-9_-]{2,150}$/;
 const videoPattern = /^[A-Za-z0-9_-]{11}$/;
@@ -325,6 +325,9 @@ export function createPublicPlaylistClient({
       const raw = await boundedText(response);
       if (!response.ok) {
         let value; try { value = JSON.parse(raw); } catch {}
+        if (body.language && response.status === 400 && value?.code === 'bad_request' && value.error === 'Use a public playlist ID and optional continuation only.') {
+          throw requestError('This playlist service needs an update for the selected title language. Choose English for now.', 409, 'playlist_language_unavailable');
+        }
         if (response.status === 403 && value?.code === 'csrf_failed' && !retried) {
           await session(signal, true); return page(body, {signal, retried: true});
         }
@@ -342,13 +345,14 @@ export function createPublicPlaylistClient({
     } finally { request.dispose(); }
   }
   return {
-    async read(playlist, {checkpoint = null, signal, report = () => {}, persist = async () => {}} = {}) {
+    async read(playlist, {checkpoint = null, language = 'en', signal, report = () => {}, persist = async () => {}} = {}) {
       const id = playlistId(playlist);
       if (id.length < 10) throw Error('Choose a regular public YouTube playlist.');
       if (checkpoint && (checkpoint.id !== id || !Array.isArray(checkpoint.videos) || !Array.isArray(checkpoint.seenTokens) || !Number.isInteger(checkpoint.pages) ||
           checkpoint.pages < 1 || checkpoint.pages > maxPages || checkpoint.videos.length > maxItems ||
           (checkpoint.nextToken && (!cursorPattern.test(checkpoint.nextToken) || !versionPattern.test(checkpoint.clientVersion))))) throw Error('The saved playlist checkpoint is invalid. Retry the import.');
-      const requestPolicy = 'title-locale-v2:en';
+      language = videoTitleLanguage(language);
+      const requestPolicy = 'title-locale-v2:' + language;
       let current = checkpoint?.titleRequestPolicy === requestPolicy ? checkpoint : null;
       let qualified = true;
       // Provider continuation cursors are short-lived. Restarting an old device
@@ -357,9 +361,11 @@ export function createPublicPlaylistClient({
       while (!current?.complete) {
         if (signal?.aborted) throw new DOMException('Playlist request paused.', 'AbortError');
         const body = current?.nextToken ? {playlistId: id, continuation: current.nextToken, clientVersion: current.clientVersion} : {playlistId: id};
+        if (language !== 'en') body.language = language;
         report({phase: 'reading', completed: current?.videos.length || 0, total: current?.total ?? null, pages: current?.pages || 0});
         const parsed = await page(body, {signal});
-        qualified = qualified && parsed.requestedLanguage === 'en';
+        if (language !== 'en' && parsed.requestedLanguage !== language) throw requestError('This playlist service needs an update for the selected title language. Choose English for now.', 409, 'playlist_language_unavailable');
+        qualified = qualified && parsed.requestedLanguage === language;
         current = appendPlaylistPage(current, {...parsed, nextToken: parsed.continuation}, {maxPages, maxItems});
         current.savedAt = now();
         current.titleRequestPolicy = qualified ? requestPolicy : null;

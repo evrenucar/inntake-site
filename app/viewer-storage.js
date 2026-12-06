@@ -1,4 +1,5 @@
 import './entry-text.js';
+import {entryImages, imageTokens, safeImagePath} from './entry-images.js';
 import {createLinkPreviewQueue, validSavedLinkPreview, previewImagePath} from './link-previews.js';
 import {gitBlobId, makeArchive, parseArchive, prepareFiles} from './library-archive.js';
 import {playlistRows, createDevicePlaylistQueue, mergeDevicePlaylistState, resolvePlaylistTarget} from './playlist-requests.js';
@@ -331,6 +332,7 @@ function display(record) {
     imagePaths.set(path, record.image);
     source.images = [{path, title:record.title}]; source.sourceType = 'image'; source.urls = [];
   }
+  source.images = entryImages(source, body);
   return {item, source, warning: null};
 }
 
@@ -509,6 +511,7 @@ export function localLinkPreviewQueue(storage, nativeFetch, options = {}) {
 
 // Explicit confirmed repair; do not infer ownership of a non-placeholder title.
 function refreshVideoTitle(storage, id, input) {
+  if (Object.keys(input).some(key=>!['image','revision'].includes(key))) throw new LocalError('Expected an image and the current entry revision.');
   const data = load(storage), record = data.items.find(item => item.id === id);
   if (!record || record.trashed) throw new LocalError('This video is no longer available.', 404);
   if (!youtubeVideoId(record.url)) throw new LocalError('Choose a YouTube video.');
@@ -530,7 +533,34 @@ function refreshVideoTitle(storage, id, input) {
   return {changed: true, ...display(record)};
 }
 
-function edit(storage, id, input) {
+async function addEntryImage(storage, id, input) {
+  if (Object.keys(input).some(key=>!['image','revision'].includes(key))) throw new LocalError('Expected an image and the current entry revision.');
+  const data = load(storage), record = data.items.find(item => item.id === id);
+  if (!record || record.trashed) throw new LocalError('Restore or reopen this entry before adding an image.', 409);
+  if (input.revision !== record.revision) throw new LocalError('This entry changed elsewhere. Your image was not added.', 409);
+  const value = imageData(input.image);
+  if (!value) throw new LocalError('Choose an image.');
+  const [header, encoded] = value.split(','), mime = header.slice(5, header.indexOf(';'));
+  const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+  const png = bytes[0]===137 && bytes[1]===80 && bytes[2]===78 && bytes[3]===71;
+  const jpeg = bytes[0]===255 && bytes[1]===216 && bytes[2]===255;
+  const gif = bytes[0]===71 && bytes[1]===73 && bytes[2]===70;
+  const webp = String.fromCharCode(...bytes.slice(0,4))==='RIFF' && String.fromCharCode(...bytes.slice(8,12))==='WEBP';
+  if (!bytes.length || bytes.length > 12*1024*1024 || !({'image/png':png,'image/jpeg':jpeg,'image/gif':gif,'image/webp':webp})[mime]) throw new LocalError('Choose a valid image up to 12 MiB.');
+  const ext = mime.split('/')[1].replace('jpeg','jpg'), path = `sources/${id}/image-${crypto.randomUUID()}.${ext}`;
+  const archiveIndex=await storage.archiveIndex?.();
+  if ((record.sourcePaths || []).length>=256 || Object.keys(archiveIndex?.paths || {}).filter(path=>path.startsWith(`sources/${id}/`)).length>=256) throw new LocalError('This entry has reached its attachment history limit.');
+  const files=new Map([[path,bytes]]);
+  if(record.image){
+    const prefix=`sources/${id}/image.`,old=(record.sourcePaths || []).find(path=>path.startsWith(prefix))||prefix+record.image.slice(11,record.image.indexOf(';')).replace('jpeg','jpg');
+    if(!archiveIndex?.paths?.[old])files.set(old,Uint8Array.from(atob(record.image.split(',')[1]),char=>char.charCodeAt(0)));
+  }
+  if(Object.keys(archiveIndex?.paths||{}).filter(path=>path.startsWith(`sources/${id}/`)).length+files.size>256)throw new LocalError('This entry has reached its attachment history limit.');
+  await prepareFiles(storage,files,[{sourcePaths:[...files.keys()]}],false);
+  return {...display(record),path};
+}
+
+async function edit(storage, id, input) {
   const data = load(storage);
   const record = data.items.find(item => item.id === id);
   if (!record) throw new LocalError('Entry no longer exists. Your draft is preserved.', 404);
@@ -558,6 +588,29 @@ function edit(storage, id, input) {
     }
     const title = globalThis.inntakeEntryText.editedTitle(baseline, body);
     if (title) { record.title = title; record.titleSource = 'manual'; }
+    const existingPaths=record.sourcePaths || [],activePaths=[...new Set(imageTokens(body).map(image=>image.path))];
+    const managed=body.includes('<!-- inntake:images -->');
+    const addedPaths=activePaths.filter(path=>!existingPaths.includes(path));
+    const inline=/^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/]+=*)$/.exec(record.image || '');
+    const primary=inline?`sources/${id}/image.${inline[1]==='jpeg'?'jpg':inline[1]}`:null;
+    const nextPaths=managed?[...existingPaths.filter(path=>! /\.(?:png|jpe?g|gif|webp)$/i.test(path)),...activePaths]:[...new Set([...existingPaths,...addedPaths])];
+    if(new Set(nextPaths).size>256)throw new LocalError('This entry has reached its attachment limit.');
+    const index=await storage.archiveIndex?.();
+    if(addedPaths.some(path=>!path.startsWith(`sources/${id}/`)||!index?.paths?.[path]&&path!==primary))throw new LocalError('An image is not saved on this device. Add it again before saving.');
+    // History stays in the global asset index, not public entry metadata. Stage
+    // the real inline original before clearing its inactive pointer.
+    if(primary && !index?.paths?.[primary] && (managed || addedPaths.includes(primary))) {
+      const bytes=Uint8Array.from(atob(inline[2]),char=>char.charCodeAt(0));
+      await prepareFiles(storage,new Map([[primary,bytes]]),[{sourcePaths:[primary]}],false);
+    }
+    if(managed || addedPaths.length){
+      record.canonical=true;record.tags ||= [];record.relatedIds ||= [];record.urls ||= record.url?[record.url]:[];
+      record.sourcePaths=[...new Set(nextPaths)];
+    }
+    if(managed){
+      if(primary && !activePaths.includes(primary))delete record.image;
+      if(record.linkPreview?.image && !activePaths.includes(record.linkPreview.image)){record.linkPreview={...record.linkPreview};delete record.linkPreview.image;}
+    }
     record.body = body;
   }
   else {
@@ -855,12 +908,14 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
         const result = await writeLibrary(storage, () => capture(storage, data));
         if (result.created && result.source.url) {
           if (youtubeId(result.source.url)) {
-            if (!data.title?.trim()) youtubeQueue.enqueue([result.source]);
+            if (!data.title?.trim()) youtubeQueue.enqueue([{...result.source, titleLanguage: data.titleLanguage}]);
           } else genericQueue.enqueue([load(storage).items.find(item => item.id === result.source.id)]);
         }
         return json(result, result.created ? 201 : 200);
       }
       if (route === '/api/collections' || route === '/api/collection-icon') return json(await writeLibrary(storage, () => saveCollection(storage, data, route.endsWith('icon'))));
+      const imageRoute = /^\/api\/items\/([0-9a-f-]{36})\/images$/.exec(route);
+      if (imageRoute) return json(await writeLibrary(storage, () => addEntryImage(storage, imageRoute[1], data)));
       const titleRoute = /^\/api\/items\/([0-9a-f-]{36})\/video-title$/.exec(route);
       if (titleRoute) return json(await writeLibrary(storage, () => refreshVideoTitle(storage, titleRoute[1], data)));
       const itemRoute = /^\/api\/items\/([0-9a-f-]{36})$/.exec(route);
@@ -892,11 +947,11 @@ if (typeof window !== 'undefined') {
   let loadedAssets, assetPaths = Object.create(null), loadingAssets, assetIndexReady = false;
   const mimeTypes = {jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp', pdf:'application/pdf', md:'text/plain', txt:'text/plain', json:'text/plain'};
   const mimeFor = path => mimeTypes[path.split('.').at(-1).toLowerCase()] || 'application/octet-stream';
-  async function loadAssets() {
-    if (loadingAssets) return loadingAssets;
+  async function loadAssets(force = false) {
+    if (loadingAssets) { await loadingAssets; if (!force) return; }
     loadingAssets = (async () => {
       const state = await readValue('state', 'assets');
-      if (assetIndexReady && state?.head === loadedAssets) return;
+      if (!force && assetIndexReady && state?.head === loadedAssets) return;
       assetPaths = state?.paths || Object.create(null);
       for (const [key, asset] of assets) if (!(asset.capturedValue && !assetPaths[asset.path]) && assetPaths[asset.path] !== asset.sha) {
         URL.revokeObjectURL(asset.url); assets.delete(key);
@@ -999,6 +1054,13 @@ if (typeof window !== 'undefined') {
       genericQueue ||= localLinkPreviewQueue(view, window.fetch.bind(window), {read:() => readValue('state','linkPreviews'),write:value => writeValues('state',[['linkPreviews',value]])});
       if (input === '/api/catalog') await loadAssets();
       const response = await createLocalFetch(view, window.fetch.bind(window), appBase, {metadataQueue: youtubeQueue, playlistQueue, linkPreviewQueue:genericQueue})(input, init);
+      const target = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, appBase);
+      const method = (init?.method ?? input?.method ?? 'GET').toUpperCase();
+      if (response.ok && method === 'POST' && (/^\/api\/items\/[0-9a-f-]{36}\/images$/.test(target.pathname) || target.pathname === '/api/restore')) {
+        // A staged file is available before the next catalog poll. The private
+        // asset index may retain the same sync head while gaining local paths.
+        try { await loadAssets(true); } catch { assetIndexReady = false; }
+      }
       if (input === '/api/catalog') {
         for (const [path, asset] of capturedAssets) if (imagePaths.get(path) !== asset.value) capturedAssets.delete(path);
         for (const [key, asset] of assets) if (asset.capturedValue && imagePaths.get(asset.path) !== asset.capturedValue) {
