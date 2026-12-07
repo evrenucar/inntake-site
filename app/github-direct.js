@@ -102,12 +102,19 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
     globalThis.window?.addEventListener?.('offline', abortOffline);
     globalThis.document?.addEventListener?.('visibilitychange', abortHidden);
     try {
-      return await network(url, {method, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      const response = await network(url, {method, cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
         signal: controller.signal, headers: {...headers(secret), ...(body === undefined ? {} : {'Content-Type': 'application/json'})},
         ...(body === undefined ? {} : {body: JSON.stringify(body)})});
+      // Do not parse denial bodies: their HTTP status drives token renewal/auth/backoff.
+      // Successful bodies remain inside the same deadline and offline/background guard.
+      const data = response.ok ? await response.json() : null;
+      return {response, data};
     } catch (error) {
       checkOnline();
-      throw error;
+      if (error instanceof SyntaxError) throw Object.assign(new Error('GitHub returned an invalid response. Your edits are saved.', {cause: error}),
+        {code: 'github_payload', stage: 'github'});
+      throw Object.assign(new Error('Could not reach GitHub. Changes are saved on this device; sync will retry.', {cause: error}),
+        {code: 'github_network', stage: 'github', retryable: true});
     } finally {
       clearTimeout(timer);
       globalThis.window?.removeEventListener?.('offline', abortOffline);
@@ -145,9 +152,8 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         throw Error('Could not verify access to this private repository. Reconnect in Settings.');
       }
       // Confirm actual GitHub scope, not just the broker's description of it.
-      const response = await send('https://api.github.com/installation/repositories?per_page=2', received.token);
+      const {response, data: scope} = await send('https://api.github.com/installation/repositories?per_page=2', received.token);
       if (!response.ok) throw denied(response);
-      const scope = await response.json();
       requireCurrentConnection();
       const selected = scope.repositories?.[0];
       if (scope.total_count !== 1 || scope.repositories?.length !== 1 || selected?.id !== binding.repoId ||
@@ -158,12 +164,12 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
     try { return await issuing; } finally { issuing = null; }
   }
   async function request(path, method = 'GET', body, expectedHead, accountCheck) {
-    let response = await send(repoUrl + path, await credential(), method, body, accountCheck);
+    let {response, data} = await send(repoUrl + path, await credential(), method, body, accountCheck);
     if (response.status === 401) {
       const fresh = await credential(true);
       // A write is retried only after checking that its observed branch is current.
       if (method !== 'GET' && await head() !== expectedHead) throw conflict();
-      response = await send(repoUrl + path, fresh, method, body, accountCheck);
+      ({response, data} = await send(repoUrl + path, fresh, method, body, accountCheck));
     }
     if (!response.ok) {
       if (method !== 'GET' && [409, 422].includes(response.status)) throw conflict();
@@ -172,7 +178,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       error.status = response.status;
       throw error;
     }
-    return response.json();
+    return data;
   }
   async function head() {
     try { return hash((await request(refPath)).object?.sha); }

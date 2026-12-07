@@ -30,7 +30,7 @@ export function createAutoSync({work, available, clock = Date.now, timers = glob
       schedule(pending ? 1200 : failures ? 0 : 45000);
     }
   }
-  return {schedule, stop, pause() { blocked = true; stop(); }, resume(delay = 0) { blocked = false; retryAt = 0; failures = 0; schedule(delay); }};
+  return {schedule, stop, pause() { blocked = true; stop(); }, resume(delay = 0, {resetBackoff = false} = {}) { blocked = false; if (resetBackoff) { retryAt = 0; failures = 0; } schedule(delay); }};
 }
 
 const SAFE_BRANCH = /^[a-z\d][a-z\d._/-]{0,127}$/i;
@@ -156,10 +156,41 @@ export function createServiceClient({
     return origin === location.origin ? 'same-origin' : 'include';
   }
 
+  // Stable labels distinguish transport failures without exposing URLs, tokens or library data.
+  async function serviceResponse(path, init, timeoutMs = 30000) {
+    const labels = {
+      '/api/health': ['service_health', 'connection check'],
+      '/api/auth/session': ['service_session', 'session check'],
+      '/api/github/status': ['service_status', 'account check'],
+      '/api/github/sync/token': ['service_sync_token', 'sync access'],
+    };
+    const [stage, label] = labels[path] || ['service_request', 'request'];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await network(urlFor(path), {...init, signal: controller.signal});
+      let data;
+      try { data = await response.json(); }
+      catch (cause) {
+        // Headers already establish an HTTP denial/rate limit even if its body is lost.
+        if (!response.ok) return {response, data: null};
+        if (cause instanceof SyntaxError) throw Object.assign(new Error(`The sign-in service returned an invalid response (${label}). Changes are saved on this device.`, {cause}),
+          {code: 'service_payload', stage});
+        throw cause;
+      }
+      return {response, data};
+    } catch (cause) {
+      if (cause.code === 'service_payload') throw cause;
+      const message = controller.signal.aborted ? 'The sign-in service timed out' : 'Could not reach the sign-in service';
+      throw Object.assign(new Error(`${message} (${label}). Changes are saved on this device; try again.`, {cause}),
+        {code: 'service_network', stage, retryable: true});
+    } finally { clearTimeout(timer); }
+  }
+
   async function probeHealth() {
     transport = null;
     try {
-      const response = await network(urlFor('/api/health'), {
+      const {response, data} = await serviceResponse('/api/health', {
         method: 'GET',
         cache: 'no-store',
         credentials: credentialsMode(),
@@ -167,7 +198,6 @@ export function createServiceClient({
         referrerPolicy: 'no-referrer',
       });
       if (!response.ok) return {available: false, status: response.status, app: null};
-      const data = await response.json().catch(() => null);
       if (!data || data.app !== 'inntake-library-access') {
         return {available: false, status: response.status, app: data?.app || null};
       }
@@ -187,13 +217,13 @@ export function createServiceClient({
         transport,
       };
     } catch (error) {
-      return {available: false, status: 0, app: null, error: error?.message || 'Service unreachable.'};
+      return {available: false, status: 0, app: null, error: error?.message || 'Service unreachable.', code: error.code, stage: error.stage};
     }
   }
 
   async function ensureSession(force = false) {
     if (csrfToken && !force) return {csrfToken};
-    const response = await network(urlFor('/api/auth/session'), {
+    const {response, data} = await serviceResponse('/api/auth/session', {
       method: 'GET',
       cache: 'no-store',
       credentials: credentialsMode(),
@@ -201,11 +231,11 @@ export function createServiceClient({
       referrerPolicy: 'no-referrer',
       headers: {Accept: 'application/json'},
     });
-    const data = await response.json().catch(() => null);
     if (!response.ok) {
       const err = new Error(data?.error || 'Could not initialize service session.');
       err.status = response.status;
       err.code = data?.code || 'session_error';
+      err.authRequired = response.status === 401 || ['auth_required', 'missing_session'].includes(data?.code);
       throw err;
     }
     updateCsrf(data?.csrfToken);
@@ -229,11 +259,9 @@ export function createServiceClient({
       referrerPolicy: 'no-referrer',
       headers,
     };
-    if (typeof AbortSignal?.timeout === 'function') init.signal = AbortSignal.timeout(timeoutMs);
     if (mutating) init.body = JSON.stringify(body === undefined ? {} : body);
 
-    const response = await network(urlFor(path), init);
-    const data = await response.json().catch(() => null);
+    const {response, data} = await serviceResponse(path, init, timeoutMs);
     updateCsrf(data?.csrfToken);
 
     if (!response.ok) {
@@ -279,6 +307,7 @@ export function createServiceClient({
       if (transport === null) {
         const error = new Error('Direct GitHub sync could not be verified. Changes are saved on this device. Try again later.');
         error.code = 'sync_transport_unavailable'; error.retryable = true;
+        if (health?.code === 'service_network') { error.message = health.error; error.stage = health.stage; }
         if (health?.status >= 400) error.status = health.status;
         throw error;
       }
@@ -297,6 +326,8 @@ export function createServiceClient({
     request,
     getStatus: async () => {
       const status = await request('/api/github/status');
+      if (!status || typeof status !== 'object' || typeof status.connected !== 'boolean')
+        throw Object.assign(new Error('The sign-in service returned an invalid account response. Changes are saved on this device.'), {code: 'service_payload', stage: 'service_status'});
       await workspaceAccount?.observeSession?.(status);
       return status;
     },
@@ -379,6 +410,8 @@ export function mountGitHubConnect(container, {
   if (!container) return null;
 
   let serviceStatus = null;
+  let connectionProblem = '';
+  let localConnection = null; // Display context only; never used as server authority or a sync binding.
   let installations = [];
   let repositories = [];
   let selectedInstId = null;
@@ -710,7 +743,7 @@ export function mountGitHubConnect(container, {
         throw err;
       }
       issue = navigator.onLine ? 'waiting' : 'offline';
-      setStatusMessage(manual ? (err.message || 'Could not sync. Your edits are saved.') : 'Changes saved on this device · retrying sync', true);
+      setStatusMessage(manual || err.retryable ? (err.message || 'Could not sync. Your edits are saved.') : 'Changes saved on this device · retrying sync', true);
       throw err;
     } finally {
       busy = false;
@@ -739,7 +772,7 @@ export function mountGitHubConnect(container, {
     try {
       const res = await performSync(true);
       if (res?.pause) scheduler.pause();
-      else scheduler.resume(mode === 'canonical' ? (res?.pending ? 1200 : 45000) : 0);
+      else scheduler.resume(mode === 'canonical' ? (res?.pending ? 1200 : 45000) : 0, {resetBackoff: true});
     } catch { scheduler.schedule(15000); }
   }
 
@@ -949,6 +982,7 @@ export function mountGitHubConnect(container, {
     render();
     try {
       await client.unbindRepository();
+      serviceStatus = null; localConnection = null; connectionProblem = '';
       onConnectionChanged?.();
       editingSetup = true; modeDraft = 'use_existing';
       if (mode === 'browser') await writeLocalBinding?.(null);
@@ -973,6 +1007,9 @@ export function mountGitHubConnect(container, {
     render();
     try {
       await client.logout();
+      if (serviceStatus) serviceStatus.connected = false;
+      issue = 'auth';
+      scheduler.pause();
       onConnectionChanged?.();
       installations = [];
       repositories = [];
@@ -995,8 +1032,31 @@ export function mountGitHubConnect(container, {
     statusEl.setAttribute('aria-live', 'polite');
     statusEl.dataset.role = 'connect-status';
 
+    if (connectionProblem) {
+      const binding = serviceStatus?.binding?.bound ? serviceStatus.binding : localConnection;
+      if (binding?.repoFullName) {
+        const identity = el('div', 'github-sync-identity');
+        identity.append(el('strong', '', binding.repoFullName), el('p', 'hint', binding.branch || ''));
+        container.append(identity);
+      }
+      statusEl.textContent = connectionProblem;
+      const retry = el('button', 'secondary-action', 'Retry connection');
+      retry.type = 'button';
+      retry.disabled = busy;
+      retry.addEventListener('click', refresh);
+      container.append(statusEl, retry);
+      if (issue === 'auth') {
+        const reconnect = el('button', 'secondary-action', 'Reconnect GitHub');
+        reconnect.type = 'button';
+        reconnect.disabled = busy;
+        reconnect.addEventListener('click', () => startOAuth());
+        container.append(reconnect);
+      }
+      return;
+    }
+
     if (!serviceStatus) {
-      container.append(el('p', 'hint', 'GitHub App sign-in service is unavailable here.'), statusEl);
+      container.append(el('p', 'hint', 'Checking GitHub connection…'), statusEl);
       return;
     }
 
@@ -1255,17 +1315,42 @@ export function mountGitHubConnect(container, {
   }
 
   async function refresh() {
-    const health = await client.probeHealth();
-    if (!health.available) {
-      serviceStatus = null;
-      onServiceAvailability?.(false, health);
+    let health;
+    try {
+      health = await client.probeHealth();
+      if (!health.available) throw new Error(health.error || 'The sign-in service is temporarily unavailable. Changes are saved on this device; try again.');
+      autoEnabled = await readAutoOption?.() ?? true;
+      dirty = Boolean(await readSyncDirty?.());
+      serviceStatus = await client.getStatus();
+      if (connectionProblem && lastErrorText === connectionProblem) lastErrorText = '';
+      connectionProblem = '';
+      if (issue === 'waiting' || issue === 'auth') issue = '';
+      onServiceAvailability?.(true, health);
+    } catch (error) {
+      // A transport failure is not a disconnect. Keep the last server-verified
+      // status; cold starts may show local repository context, never authorize from it.
+      localConnection = null;
+      try {
+        const saved = await readLocalBinding?.();
+        if (saved?.mode === 'service' && SAFE_FULL_REPO.test(saved.repo || '') && SAFE_BRANCH.test(saved.branch || ''))
+          localConnection = {repoFullName: saved.repo, branch: saved.branch};
+      } catch {}
+      if (error.authRequired) {
+        if (serviceStatus) serviceStatus.connected = false;
+        issue = 'auth';
+        scheduler.pause();
+        setAttention('Reconnect GitHub in Settings');
+        connectionProblem = 'Reconnect GitHub in Settings. Your edits are saved.';
+      } else {
+        if (!['auth', 'workspace', 'conflict'].includes(issue)) issue = navigator.onLine ? 'waiting' : 'offline';
+        connectionProblem = error.message || 'Could not check the GitHub connection. Changes are saved on this device; try again.';
+      }
+      onServiceAvailability?.(health?.available === true, health);
+      setStatusMessage(connectionProblem, true);
+      dispatchSyncState();
       render();
       return false;
     }
-    onServiceAvailability?.(true, health);
-    autoEnabled = await readAutoOption?.() ?? true;
-    dirty = Boolean(await readSyncDirty?.());
-    serviceStatus = await client.getStatus();
     onStatusChange?.(serviceStatus);
     const onboarding = serviceStatus.onboarding;
     try {

@@ -5,6 +5,7 @@ import {gitBlobId} from './library-archive.js';
 import {createDirectArchiveClient} from './github-direct.js';
 import {load, normalizeLibrary, save, collectionTrashRecords, renameCollectionData} from './viewer-storage.js';
 import {entryContent} from './entry-identity.js';
+import {mergePublicationSettings} from './publication-merge.js';
 
 export const repoPattern = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
 const oid = /^[a-f\d]{40}$/;
@@ -230,6 +231,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {},
         else if(baseline&&lrow&&rrow&&key.startsWith('collection:')){
           const value={...lrow};for(const field of new Set([...Object.keys(lrow),...Object.keys(rrow)])){if(stringify(lrow[field])===stringify(rrow[field]))continue;if(stringify(lrow[field])===stringify(baseline.value[field]))value[field]=rrow[field];else if(stringify(rrow[field])!==stringify(baseline.value[field]))fields.push(field);}if(!fields.length)picked=value;
         }
+        if(!picked&&key==='setting:publications')picked=mergePublicationSettings(baseline?.value,lrow,rrow,{hasBase:!!baseline});
         if(!picked&&prior===undefined)picked=await mergeConcurrentEntry(key,lrow,rrow);
         if (!picked) conflicts.push({key, pair, label:lrow?.title || rrow?.title || key.replace(/^collection:/, ''),...conflictDetails(key,lrow,rrow,fields)});
       }

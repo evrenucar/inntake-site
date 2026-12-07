@@ -312,7 +312,7 @@ if (connectRoot) {
     onServiceAvailability: (available, health) => {
       serviceAvailable = available;
       window.dispatchEvent(new CustomEvent('inntake-service-capabilities', {detail: {collectionSharing: available && health?.collectionSharing !== false}}));
-      serviceModeActive = available && (upgrading || (!connected && !bound));
+      serviceModeActive = (available || serviceModeActive) && (upgrading || (!connected && !bound));
       renderUpgrade();
     },
   });
