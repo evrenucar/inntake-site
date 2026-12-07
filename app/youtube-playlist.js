@@ -52,15 +52,17 @@ export function validatePlaylistSnapshot(snapshot, expectedId) {
     unavailableCount: Number.isInteger(snapshot.unavailableCount) && snapshot.unavailableCount >= 0 ? snapshot.unavailableCount : 0};
 }
 
-// Standard UUIDv5 URL namespace, not a device identifier. Calculate these before
-// taking the library lock so two devices can name the same newly imported video
-// consistently without network calls or an account identifier.
-export async function preparePlaylistItemIds(videoIds, {digest = (bytes) => crypto.subtle.digest('SHA-1', bytes)} = {}) {
+// New queue callers supply a library scope; omitted scope reproduces legacy
+// URL UUIDs for old references. Hash outside the write lock, so large imports
+// remain responsive and same-repository devices name new videos consistently.
+export async function preparePlaylistItemIds(videoIds, {digest = (bytes) => crypto.subtle.digest('SHA-1', bytes), scope} = {}) {
+  if (scope !== undefined && (typeof scope !== 'string' || !scope || scope.length > 300 || /[\x00-\x1f]/.test(scope))) throw Error('Invalid playlist identity scope.');
   const namespace = Uint8Array.from('6ba7b8119dad11d180b400c04fd430c8'.match(/../g), pair => parseInt(pair, 16));
   const ids = Object.create(null), encoder = new TextEncoder();
   for (const video of new Set(videoIds)) {
     if (!videoPattern.test(video)) throw Error('YouTube returned an invalid video identifier.');
-    const name = encoder.encode('https://www.youtube.com/watch?v=' + video), input = new Uint8Array(namespace.length + name.length);
+    const url = 'https://www.youtube.com/watch?v=' + video;
+    const name = encoder.encode(scope === undefined ? url : JSON.stringify([scope, url])), input = new Uint8Array(namespace.length + name.length);
     input.set(namespace); input.set(name, namespace.length);
     const hash = new Uint8Array(await digest(input)).slice(0, 16);
     if (hash.length !== 16) throw Error('Could not create a playlist item identifier.');

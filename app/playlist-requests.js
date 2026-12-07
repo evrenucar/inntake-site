@@ -72,7 +72,8 @@ function infrastructureError(error) {
 
 export function createDevicePlaylistQueue({
   client, readState, patchState, readLibrary, applySnapshot, unlink, migrateLegacy, claim = async () => {},
-  report = () => {}, getLanguage = preferredVideoTitleLanguage, now = Date.now, uuid = () => crypto.randomUUID(),
+  report = () => {}, getLanguage = preferredVideoTitleLanguage, prepareItemIds = preparePlaylistItemIds,
+  now = Date.now, uuid = () => crypto.randomUUID(),
   online = () => globalThis.navigator?.onLine !== false, visible = () => globalThis.document?.hidden !== true,
   lock = async (key, operation) => {
     if (!globalThis.navigator?.locks) { await operation(); return true; }
@@ -163,7 +164,7 @@ export function createDevicePlaylistQueue({
       if (!job) return;
       if (controller.signal.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
       emit(job, {phase: 'saving', completed: snapshot.videos.length, total: snapshot.videos.length});
-      const itemIds = await preparePlaylistItemIds(snapshot.videos.map(video => video.video_id));
+      const itemIds = await prepareItemIds(snapshot.videos.map(video => video.video_id));
       if (controller.signal.aborted) throw new DOMException('Playlist import paused.', 'AbortError');
       const result = await storageWork(() => applySnapshot(job, snapshot, itemIds, controller.signal), controller.signal);
       await patch({remove: [job.key], ...!result?.cancelled && {checked: {[linkedKey(job.id, result.collection ?? job.collection)]: now()}}});

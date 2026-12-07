@@ -42,7 +42,7 @@ const manager = createPublicationManager({
   },
   baseUrl: new URL('../share/', location.href).href,
 });
-let busy = false, activeRoot = null, lastPrivateStatus=null, lastPublicationStatus=null;
+let busy = false, activeRoot = null;
 function remember(value) { try { sessionStorage.setItem(pendingKey, JSON.stringify(value)); } catch {} }
 function forget() { try { sessionStorage.removeItem(pendingKey); } catch {} }
 function pending() { try { return JSON.parse(sessionStorage.getItem(pendingKey)); } catch { return null; } }
@@ -86,14 +86,30 @@ export async function openPublicationDialog(collectionName) {
   function button(label, work, message = 'Updating sharing…') {
     const el = node('button', label, 'secondary-action'); el.type = 'button'; el.addEventListener('click', () => perform(work, message)); return el;
   }
+  function copyLink(state) {
+    const copy=node('button','Copy link','secondary-action');copy.type='button';
+    copy.addEventListener('click',()=>{
+      const fallback=()=>{let field=body.querySelector('.publication-copy-link');if(!field){field=node('textarea',undefined,'publication-copy-link');field.readOnly=true;field.setAttribute('aria-label','Full share link');body.append(field);}field.value=state.url;field.focus();field.select();status.textContent='Copy the selected link.';};
+      try {const result=navigator.clipboard?.writeText(state.url);if(!result)fallback();else result.then(()=>{status.textContent='Link copied.';},fallback);}catch{fallback();}
+    });
+    return copy;
+  }
+  function savedState(state,retry=true) {
+    status.textContent='Connection unavailable. Your sharing settings are saved.';
+    if(state.binding)body.append(node('p','Publishing to '+state.binding.repoFullName,'hint'));
+    if(state.publication?.state==='published'&&state.url)body.append(copyLink(state));
+    if(retry)body.append(button('Retry',async()=>{},'Checking sharing settings…'));
+  }
   async function render({localOnly=false}={}) {
     body.replaceChildren(); status.textContent = 'Checking sharing settings…';
     let state = await manager.state(activeRoot);
     renderedPublicationState=state.publication?.state||null;
     body.append(node('p', 'Share this collection and all its subcollections as an unlisted link. Anyone with the full link can read it.', 'hint'));
     body.append(node('p', 'Stopping or rotating removes the current link for future access. Saved copies and Git history cannot be recalled.', 'hint'));
-    let privateStatus=lastPrivateStatus;
-    try { if(!localOnly)privateStatus = lastPrivateStatus = await client.getStatus(); } catch (error) { if (!error.authRequired && error.status !== 401) throw error; }
+    if(localOnly){savedState(state,false);return;}
+    let privateStatus;
+    try { privateStatus = await client.getStatus(); }
+    catch (error) { if (!error.authRequired && error.status !== 401) {savedState(state);return;} }
     if (!privateStatus?.binding?.bound || !privateStatus.binding.verified) {
       body.append(node('p', 'Connect GitHub to share this collection. Your private library sync keeps sharing settings available on your other devices.'));
       body.append(button('Connect GitHub', async () => {
@@ -105,11 +121,11 @@ export async function openPublicationDialog(collectionName) {
       status.textContent = '';
       return;
     }
-    let service=lastPublicationStatus;
-    try { if(!localOnly)service = lastPublicationStatus = await client.getPublicationStatus(); }
+    let service;
+    try { service = await client.getPublicationStatus(); }
     catch (error) {
-      if (!error.authRequired && error.status !== 401) throw error;
-      body.append(node('p', 'Connect GitHub once to create or connect a separate public publishing repository.'));
+      if (!error.authRequired && error.status !== 401) {savedState(state);return;}
+      body.append(node('p', 'Sign in again to continue sharing. Your library and publishing repository are saved.'));
       body.append(button('Connect GitHub', async () => {
         remember({collectionName});
         const start = await client.startConnect({mode: 'use_existing', returnTo: location.pathname + '?publication=setup'}), url = safeGitHub(start.authorizeUrl);
@@ -120,6 +136,11 @@ export async function openPublicationDialog(collectionName) {
       return;
     }
     if (!validPublicationBinding(service?.binding)) {
+      if(validPublicationBinding(state.binding)&&state.binding.ownerId===service?.githubUser?.id){
+        body.append(node('p','Reconnect your publishing repository: '+state.binding.repoFullName,'hint'));
+        body.append(button('Reconnect publishing',()=>manager.setup('existing',state.binding.repoFullName),'Checking repository access…'));
+        status.textContent='';return;
+      }
       body.append(node('p', 'One public repository holds encrypted snapshots for all your shares. Your private library stays in its current repository.'));
       const modeLabel = node('label', 'Publishing repository', 'field'), mode = node('select');
       mode.add(new Option('Create a public repository', 'create')); mode.add(new Option('Connect an existing dedicated public repository', 'existing')); modeLabel.append(mode);
@@ -139,15 +160,7 @@ export async function openPublicationDialog(collectionName) {
     if (row?.state === 'published') {
       status.textContent = 'Published' + (row.publishedAt ? ' · ' + new Date(row.publishedAt).toLocaleString() : '');
       const actions = node('div', undefined, 'publication-actions');
-      const copy = node('button', 'Copy link', 'secondary-action'); copy.type = 'button';
-      copy.addEventListener('click', () => {
-        const fallback = () => {
-          let field = body.querySelector('.publication-copy-link');
-          if (!field) { field = node('textarea', undefined, 'publication-copy-link'); field.readOnly = true; field.setAttribute('aria-label', 'Full share link'); body.append(field); }
-          field.value = state.url; field.focus(); field.select(); status.textContent = 'Copy the selected link.';
-        };
-        try { const result = navigator.clipboard?.writeText(state.url); if (!result) fallback(); else result.then(() => { status.textContent = 'Link copied.'; }, fallback); } catch { fallback(); }
-      });
+      const copy = copyLink(state);
       actions.append(copy, button('Update', () => manager.publish(activeRoot), 'Publishing latest snapshot…'),
       button('Rotate link', () => manager.rotate(activeRoot), 'Replacing the old link…'), button('Stop sharing', () => manager.stop(activeRoot), 'Stopping this share…'));
       body.append(actions);

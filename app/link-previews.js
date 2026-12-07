@@ -1,5 +1,6 @@
 import {compactCaptureImage} from './image-tools.js';
-import {youtubeVideoId} from './link-metadata.js';
+import {youtubeVideoId, preferredVideoTitleLanguage, videoTitleLanguage} from './link-metadata.js';
+import {fetchPublicPagePreview} from './public-page-preview.js';
 const text=(value,max)=>typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim().slice(0,max):'';
 export const previewImagePath=(id,blob,mime)=>`sources/${id}/preview-${blob}.${mime==='image/jpeg'?'jpg':mime.slice(6)}`;
 export function validSavedLinkPreview(value,id,url) {
@@ -14,19 +15,31 @@ function candidate(item) {
 }
 export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(globalThis), applyPreview,
   readState=async()=>null,writeState=async()=>{}, base=new URL('./',import.meta.url),
+  getLanguage=preferredVideoTitleLanguage,
   compact=compactCaptureImage, online=()=>globalThis.navigator?.onLine!==false, visible=()=>globalThis.document?.hidden!==true,
   now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout,retryMs=3000,timeoutMs=10000}={}) {
-  const pending=new Map(),active=new Map(),failures=new Map();
+  const pending=new Map(),active=new Map(),failures=new Map(),cache=new Map();
   let disposed=false,wake,saving=Promise.resolve(),csrf,opening;
   const usable=()=>!disposed&&online()&&visible();
   const ready=Promise.resolve().then(readState).then(state=>{
     for (const [url,row] of Object.entries(state?.failures||{}).slice(-200)) {
       if (/^https?:/.test(url)&&url.length<=4096&&Number.isInteger(row.attempts)&&row.attempts>=0&&row.attempts<=3&&Number.isFinite(row.nextAt)&&row.nextAt>now()&&row.nextAt<=now()+86400000) failures.set(url,row);
     }
+    let bytes=0;
+    for (const [key,row] of Object.entries(state?.cache||{}).slice(-32)) {
+      if (!/^preview:v1:(?:en|tr|es|de|fr|ja):https?:\/\//.test(key)||key.length>4200||!row||!Number.isFinite(row.expiresAt)||row.expiresAt<=now()||row.expiresAt>now()+86400000) continue;
+      const title=text(row.title,200),description=text(row.description,500);
+      if(!title&&!description)continue;
+      const thumbnail=row.thumbnail;
+      if(thumbnail&&(!['image/png','image/jpeg','image/webp'].includes(thumbnail.mime)||typeof thumbnail.base64!=='string'||thumbnail.base64.length>175000||!/^[A-Za-z0-9+/]+=*$/.test(thumbnail.base64)))continue;
+      bytes+=thumbnail?.base64.length||0;if(bytes>700000)break;
+      cache.set(key,{title,description,expiresAt:row.expiresAt,...(thumbnail?{thumbnail}: {})});
+    }
   }).catch(()=>{});
   function persist() {
     while(failures.size>200)failures.delete(failures.keys().next().value);
-    const state={version:1,failures:Object.fromEntries(failures)};
+    for(const[key,row]of cache)if(row.expiresAt<=now())cache.delete(key);
+    const state={version:1,failures:Object.fromEntries(failures),cache:Object.fromEntries(cache)};
     saving=saving.then(()=>writeState(state)).catch(()=>{});return saving;
   }
   async function sessionToken(signal,refresh=false) {
@@ -40,8 +53,10 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
     })().finally(()=>{opening=null;});
     return opening;
   }
-  async function lookup(url,signal) {
+  async function lookup(url,signal,language) {
     const parsed=new URL(url);
+    try { const result=await fetchPublicPagePreview(url,{network,signal,compact,language});if(result)return result; }
+    catch(error) {if(signal.aborted)throw error;} // Existing relay remains the bounded fallback.
     if (/^(?:(?:www|old|new|m)\.)?reddit\.com$|^redd\.it$/.test(parsed.hostname)) {
       try {
         const endpoint=new URL('https://www.reddit.com/oembed');
@@ -88,8 +103,18 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
   async function process(url,controller){
     const timer=setTimer(()=>controller.abort(),timeoutMs);
     try {
-      const preview=await lookup(url,controller.signal);
+      const language=videoTitleLanguage(getLanguage()),canonical=new URL(url);canonical.hash='';
+      const key='preview:v1:'+language+':'+canonical.href,row=cache.get(key);
+      const cached=row?.expiresAt>now()?row:null;
+      const preview=cached?{title:cached.title,description:cached.description,...(cached.thumbnail?{thumbnail:{mime:cached.thumbnail.mime,bytes:Uint8Array.from(atob(cached.thumbnail.base64),c=>c.charCodeAt(0))}}: {})}:await lookup(url,controller.signal,language);
       if(!usable()||controller.signal.aborted)return;
+      if(!cached&&(!preview.thumbnail||preview.thumbnail.bytes.length<=128*1024)&&
+        (preview.description||preview.title&&![canonical.href,canonical.hostname].includes(preview.title))){
+        let thumbnail;
+        if(preview.thumbnail){let binary='';for(let at=0;at<preview.thumbnail.bytes.length;at+=32768)binary+=String.fromCharCode(...preview.thumbnail.bytes.subarray(at,at+32768));thumbnail={mime:preview.thumbnail.mime,base64:btoa(binary)};}
+        cache.delete(key);cache.set(key,{title:preview.title,description:preview.description,expiresAt:now()+86400000,...(thumbnail?{thumbnail}: {})});
+        while(cache.size>32||[...cache.values()].reduce((sum,value)=>sum+(value.thumbnail?.base64.length||0),0)>700000)cache.delete(cache.keys().next().value);
+      }
       for(const [id,item] of pending){
         if(item.url!==url)continue;
         await applyPreview(item,preview);

@@ -1,3 +1,4 @@
+import {readClipboardHTML} from './entry-clipboard.js';
 // A single native editing host. Only plain text and trusted image references leave it.
 const blocks=new Set(['DIV','P','H1','H2','H3','H4','H5','H6','LI','PRE','BLOCKQUOTE','FIGURE']);
 export function surfaceText(root,{images=false}={}) {
@@ -11,7 +12,7 @@ export function surfaceText(root,{images=false}={}) {
   }
   return read(root).replace(/\r\n?/g,'\n');
 }
-export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHistory,onImageFiles,onImageDrag}) {
+export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHistory,onImageFiles,onImageDrag,onClipboardCopy,onClipboardPaste,onClipboardError}) {
   const doc=container.ownerDocument||document;
   container.setAttribute('role','textbox');container.setAttribute('aria-multiline','true');container.tabIndex=0;
   const selection=()=>doc.defaultView?.getSelection?.()||globalThis.getSelection?.();
@@ -34,14 +35,23 @@ export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHi
   }
   // Cmd/Ctrl+A, arrows, Home/End and Shift selections belong to the browser.
   for(const name of ['copy','cut'])container.addEventListener(name,event=>{
-    const range=currentRange();if(!range||range.collapsed||!event.clipboardData)return;
-    event.clipboardData.setData('text/plain',selectedText());event.preventDefault();
+    const range=currentRange();if(!range||range.collapsed)return;
+    event.preventDefault();
+    if(!event.clipboardData){onClipboardError?.(Error('Clipboard access is unavailable. Your entry has not changed.'));return;}
+    try{const fragment=range.cloneContents();event.clipboardData.setData('text/plain',selectedText());
+      const copied=onClipboardCopy?.(event,fragment,name);if(copied===false&&name==='cut')return;
+    }catch(error){onClipboardError?.(error);return;}
     if(name==='cut'&&!readOnly()){range.deleteContents();onEdit();}
   });
   container.addEventListener('paste',event=>{
     if(readOnly()){event.preventDefault();return;}
     const files=[...event.clipboardData?.files||[]].filter(file=>file.type.startsWith('image/'));
     event.preventDefault();event.stopPropagation();
+    let rich;try{rich=readClipboardHTML(event.clipboardData?.getData?.('text/html'));}catch(error){onClipboardError?.(error);return;}
+    if(rich){const range=currentRange()?.cloneRange();onClipboardPaste?.(rich,{replaceAll:fullSelection(),insert(markdown,makeFigure){
+      if(!range||!container.contains(range.commonAncestorContainer))return false;
+      range.deleteContents();const fragment=doc.createDocumentFragment();for(const part of markdown){if(part.figure)fragment.append(makeFigure(part.figure));else fragment.append(doc.createTextNode(part.text));}range.insertNode(fragment);onEdit();return true;
+    }});return;}
     if(files.length){onImageFiles(files,{replaceAll:fullSelection()});return;}
     // Never let HTML into the live DOM, even temporarily.
     const text=event.clipboardData?.getData('text/plain');if(text)replaceText(text);

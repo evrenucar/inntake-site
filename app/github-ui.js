@@ -4,6 +4,7 @@ import {syncWorkspace, syncWorkspaceViaService} from './github-sync.js';
 import {autoSync} from './github-schedule.js';
 import {createServiceClient, mountGitHubConnect} from './github-connect.js';
 import {createConnectionUpgrade} from './github-upgrade.js';
+import {renderSyncConflict} from './sync-conflicts.js';
 
 const panel = document.querySelector('#github-sync-panel');
 const connectRoot = panel.querySelector('.github-connect-root');
@@ -122,17 +123,11 @@ async function restoreConnection() {
 function showConflicts(conflicts) {
   issue = 'conflict';
   attention('Review sync conflicts in Settings');
-  report('These changed on both devices. Choose each version, then sync again.');
+  report('Some edits overlap. Review them, choose what to keep, then Sync now.');
   resolutions = Object.create(null);
-  for (const {key, label, pair} of conflicts) {
-    const field = document.createElement('label');
-    field.className = 'field';
-    field.append(label);
-    const pick = document.createElement('select');
-    for (const [caption,value] of [['Choose version',''], ['This device','local'], ['GitHub','remote']]) pick.add(new Option(caption, value));
-    pick.addEventListener('change', () => { resolutions[key] = {pair,side:pick.value}; });
-    field.append(pick);
-    choices.append(field);
+  choices.replaceChildren();
+  for (const conflict of conflicts) {
+    choices.append(renderSyncConflict(conflict,{onChange:side=>{resolutions[conflict.key]={pair:conflict.pair,side};}}));
   }
 }
 async function options() {

@@ -1,6 +1,7 @@
 // Client and UI controller for Inntake Library Access Service (GitHub App OAuth, onboarding, binding, and sync).
 // Uses session cookies + CSRF. Direct browser sync receives only a short-lived,
 // one-repo installation token in memory, never App secrets or user OAuth tokens.
+import {renderSyncConflict, conflictDecisionAllowed} from './sync-conflicts.js';
 
 export function createAutoSync({work, available, clock = Date.now, timers = globalThis}) {
   let timer, running = false, pending = false, blocked = false, failures = 0, retryAt = 0;
@@ -589,10 +590,10 @@ export function mountGitHubConnect(container, {
       const unresolved = conflicts.some(c => {
         const key = mode === 'canonical' ? c.path : c.key;
         const picked = mode === 'canonical' ? resolutions[key] : resolutions[key]?.side;
-        return !['local', 'remote'].includes(picked);
+        return !conflictDecisionAllowed(c, picked, mode === 'canonical');
       });
       if (unresolved) {
-        setStatusMessage('Choose This device or GitHub for each conflict before syncing.', true);
+        setStatusMessage('Choose what to keep for each overlapping edit, then Sync now.', true);
         return {pause: true};
       }
     }
@@ -656,7 +657,7 @@ export function mountGitHubConnect(container, {
         resolutions = Object.create(null);
         issue = 'conflict';
         setAttention('Review sync conflicts in Settings');
-        setStatusMessage('These changed on both devices. Choose each version, then sync again.', true);
+        setStatusMessage('Some edits overlap. Review them, choose what to keep, then Sync now.', true);
         return {pause: true};
       }
       if (result?.retry) {
@@ -1032,18 +1033,10 @@ export function mountGitHubConnect(container, {
         for (const conflict of conflicts) {
           const key = mode === 'canonical' ? conflict.path : conflict.key;
           const labelText = conflict.label || (conflict.path === 'collections.json' ? 'Collection settings' : conflict.path);
-          const field = el('label', 'field', labelText);
-          const pick = document.createElement('select');
-          for (const [caption, val] of [['Choose version', ''], ['This device', 'local'], ['GitHub', 'remote']]) {
-            pick.add(new Option(caption, val));
-          }
           const currentVal = mode === 'canonical' ? resolutions[key] : resolutions[key]?.side;
-          if (currentVal) pick.value = currentVal;
-          pick.addEventListener('change', () => {
-            if (mode === 'canonical') resolutions[key] = pick.value;
-            else resolutions[key] = {pair: conflict.pair, side: pick.value};
-          });
-          field.append(pick);
+          const field=renderSyncConflict({...conflict,label:labelText},{value:currentVal,canonical:mode==='canonical',onChange:side=>{
+            if(mode==='canonical')resolutions[key]=side;else resolutions[key]={pair:conflict.pair,side};
+          }});
           conflictBox.append(field);
         }
         container.append(conflictBox);

@@ -3,7 +3,9 @@ import {entryImages, imageTokens, safeImagePath} from './entry-images.js';
 import {createLinkPreviewQueue, validSavedLinkPreview, previewImagePath} from './link-previews.js';
 import {gitBlobId, makeArchive, parseArchive, prepareFiles} from './library-archive.js';
 import {playlistRows, createDevicePlaylistQueue, mergeDevicePlaylistState, resolvePlaylistTarget} from './playlist-requests.js';
-import {applyPlaylistSnapshot, applyPlaylistSnapshotAsync, createPublicPlaylistClient, planLegacyPlaylistMigration} from './youtube-playlist.js';
+import {applyPlaylistSnapshot, applyPlaylistSnapshotAsync, createPublicPlaylistClient, planLegacyPlaylistMigration, preparePlaylistItemIds} from './youtube-playlist.js';
+import {playlistScopeForStore, sameEntryContent} from './entry-identity.js';
+import {entryMetadataExtras} from './github-codec.js';
 import {exclusive, libraryView, mounted, readThumbnail, readValue, writeThumbnail, writeValues} from './browser-store.js';
 import {createThumbnailCache} from './image-tools.js';
 import {createRemoteThumbnailCache} from './remote-thumbnails.js';
@@ -387,12 +389,25 @@ export function localPlaylistQueue(storage, nativeFetch, base = appBase, options
     if (persistent) await writeValues('state', [[devicePlaylistStateKey, value]]); else memory = value;
   });
   const locked = operation => storage.refresh ? exclusive(async () => { await storage.refresh(); return operation(); }) : operation();
+  let localNamespace, identityTail = Promise.resolve();
+  const identityStore = options.identityStore || (persistent ? {
+    read: () => readValue('state', 'playlist-identity-v1'),
+    write: value => writeValues('state', [['playlist-identity-v1', value]]), exclusive,
+  } : {
+    read: () => localNamespace, write: value => { localNamespace = value; },
+    exclusive: operation => { const task = identityTail.then(operation); identityTail = task.catch(() => {}); return task; },
+  });
   const report = detail => {
     options.report?.(detail);
     if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('inntake-playlist-progress', {detail}));
   };
   const queue = createDevicePlaylistQueue({
     client: options.client || createPublicPlaylistClient({fetch: nativeFetch, base}),
+    prepareItemIds: async videos => {
+      const binding = options.readIdentityContext ? await options.readIdentityContext() : persistent ? await readValue('state', 'sync') : null;
+      const scope = await playlistScopeForStore(identityStore, binding);
+      return preparePlaylistItemIds(videos, {scope});
+    },
     readState,
     patchState: patch => locked(async () => {
       const next = mergeDevicePlaylistState(await readState(), patch);
@@ -778,6 +793,24 @@ function saveCollection(storage, input, iconOnly) {
 
 async function restore(storage, {backup,files}) {
   const data = load(storage);
+  // Preflight every incoming ID before filtering additions or staging bytes.
+  // An exported backup remains intact when it conflicts with a current entry.
+  const currentItems = new Map(data.items.map(item => [item.id, item]));
+  const index = await storage.archiveIndex?.() || {};
+  for (const incoming of backup.items) {
+    const current = currentItems.get(incoming.id);
+    if (!current) continue;
+    if (!sameEntryContent(current, incoming)) throw new LocalError('This backup contains a different version of “' + incoming.title + '” (' + incoming.id + '). Nothing was imported; both your library and backup are unchanged.', 409);
+    const path = 'entries/' + incoming.id + '.md';
+    if (files.has(path)) {
+      const original = index.files?.[path] ? await storage.getBlob?.(index.files[path]) : null;
+      const stable = value => JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a],[b]) => a.localeCompare(b))));
+      if (stable(entryMetadataExtras(original)) !== stable(entryMetadataExtras(files.get(path)))) throw new LocalError('This backup has different extra metadata for “' + incoming.title + '”. Nothing was imported.', 409);
+    }
+  }
+  for (const [path, bytes] of files) {
+    if (path.startsWith('sources/') && index.paths?.[path] && index.paths[path] !== await gitBlobId(bytes)) throw new LocalError('This backup has different attachment bytes at ' + path + '. Nothing was imported.', 409);
+  }
   const existingIds = data.settings.collectionIds || dictionary();
   const incomingIds = backup.settings.collectionIds || dictionary();
   const usedByOther = new Map(Object.entries(existingIds).map(([k, v]) => [v, k]));

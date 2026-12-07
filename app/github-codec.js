@@ -58,6 +58,13 @@ function parse(bytes) {
   return {meta, body: raw.slice(match[0].length)};
 }
 
+export function entryMetadataExtras(bytes) {
+  if (!bytes) return {};
+  const {meta} = parse(bytes);
+  const supported = new Set(['id','title','category','collections','collection','tags','created_at','updated_at','status','queue','core','impact','trashed','related_ids','source_urls','source_paths','browser_capture_hash','youtube_author','browser_link_preview','browser_title_source']);
+  return Object.fromEntries(Object.entries(meta).filter(([key]) => !supported.has(key)));
+}
+
 function serialize(meta, body) {
   return encoder.encode('---\n' + Object.entries(meta).map(([k, v]) => k + ': ' + JSON.stringify(v)).join('\n') + '\n---\n' + body);
 }

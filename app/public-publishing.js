@@ -222,7 +222,13 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       await change(config => { if (config.binding && config.binding.bindingId !== binding.bindingId) throw Error('Sync your sharing settings first.'); config.binding = binding; });
       await syncPrivate();
     }),
-    ensureRoot: name => serial(async () => {
+    ensureRoot: async name => {
+      // Opening existing sharing settings is a local read, not a GitHub write.
+      // Only a missing collection ID needs the guarded migration below.
+      const current = await readLibrary();
+      if (!current.collections.includes(name)) throw Error('This collection no longer exists.');
+      if (current.collections.every(collection => uuid.test(current.settings.collectionIds?.[collection] || ''))) return current.settings.collectionIds[name];
+      return serial(async () => {
       let rootId;
       const existing = await readLibrary();
       if (!existing.collections.includes(name)) throw Error('This collection no longer exists.');
@@ -235,7 +241,8 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
         rootId = library.settings.collectionIds[name];
       });
       return rootId;
-    }),
+      });
+    },
     async status() { const library = await readLibrary(); return {config: controls(library), service: await broker.getPublicationStatus()}; },
     setup: (mode, repoName) => serial(async () => {
       const name = String(repoName || '').trim();

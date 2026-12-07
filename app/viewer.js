@@ -1,5 +1,8 @@
+import {readClipboardHTML,clipboardImage,validateClipboardBlocks} from './entry-clipboard.js';
+import {resolveLocalEntryReference,planEntryLink,entryLinkInfo} from './entry-links.js';
+import {createCollectionSearch,collectionSearchRows} from './collection-search.js';
 import {createEntryImageEditor} from './entry-image-editor.js';
-import {entryImages, renderEntryGallery, followEntryImageAspect, imageMarker} from './entry-images.js';
+import {entryImages, renderEntryGallery, followEntryImageAspect, imageMarker,imageMarkdown,validateEditorImageBlob} from './entry-images.js';
 import {renderEntryReference,resolveEntryReference} from './entry-reference.js';
 // Capabilities are selected before importing this renderer. Public shares never
 // import the owner adapter, IndexedDB, authentication or synchronization modules.
@@ -330,11 +333,17 @@ function impactControl(source) {
 function actionStatus(text, timeout = 0) {
   clearTimeout(actionStatusTimer);
   const status = $('#action-status');
+  status.onpointerenter=status.onpointerleave=status.onfocusin=status.onfocusout=null;
   status.textContent = text;
   status.hidden = !text;
   if (text && timeout) actionStatusTimer = setTimeout(() => actionStatus(''), timeout);
 }
 function successStatus(text) { actionStatus(text, 2000); }
+function undoStatus(text,undoAction){actionStatus(text);const status=$('#action-status'),undo=element('button','secondary-action','Undo');const remaining=6500;
+  const schedule=()=>{clearTimeout(actionStatusTimer);if(status.contains(undo))actionStatusTimer=setTimeout(()=>actionStatus(''),remaining);};
+  undo.addEventListener('click',()=>{actionStatus('');undoAction();});status.append(document.createTextNode(' '),undo);status.onpointerenter=status.onfocusin=()=>clearTimeout(actionStatusTimer);status.onpointerleave=status.onfocusout=schedule;schedule();
+}
+
 
 function archiveButton(source) {
   const archived = itemData(source).archived;
@@ -520,7 +529,8 @@ function updateEditorCollections(names) {
     if (names.length) value.prepend(collectionIconNode(names[0]));
     value.dataset.memberships = key;
   }
-  value.title = names.map(name => collectionPath(name).join(' / ')).join(', ');
+  value.title = names.map((name,index)=>(index?'Linked: ':'Primary: ')+collectionPath(name).join(' / ')).join('\n');
+  const linked=$('#entry-membership-summary');if(linked){linked.hidden=names.length<2;linked.textContent=names.length>1?'Primary: '+names[0]+' · Also in '+names.slice(1).join(', '):'';}
 }
 function checkedCollections() {
   const selected = new Set([...$('#edit-collections').querySelectorAll('input:checked')].map(input => input.value));
@@ -793,6 +803,8 @@ function collectionSelect(select, selected, topLabel = null, exclude = null) {
   select.value = selected || '';
 }
 function chooseCollection(name) {
+  collectionFinder.closeInline();
+  actionStatus('');
   loadCollapsedCollections();
   for (const ancestor of collectionPath(name).slice(0, -1)) collapsedCollections.delete(ancestor);
   persistCollapsedCollections();
@@ -1065,6 +1077,7 @@ function collectionButton(name, label = name) {
   button.setAttribute('aria-description', 'Drag to reorder or nest. Alt with Up or Down reorders; Left moves out; Right nests under the previous sibling.');
   button.setAttribute('aria-pressed', String($('#collection-filter').value === name));
   button.addEventListener('click', () => {
+    if(inlineCollectionSearchOpen){chooseCollection(name);return;}
     if (children && $('#collection-filter').value === name) toggleCollectionBranch(name);
     else { if (children) collapsedCollections.delete(name); chooseCollection(name); }
   });
@@ -1283,7 +1296,7 @@ async function moveCollection(name, target, position, restore = null) {
   try {
     if (reparentCheck.handled && !browserLocalViewer) {
       await loadCatalog(true);
-      actionStatus('Collection moved.');
+      successStatus(restore ? 'Collection move undone.' : 'Collection moved.');
       return;
     }
     const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name, parent: placement.parent, order: placement.order, pinned: pinnedCollections.includes(name), create: false, revision: collectionIconRevision})});
@@ -1294,10 +1307,8 @@ async function moveCollection(name, target, position, restore = null) {
     if (reparentCheck.handled && browserLocalViewer) {
       await window.__inntakeSyncBoundWorkspace?.().catch(() => {});
     }
-    actionStatus('Collection moved.');
-    const undo = element('button', 'secondary-action', 'Undo');
-    undo.addEventListener('click', () => moveCollection(name, null, 'inside', before));
-    $('#action-status').append(document.createTextNode(' '), undo);
+    if(restore)successStatus('Collection move undone.');
+    else undoStatus('Collection moved.',()=>moveCollection(name,null,'inside',before));
   } catch (error) { actionStatus(error.message); }
   finally { organizing = false; }
 }
@@ -1427,7 +1438,7 @@ function arrangeCollectionColumns() {
   for (let index = 0; index < count; index++) {
     const column = element('div', 'collection-column'), list = element('ul');
     column.dataset.column = index; column.setAttribute('role', 'group'); column.setAttribute('aria-label', count === 1 ? 'Collection list' : `Collections column ${index + 1}`);
-    if (count === 2) column.tabIndex = 0;
+    if (count === 2) column.tabIndex = inlineCollectionSearchOpen ? -1 : 0;
     list.append(...(index === 0 ? items.slice(0, split) : items.slice(split))); column.append(list); columns.push(column);
   }
   tree.style.setProperty('--navigation-columns', String(count)); tree.replaceChildren(...columns);
@@ -1475,13 +1486,27 @@ function scheduleTitleFit() {
 document.fonts?.addEventListener('loadingdone', scheduleTitleFit);
 
 let drawnTreeKey = null;
+let inlineCollectionSearchOpen=false,inlineCollectionQuery='',inlineCollectionMatches=new Set(),inlineCollectionVisible=new Set(),inlineCollectionScroll=null;
+function setInlineCollectionSearch(open){
+  inlineCollectionSearchOpen=open;
+  if(open){rememberNavigationScroll();inlineCollectionScroll=[...navigationColumnScroll];drawTreeContext();return;}
+  inlineCollectionQuery='';inlineCollectionMatches=new Set();inlineCollectionVisible=new Set();drawTreeContext();
+  if(inlineCollectionScroll){navigationColumnScroll=[...inlineCollectionScroll];for(const[index,column]of [...$('#collection-tree').querySelectorAll(':scope > .collection-column')].entries())column.scrollTop=navigationColumnScroll[index]||0;}
+  inlineCollectionScroll=null;
+}
+function filterInlineCollections(query,matches){
+  inlineCollectionQuery=query.trim();inlineCollectionMatches=new Set(matches.map(row=>row.name));inlineCollectionVisible=new Set();
+  for(const name of inlineCollectionMatches)for(const ancestor of collectionPath(name))inlineCollectionVisible.add(ancestor);
+  drawTreeContext();
+}
+
 function drawTreeContext() {
   loadCollapsedCollections();
   const selected = $('#collection-filter').value;
   const tree = $('#collection-tree');
   const key = JSON.stringify([selected, $('#archive-filter').value, collectionNames(), collectionParents,
     pinnedCollections, collectionOrder, collectionAppearance, collectionIcons, iconLibraryLoaded,
-    [...collapsedCollections], trashReturn, browserSharingAvailable]);
+    [...collapsedCollections], trashReturn, browserSharingAvailable,inlineCollectionSearchOpen,inlineCollectionQuery,[...inlineCollectionMatches]]);
   if (key === drawnTreeKey) {
     // Counts change independently of the collection tree, menus and scroll positions.
     for (const button of document.querySelectorAll('#collection-tree [data-collection], #collection-all [data-collection]')) {
@@ -1501,6 +1526,7 @@ function drawTreeContext() {
   const allRow = element('div', 'collection-row all-items-row' + (!selected ? ' selected' : ''));
   const all = element('button', 'collection-chip');
   all.append(collectionIconNode('', 'icon:grid'), element('span', 'collection-name', (globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'All shared items' : 'All items'), element('span', 'collection-count', String(sources.filter(matchesArchive).length)));
+  if(inlineCollectionSearchOpen)all.tabIndex=-1;
   all.dataset.collection = ''; all.setAttribute('aria-pressed', String(!selected)); all.addEventListener('click', () => chooseCollection(''));
   if (selected && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) { all.dataset.dropRemove = 'true'; all.title = 'Drop here to remove from this collection. The item stays saved.'; }
   allRow.append(all); allRow.dataset.folderRoot = 'true'; allContainer.append(allRow);
@@ -1510,6 +1536,7 @@ function drawTreeContext() {
     const list = element('ul');
     const children = orderedChildren(parent);
     for (const name of children) {
+      if(inlineCollectionQuery&&!inlineCollectionVisible.has(name))continue;
       if (seen.has(name)) continue;
       seen.add(name);
       const item = element('li'), row = element('div', 'collection-row' + (name === selected ? ' selected' : ''));
@@ -1519,20 +1546,25 @@ function drawTreeContext() {
         row.classList.add('has-children');
         const toggle = element('button', 'collection-toggle');
         toggle.dataset.branch = name;
-        toggle.setAttribute('aria-label', `${collapsedCollections.has(name) ? 'Expand' : 'Collapse'} ${name} (${childCount} subcollection${childCount === 1 ? '' : 's'})`);
-        toggle.setAttribute('aria-expanded', String(!collapsedCollections.has(name)));
+        if(inlineCollectionSearchOpen)toggle.tabIndex=-1;
+        if(inlineCollectionQuery)toggle.disabled=true;
+        toggle.setAttribute('aria-label', `${collapsedCollections.has(name)&&!inlineCollectionQuery ? 'Expand' : 'Collapse'} ${name} (${childCount} subcollection${childCount === 1 ? '' : 's'})`);
+        toggle.setAttribute('aria-expanded', String(Boolean(inlineCollectionQuery)||!collapsedCollections.has(name)));
         const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         icon.setAttribute('viewBox', '0 0 12 12'); icon.setAttribute('aria-hidden', 'true');
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
         path.setAttribute('d', 'm4 2 4 4-4 4'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '1.5'); path.setAttribute('fill', 'none');
         icon.append(path); toggle.append(icon); toggle.addEventListener('click', () => toggleCollectionBranch(name)); row.append(toggle);
       } else row.append(element('span', 'collection-spacer'));
-      row.append(collectionButton(name)); if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) row.append(collectionMenu(name)); setupCollectionDrag(row, name); item.append(row); list.append(item);
-      if (!collapsedCollections.has(name)) childrenOf(name, item, seen);
+      const chip=collectionButton(name);if(inlineCollectionSearchOpen){chip.dataset.searchMatch=String(!inlineCollectionQuery||inlineCollectionMatches.has(name));if(chip.dataset.searchMatch==='false')chip.tabIndex=-1;}row.append(chip);
+      if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)){const menu=collectionMenu(name);if(inlineCollectionSearchOpen)menu.querySelector('summary').tabIndex=-1;row.append(menu);}
+      if(!inlineCollectionQuery)setupCollectionDrag(row,name);item.append(row);list.append(item);
+      if (!collapsedCollections.has(name)||inlineCollectionQuery) childrenOf(name, item, seen);
     }
     if (children.length) container.append(list);
   }
-  childrenOf(null, tree); arrangeCollectionColumns();
+  childrenOf(null, tree);arrangeCollectionColumns();tree.dataset.searching=String(inlineCollectionSearchOpen);
+  if(inlineCollectionQuery&&!inlineCollectionMatches.size)tree.append(element('p','collection-search-empty','No collections')); 
   if (selected !== lastNavigatedCollection) {
     revealSelectedCollection();
     lastNavigatedCollection = selected;
@@ -1596,7 +1628,7 @@ function removeFromViewPatch(source) {
   return {collections: itemCollections(source).filter(name => !selected || !inCollection(name, selected))};
 }
 
-async function changeItem(source, patch) {
+async function changeItem(source, patch, {undoing=false} = {}) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return false;
   if (organizing) return false;
   if (drafts.has(source.id) && !await saveDraft(source)) return false;
@@ -1616,10 +1648,10 @@ async function changeItem(source, patch) {
     updateFilters(); render();
     const message = 'trashed' in patch ? (patch.trashed ? 'Moved to Trash.' : 'Item restored.') :
       (patch.collections?.length ? 'Collections updated.' : 'Removed from collections. This item stays saved in All items.');
-    actionStatus(result.warning || message, 'trashed' in patch && !result.warning ? 4000 : 0);
-    const undo = element('button', 'secondary-action', 'Undo');
-    undo.addEventListener('click', () => changeItem(sources.find(s => s.id === source.id) || source, before));
-    $('#action-status').append(document.createTextNode(' '), undo);
+    const undoAction=()=>changeItem(sources.find(s=>s.id===source.id)||source,before,{undoing:true});
+    if(result.warning){actionStatus(result.warning);const undo=element('button','secondary-action','Undo');undo.addEventListener('click',()=>{actionStatus('');undoAction();});$('#action-status').append(document.createTextNode(' '),undo);}
+    else if(undoing)successStatus('Change undone.');
+    else undoStatus(message,undoAction);
     return true;
   } catch (error) { actionStatus(error.message); return false; }
   finally { organizing = false; }
@@ -2260,6 +2292,23 @@ function entryTableNotes(source) {
   return [...new Set([original, visible(projected.excerpt), visible(projected.notes)].filter(Boolean))].join('\n\n');
 }
 
+function refreshCardControls(card,source,projected){
+  const liveImages=activeEntryImages(source),video=youtubeVideoId(source.url),media=Boolean(video||liveImages.length);
+  const meta=card.querySelector(':scope > .source');
+  if(media){card.querySelector(':scope > .card-copy')?.remove();meta?.querySelector('.external-link')?.remove();}
+  else {
+    const current=card.querySelector(':scope > .card-copy'),key=JSON.stringify([projected.title,projected.body,source.url]);
+    if(card._textCopyKey!==key){const fresh=contextCopyButton({...source,title:projected.title,fullText:projected.body,images:[]},'card-copy');if(current)current.replaceWith(fresh);else card.append(fresh);card._textCopyKey=key;}
+    if(meta&&!meta.querySelector('.external-link'))meta.append(externalButton({...source,title:projected.title}));
+  }
+  const sourceLabel=meta?.querySelector('.source-label');if(sourceLabel)sourceLabel.textContent=video?'YouTube':webLink(source.url)?.hostname.replace(/^www\./,'')||(liveImages.length?'Image':'Note');
+}
+
+function cardNotes(source,projected){
+  const text=projected.notes?.trim()||'';if(source.url||source.sourceType!=='note')return text;
+  const lines=text.split('\n');if(lines[0]?.trim()===(projected.title||'').trim())lines.shift();return lines.join('\n').trim();
+}
+
 function updateCardText(card, source) {
   const projected = entryProjection(source);
   const heading = card.querySelector('h2');
@@ -2269,9 +2318,10 @@ function updateCardText(card, source) {
   else if (!title && heading && heading.textContent !== label) heading.textContent = label;
   if (!heading || itemData(source).trashed) return;
   refreshCardImages(card, source);
+  refreshCardControls(card,source,projected);
   let anchor = heading;
   const summaryText = projected.excerpt?.trim() || '';
-  const notesText = projected.notes?.trim() || '';
+  const notesText = cardNotes(source,projected);
   let summary = card.querySelector(':scope > .summary');
   if (summaryText && summaryText !== notesText) {
     summary ||= element('p', 'summary');
@@ -2283,7 +2333,7 @@ function updateCardText(card, source) {
   if (notesText && notesText !== summaryText) {
     notes ||= element('p', 'attached-note compact-note');
     if (notes.dataset.noteText !== notesText) {
-      notes.replaceChildren(element('span', 'note-label', 'Your notes'), document.createTextNode(notesText));
+      notes.replaceChildren(...(source.url||source.sourceType!=='note'?[element('span','note-label','Your notes')]:[]),document.createTextNode(notesText));
       notes.dataset.noteText = notesText;
     }
     if (anchor.nextSibling !== notes) anchor.after(notes);
@@ -2300,8 +2350,7 @@ function updateCardText(card, source) {
   if (play) { const start = videoStart(source.url); play.setAttribute('aria-label', `Play ${label}${start ? ' from ' + timeLabel(start) : ''}`); }
   const image = card.querySelector('.photo');
   if (image) image.alt = youtubeVideoId(source.url) ? `YouTube video: ${label}` : source.images?.[0]?.title || label;
-  const copy = card.querySelector('.context-copy');
-  if (copy) copy.setAttribute('aria-label', `Copy ${copyKind(source)} for ${label}`);
+  for(const copy of card.querySelectorAll('.context-copy'))copy.setAttribute('aria-label', `Copy ${copy.classList.contains('media-copy')&&activeEntryImages(source).length&&!youtubeVideoId(source.url)?'image':copyKind(source)} for ${label}`);
   if (youtubeVideoId(source.url) || !source.images?.length) for (const link of card.querySelectorAll('.external-link')) link.setAttribute('aria-label', `Open original: ${label}`);
 }
 
@@ -2463,6 +2512,8 @@ function renderCard(source, skipMedia = false) {
     tag.append(collectionIconNode(name), element('span', 'collection-tag-name', name));
     tag.addEventListener('click', () => chooseCollection(name)); collections.append(tag);
   }
+  const linkInfo=entryLinkInfo({...source,collections:itemCollections(source)},membershipInView(source)||'');
+  if(linkInfo.linkedCount){const linked=element('span','entry-linked-badge',linkInfo.isLinked?'↗ '+linkInfo.primary:'↗ '+linkInfo.linkedCount);linked.title=linkInfo.isLinked?'Original collection: '+linkInfo.primary:'Also linked in '+linkInfo.linkedCount+' collection'+(linkInfo.linkedCount===1?'':'s');collections.append(linked);}
   if (collections.childElementCount) footerStart.append(collections);
   if (item.category) {
     const categoryName = categories.find(([key]) => key === item.category)?.[1] || item.category;
@@ -2470,7 +2521,7 @@ function renderCard(source, skipMedia = false) {
     label.append(dot(item.category), element('span', 'category-name', categoryName));
     footerStart.append(label);
   }
-  if (!videoId && !source.images?.length) card.append(contextCopyButton(source, 'card-copy'));
+  
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) { footer.append(footerStart); card.append(footer); return card; }
   const actions = element('span', 'item-actions');
   const menu = itemActionsMenu(source);
@@ -2571,6 +2622,7 @@ function renderRow(source) {
     const button = element('button', 'collection-tag'); button.type = 'button'; button.title = collectionPath(collection).join(' / ');
     button.append(collectionIconNode(collection), element('span', '', collection)); button.addEventListener('click', () => chooseCollection(collection)); collections.append(button);
   }
+  const linkInfo=entryLinkInfo({...source,collections:itemCollections(source)},membershipInView(source)||'');if(linkInfo.linkedCount){const hint=element('span','entry-linked-badge',linkInfo.isLinked?'↗ '+linkInfo.primary:'↗ '+linkInfo.linkedCount);hint.title=linkInfo.isLinked?'Original collection: '+linkInfo.primary:'Additional collection links';collections.append(hint);}
   if (!collections.childElementCount) collections.dataset.empty = '';
   const impact = element('td', 'table-impact'); impact.dataset.label = 'Impact';
   const actions = element('td', 'table-actions'); actions.dataset.label = 'Actions';
@@ -2711,9 +2763,9 @@ function render() {
     element('h2', '', archiveFilter === 'trash' && !total ? 'Trash is empty.' : emptyCollection ? 'This collection is ready.' : sources.length ? 'Nothing here matches yet.' : 'A little room for your next big idea.')
   );
   if (archiveFilter !== 'trash') {
-    let hint = browserLocalViewer ? 'Paste a URL in the search field and choose Add link.' : 'Drop a note, link, or photo in Intake. Your saved ideas and references will appear here automatically.';
+    let hint = browserLocalViewer ? 'Paste text, a link or images here, or type above and choose Add.' : 'Drop a note, link, or photo in Intake. Your saved ideas and references will appear here automatically.';
     if (sources.length) hint = 'Try another search or change the filters.';
-    if (emptyCollection) hint = browserLocalViewer ? 'Add a link here or move a card into this collection.' : 'Drag cards here, use Move in a card’s menu, or save something here with Intake.';
+    if (emptyCollection) hint = browserLocalViewer ? 'Paste here or choose Add to save in this collection.' : 'Drag cards here, use Move in a card’s menu, or save something here with Intake.';
     empty.append(element('p', '', (globalThis.inntakeViewerCapabilities?.readOnly === true) ? 'There are no shared items matching this view.' : hint));
   }
   if (sources.length && (search.value || activeCategory || $('#core-only').checked || $('#archive-filter').value !== 'active')) {
@@ -3438,6 +3490,7 @@ function setupNavigationDrawer() {
       && !event.target.closest('[data-skip-click]') && !document.querySelector('dialog[open]')) close();
   });
   document.addEventListener('keydown', event => {
+    if(event.key==='Escape'&&inlineCollectionSearchOpen&&event.target.closest?.('#collection-inline-search, #collection-tree'))return;
     if (event.key !== 'Escape' || !isOpen() || cancelCurrentDrag
       || document.querySelector('dialog[open], .collection-menu[open], #browse-options[open], .card-actions-menu[open]')) return;
     if (mode === 'pinned') {
@@ -3503,7 +3556,7 @@ window.addEventListener('beforeunload', event => {
   if (drafts.size || saving || pendingArchives.size || pendingImpacts.size) { event.preventDefault(); event.returnValue = ''; }
 });
 search.addEventListener('input', render);
-$('#collection-filter').addEventListener('change', render);
+$('#collection-filter').addEventListener('change',()=>{actionStatus('');render();});
 $('#core-only').addEventListener('change', render);
 $('#sort-by').addEventListener('change', () => {
   try { localStorage.setItem('personal-library-sort', $('#sort-by').value); } catch {}
@@ -3756,7 +3809,10 @@ function quickCapture(url, collection, searchValue = null) {
   return saveItemCapture({id: crypto.randomUUID(), url, collection}, {quick: true, searchValue});
 }
 
-function quickCaptureText(value, collection, searchValue = null) {
+async function quickCaptureText(value, collection, searchValue = null) {
+  const reference=resolveLocalEntryReference(String(value).trim(),sources);
+  if(reference){if(!reference.source){actionStatus('This entry is not in this library.');return;}try{const plan=planEntryLink(reference.source,itemData(reference.source),collection,collectionNames());if(plan.action==='link'){if(!await changeItem(reference.source,{collections:plan.body.collections}))return;}else {openEditor(reference.source);successStatus(collection?'Entry is already in this collection.':'Opened saved entry.');}if(search.value===searchValue){search.value='';render();}}catch(error){actionStatus(error.message);}return;}
+
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const note = value.trim();
   if (!note) return;
@@ -3930,14 +3986,32 @@ function imageCaptureEnabled() {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return false;
   return libraryId && !document.querySelector('dialog[open]') && $('#archive-filter').value !== 'trash';
 }
+async function captureClipboardContent({blocks=null,text='',files=[]},collection) {
+  if(!blocks&&!files.length){await quickCaptureText(text,collection);return;}
+  if(captureSaving)return;
+  let content;
+  try {content=blocks?validateClipboardBlocks(blocks):[{type:'text',text},...files.map(file=>({type:'file',file}))];
+    const images=content.filter(block=>block.type!=='text');if(images.length>12)throw Error('Paste up to 12 images at a time.');
+    let total=0;for(const block of images){block.file=await validateEditorImageBlob(block.file||clipboardImage(block.dataURL,block.title));total+=block.file.size;if(total>24*1024*1024)throw Error('Paste images up to 24 MB in total.');}
+  }catch(error){actionStatus(error.message);return;}
+  beginCapture('Saving pasted content…',true);let saved=null;
+  try {
+    const plain=content.filter(block=>block.type==='text').map(block=>block.text).join(''),title=(plain.trim().split('\n')[0]||content.find(block=>block.file)?.file.name||'Pasted images').slice(0,200);
+    const create=await libraryFetch('/api/items',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:crypto.randomUUID(),title,note:plain||title,collection})});saved=await create.json();if(!create.ok)throw Error(saved.error||'Could not save this entry.');
+    let revision=saved.item.revision;const pieces=[];
+    for(const block of content){if(block.type==='text'){pieces.push(block.text);continue;}const image=await readCaptureImage(block.file),response=await libraryFetch(`/api/items/${saved.source.id}/images`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,image})}),result=await response.json();if(!response.ok)throw Error(result.error||'Could not save this image.');revision=result.item.revision;pieces.push('\n\n'+imageMarkdown(result.path,block.title||block.file.name||'Image')+'\n\n');}
+    let body=pieces.join('').trim();if(content[0]?.type==='text'&&content[0].text.trim()){const lines=body.split('\n');body='# '+lines.shift().replace(/^#[ \t]+/,'')+'\n\n'+lines.join('\n').replace(/^\n/,'');}else body='# '+title+'\n\n'+body;
+    const response=await libraryFetch(`/api/items/${saved.source.id}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,body:body+'\n\n'+imageMarker+'\n'})}),result=await response.json();if(!response.ok)throw Error(result.error||'Could not finish saving these images.');saved=result;
+    annotations[result.source.id]=result.item;replaceSources([...sources.filter(source=>source.id!==result.source.id),result.source]);updateFilters();render();successStatus(collection?`Entry saved in ${collection}.`:'Entry saved.');
+  } catch(error){actionStatus(saved?.source?.id?'The entry was created, but some images could not be saved. '+error.message:error.message);}
+  finally {endCapture();if(saved?.source?.id)await loadCatalog(true);}
+}
 document.addEventListener('paste', event => {
-  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
-  if (event.target.closest('#entry-rich')) return;
-  if (!imageCaptureEnabled() || (event.target !== search && event.target.closest('input,textarea,[contenteditable=true]'))) return;
-  const files = transferredImages(event.clipboardData);
-  if (!files.length) return;
-  event.preventDefault();
-  captureImages(files,$('#collection-filter').value);
+  if(!imageCaptureEnabled()||!editor.hidden||event.target.closest('input,textarea,select,[contenteditable=true],[contenteditable=""],[role=textbox]'))return;
+  let blocks;try{blocks=readClipboardHTML(event.clipboardData?.getData('text/html'));}catch(error){event.preventDefault();actionStatus(error.message);return;}
+  const files=transferredImages(event.clipboardData),text=event.clipboardData?.getData('text/plain')||'';
+  if(!blocks&&!files.length&&!text.trim())return;
+  event.preventDefault();captureClipboardContent({blocks,text,files},$('#collection-filter').value);
 },true);
 document.addEventListener('dragover', event => {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
@@ -3963,7 +4037,7 @@ $('#capture-paste').addEventListener('click', async () => {
   const searchValue = search.value;
   if (searchValue.trim()) { await quickCaptureText(searchValue, collection, searchValue); return; }
   captureReading = true;
-  let text = '';
+  let text = '',html='';
   try {
     updateCaptureButtons();
     if (navigator.clipboard?.read) {
@@ -3972,11 +4046,14 @@ $('#capture-paste').addEventListener('click', async () => {
       for (const item of items) {
         const type = item.types.find(t => ['image/png','image/jpeg','image/gif','image/webp'].includes(t));
         if (type) images.push(await item.getType(type));
-        else if (item.types.includes('text/plain')) text += await (await item.getType('text/plain')).text();
+        if (item.types.includes('text/plain')) text += await (await item.getType('text/plain')).text();
+        if (item.types.includes('text/html')) html += await (await item.getType('text/html')).text();
       }
-      if (images.length) { await captureImages(images,collection); return; }
+      const blocks=readClipboardHTML(html);
+      if(blocks||images.length){await captureClipboardContent({blocks,text,files:images},collection);return;}
     } else text = await navigator.clipboard?.readText() || '';
-  } catch {
+  } catch(error) {
+    if(error.inntakeClipboardInvalid){actionStatus(error.message);return;}
     // Safari can require a native paste gesture even when a URL is copied.
   } finally {
     captureReading = false;
@@ -3990,6 +4067,11 @@ $('#capture-paste').addEventListener('click', async () => {
   }
   await quickCaptureText(text, collection);
 });
+
+let collectionSearchKey=[],collectionSearchIndex=[];
+const collectionFinder=createCollectionSearch({dialog:$('#collection-search-dialog'),input:$('#collection-search-input'),results:$('#collection-search-results'),inlineWrap:$('#collection-inline-search'),inlineInput:$('#collection-inline-input'),inlineTree:$('#collection-tree'),inlineButton:$('#collection-search-open'),
+  getRows(){const key=[sources,collectionParents,collectionOrder,collectionIcons];if(key.some((value,index)=>value!==collectionSearchKey[index])){collectionSearchKey=key;collectionSearchIndex=collectionSearchRows(sortedCollections(),collectionPath);}return collectionSearchIndex;},icon:name=>collectionIconNode(name),choose:chooseCollection,onInlineToggle:setInlineCollectionSearch,onInlineQuery:filterInlineCollections,getInlineButtons:()=>[...$('#collection-tree').querySelectorAll('.collection-chip')].filter(button=>button.dataset.searchMatch==='true')});
+document.addEventListener('keydown',event=>{if(event.defaultPrevented||event.isComposing||event.repeat||event.ctrlKey||event.metaKey||event.altKey||event.key.toLowerCase()!=='s'||event.target.closest('input,textarea,select,[contenteditable=true],[contenteditable=""],[role=textbox]')||document.querySelector('dialog[open]'))return;event.preventDefault();collectionFinder.open();});
 
 const requestedReference = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
 let requestedItem = requestedReference ? resolveEntryReference(requestedReference) || requestedReference : null;

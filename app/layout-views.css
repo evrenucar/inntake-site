@@ -87,3 +87,36 @@ html[data-readonly-share] #table-wrap th:nth-child(3) { width:20%; }
 :is(.compact-navigation main,main.narrow-content) > .toolbar .view-controls { flex-wrap:wrap;margin-left:auto;max-width:100%; }
 
 @media (max-width:700px) { #entry-rich .entry-text-segment { font-size:16px; } }
+/* Collection navigation uses native dialogs and a bounded result list. */
+#collection-search-open { display:grid;place-items:center;flex:0 0 40px;width:40px;height:40px;padding:0;border:0;background:transparent;color:var(--muted); }
+#collection-list-title { margin-right:auto; }
+#collection-inline-search { padding:0 10px 8px; }
+#collection-inline-input { width:100%;min-width:0; }
+.collection-search-dialog { width:min(520px,calc(100vw - 24px));max-height:70dvh;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink); }
+.collection-search-dialog::backdrop { background:#0005;backdrop-filter:blur(2px); }
+#collection-search-input { width:100%;font-size:18px;margin:0 0 8px; }
+.collection-search-results { max-height:52dvh;overflow:auto; }
+.collection-search-result { display:flex;align-items:center;gap:10px;width:100%;min-height:44px;padding:9px 10px;border:0;background:transparent;text-align:left;color:var(--ink); }
+.collection-search-result > span { min-width:0;display:grid;gap:2px; }
+.collection-search-result small { color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.collection-search-result[aria-selected="true"],.collection-search-result:hover { background:color-mix(in srgb,var(--accent) 15%,transparent); }
+.collection-search-empty { padding:10px;color:var(--muted); }
+#collection-inline-search[hidden] { display:none; }
+
+.entry-linked-badge{display:inline-flex;align-items:center;gap:4px;color:var(--accent);font-size:.78rem;line-height:1.3;max-width:100%;overflow-wrap:anywhere}#entry-membership-summary{color:var(--muted);font-size:.78rem;line-height:1.5}
+
+#collection-search-dialog .collection-search-result,#collection-inline-search .collection-search-result{background:transparent;color:var(--ink)}#collection-search-dialog .collection-search-result[aria-selected="true"],#collection-search-dialog .collection-search-result:hover,#collection-inline-search .collection-search-result:hover{background:color-mix(in srgb,var(--accent) 15%,transparent)}
+
+/* Search selection stays inside each row, including the scroll list edges. */
+.collection-search-results { padding:4px;box-sizing:border-box; }
+#collection-search-dialog .collection-search-result,
+#collection-inline-search .collection-search-result { box-sizing:border-box;border-radius:7px;outline:none;box-shadow:none;scroll-margin-block:4px; }
+#collection-search-dialog .collection-search-result:is([aria-selected="true"],:hover,:focus-visible),
+#collection-inline-search .collection-search-result:is([aria-selected="true"],:hover,:focus-visible) { background:color-mix(in srgb,var(--accent) 15%,transparent); }
+#collection-search-dialog .collection-search-result:focus-visible,
+#collection-inline-search .collection-search-result:focus-visible { box-shadow:inset 0 0 0 2px var(--accent); }
+@media (forced-colors:active) { #collection-search-dialog .collection-search-result:focus-visible,#collection-inline-search .collection-search-result:focus-visible { outline:2px solid Highlight;outline-offset:-2px; } }
+
+/* Inline search filters the normal tree; focused matches use its existing rows. */
+#collection-tree[data-searching="true"] .collection-chip:is([data-search-active="true"],:focus-visible) { background:color-mix(in srgb,var(--accent) 15%,transparent);outline:none;box-shadow:inset 0 0 0 2px var(--accent);border-radius:8px; }
+@media (forced-colors:active) { #collection-tree[data-searching="true"] .collection-chip:focus-visible { outline:2px solid Highlight;outline-offset:-2px; } }

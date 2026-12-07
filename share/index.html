@@ -3,11 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Reference library</title>
+  <title>Shared collection · Inntake</title>
   <link rel="stylesheet" href="/app/navigation.css">
   <script src="/app/navigation.js"></script>
   <meta name="theme-color" content="#1b1b1a">
-  <meta name="description" content="Save links and notes in your own Inntake library.">
+  <meta name="description" content="Browse a shared collection of links, notes and images.">
+  <meta property="og:title" content="Shared collection · Inntake">
+  <meta property="og:description" content="Browse a shared collection of links, notes and images.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Inntake">
+  <meta property="og:image" content="https://inntake.app/app/icon-512.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Inntake pixel bookshelf">
+  <meta name="twitter:card" content="summary">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow,noarchive">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self' https://api.github.com https://raw.githubusercontent.com blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src https://www.youtube.com; object-src 'none'; base-uri 'none'; form-action 'none'">
@@ -1060,7 +1069,8 @@ body.compact-navigation .ambient div { width: 120vw; }
   <aside id="library-sidebar" aria-label="Library navigation" inert>
     <div id="navigation-divider" role="separator" aria-label="Resize collections sidebar" aria-orientation="vertical" tabindex="0"></div>
     <div class="sidebar-brand-row"><a class="library-brand" href="../">Inntake.app</a></div>
-    <div class="sidebar-heading"><h2 id="collection-list-title">Collections</h2><button id="collection-new" type="button" aria-label="New collection" title="New collection"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 9h10M9 4v10"/></svg></button></div>
+    <div class="sidebar-heading"><h2 id="collection-list-title">Collections</h2><button id="collection-search-open" type="button" aria-label="Find a collection" title="Find a collection (S)" aria-controls="collection-inline-search" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m12 12 5 5"/></svg></button><button id="collection-new" type="button" aria-label="New collection" title="New collection"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 9h10M9 4v10"/></svg></button></div>
+    <div id="collection-inline-search" hidden><input id="collection-inline-input" type="search" placeholder="Find a collection…" aria-label="Find a collection" autocomplete="off"></div>
     <div id="collection-all"></div>
     <nav id="collection-tree" aria-label="Collections and subcollections"></nav>
     <nav id="shared-collections" aria-label="Shared collections" hidden></nav>
@@ -1122,6 +1132,7 @@ body.compact-navigation .ambient div { width: 120vw; }
           <summary aria-labelledby="edit-collections-label edit-collection-value"><span id="edit-collection-value">All items</span></summary>
           <div id="edit-collections" role="group" aria-labelledby="edit-collections-label"></div>
         </details>
+        <small id="entry-membership-summary" hidden></small>
       </div>
       <label class="field">Impact<select id="edit-impact"><option value="">NA</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option></select></label>
       <label class="check field"><input id="edit-core" type="checkbox">Core idea or essential reference</label>
@@ -1257,5 +1268,6 @@ body.compact-navigation .ambient div { width: 120vw; }
   <script src="/app/release.js" defer></script>
   <link rel="stylesheet" href="/app/read-only-share.css">
   <script type="module" src="/app/read-only-share.js"></script>
+<dialog id="collection-search-dialog" class="collection-search-dialog" aria-label="Find a collection" closedby="any"><input id="collection-search-input" type="search" placeholder="Find a collection…" aria-label="Find a collection" autocomplete="off"><div id="collection-search-results" class="collection-search-results" role="listbox" aria-label="Matching collections"></div></dialog>
 </body>
 </html>

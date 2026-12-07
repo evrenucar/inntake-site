@@ -114,7 +114,7 @@ export async function prepareFiles(storage, files, added, empty) {
   }
   if (blobs.size) {
     if (!storage.stageArchive) throw Error('Browser attachment storage is unavailable.');
-    storage.stageArchive({head:crypto.randomUUID(), paths, files:originals, pending}, blobs);
+    storage.stageArchive({...index, head:crypto.randomUUID(), paths, files:originals, pending}, blobs);
   }
   return blobs.size;
 }
