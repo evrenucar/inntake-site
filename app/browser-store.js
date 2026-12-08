@@ -19,36 +19,61 @@ export function notifySyncOptions() { changes?.postMessage('options'); }
 export function notifyMountsChanged() { changes?.postMessage('mounts'); }
 
 function db() {
-  if (!opening) opening = new Promise((resolve, reject) => {
-    const req = indexedDB.open('inntake-viewer:' + namespace, 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore('state');
-      req.result.createObjectStore('blobs');
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => { opening = null; reject(req.error); };
-  });
+  if (!opening) {
+    const pending = new Promise((resolve, reject) => {
+      const req = indexedDB.open('inntake-viewer:' + namespace, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('state');
+        req.result.createObjectStore('blobs');
+      };
+      req.onsuccess = () => {
+        const database = req.result;
+        const forget = () => { if (opening === pending) opening = null; };
+        database.onclose = forget;
+        database.onversionchange = () => { forget(); database.close(); };
+        resolve(database);
+      };
+      req.onerror = () => reject(req.error);
+    });
+    opening = pending;
+    pending.catch(() => { if (opening === pending) opening = null; });
+  }
   return opening;
 }
 
-export async function readValue(store, key) {
-  const database = await db();
-  return new Promise((resolve, reject) => {
-    const req = database.transaction(store).objectStore(store).get(key);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+// A close-pending handle can throw before a transaction exists. Reopen once at
+// that boundary only; an aborted/possibly committed transaction is never replayed.
+async function transaction(stores, mode, use) {
+  for (let attempt = 0; ; attempt++) {
+    const pending = db(), database = await pending;
+    let tx;
+    try { tx = database.transaction(stores, mode); }
+    catch (error) {
+      if (attempt || error.name !== 'InvalidStateError') throw error;
+      if (opening === pending) opening = null;
+      database.close();
+      continue;
+    }
+    // Queue requests in the same continuation as transaction creation (Safari).
+    return use(tx);
+  }
 }
 
-export async function writeValues(store, entries, blobs) {
-  const database = await db();
-  await new Promise((resolve, reject) => {
-    const tx = database.transaction(blobs ? [store, 'blobs'] : store, 'readwrite');
+export function readValue(store, key) {
+  return transaction(store, 'readonly', tx => new Promise((resolve, reject) => {
+    const req = tx.objectStore(store).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+export function writeValues(store, entries, blobs) {
+  return transaction(blobs ? [store, 'blobs'] : store, 'readwrite', tx => new Promise((resolve, reject) => {
     if (blobs) for (const [key,value] of blobs) tx.objectStore('blobs').put(value,key);
     for (const [key, value] of entries) tx.objectStore(store).put(value, key);
     tx.oncomplete = resolve;
     tx.onabort = () => reject(tx.error || new Error('Browser storage could not save these changes.'));
-  });
+  }));
 }
 
 const thumbnailIndex = 'thumbnail-cache-index-v1';
@@ -59,9 +84,8 @@ const thumbnailBudget = 32 * 1024 * 1024;
 // canonical records/blobs, and update the index and evictions atomically.
 async function updateThumbnail(key, record) {
   if (!thumbnailKey.test(key)) throw Error('Invalid thumbnail cache key.');
-  const database = await db();
-  return new Promise((resolve, reject) => {
-    const tx = database.transaction('state', 'readwrite'), state = tx.objectStore('state');
+  return transaction('state', 'readwrite', tx => new Promise((resolve, reject) => {
+    const state = tx.objectStore('state');
     const request = state.get(thumbnailIndex);
     request.onsuccess = () => {
       const index = {...request.result}, now = Date.now();
@@ -82,7 +106,7 @@ async function updateThumbnail(key, record) {
     };
     tx.oncomplete = resolve;
     tx.onabort = () => reject(tx.error || Error('Could not save thumbnail cache.'));
-  });
+  }));
 }
 
 export async function readThumbnail(key) {

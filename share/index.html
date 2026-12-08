@@ -505,16 +505,16 @@
     .preview-note { white-space: pre-wrap; max-height: 180px; overflow: auto; margin-top: 16px; padding: 12px; border-left: 2px solid var(--accent); background: #ffffff03; font-size: 14px; color: var(--muted); }
     #image-viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; background: #111315f5; border: 0; color: var(--ink); overflow: hidden; }
     #image-viewer::backdrop { background: #090b0cf2; }
-    .viewer-toolbar { position: absolute; top: 16px; left: 16px; right: 16px; z-index: 2; display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
-    .viewer-toolbar button, .viewer-toolbar a, #viewer-copy-slot button { border: 1px solid #ffffff30; background: #22272be8; color: #eee; border-radius: 8px; font-size: 14px; padding: 7px 11px; height: 37px; width: auto; }
-    #viewer-close { margin-left: auto; }
+    .viewer-toolbar { position: absolute; top: max(16px, env(safe-area-inset-top)); left: max(16px, env(safe-area-inset-left)); right: calc(max(16px, env(safe-area-inset-right)) + 56px); z-index: 2; display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+    .viewer-toolbar button, .viewer-toolbar a, #viewer-copy-slot button, #viewer-close { border: 1px solid #ffffff30; background: #22272be8; color: #eee; border-radius: 8px; font-size: 14px; padding: 7px 11px; height: 37px; width: auto; }
+    #viewer-close { position: absolute; z-index: 3; top: max(16px, env(safe-area-inset-top)); right: max(16px, env(safe-area-inset-right)); width: 44px; height: 44px; padding: 0; font-size: 24px; touch-action: manipulation; }
     #image-stage { position: absolute; inset: 75px 0 48px; overflow: hidden; touch-action: none; cursor: grab; outline-offset: -4px; }
     #image-stage.panning { cursor: grabbing; }
     #viewer-image { position: absolute; top: 50%; left: 50%; max-width: none; max-height: none; transform-origin: center; user-select: none; pointer-events: none; }
     #viewer-caption { position: absolute; bottom: 12px; left: 20px; right: 20px; font-size: 13px; color: #c1c8cb; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #viewer-scale { font-size: 13px; color: #c1c8cb; min-width: 43px; text-align: center; }
     #viewer-help { margin-left: auto; color: #aeb8bb; font-size: 12px; }
-    @media (max-width: 700px) { body.editor-open { padding-right: 0; } #editor { width: 100vw; } #editor-divider { display: none; } #viewer-help { display: none; } .viewer-toolbar { gap: 5px; top: 10px; left: 10px; right: 10px; } .viewer-toolbar button, .viewer-toolbar a, #viewer-copy-slot button { padding: 7px 9px; } #viewer-scale { display: none; } }
+    @media (max-width: 700px) { body.editor-open { padding-right: 0; } #editor { width: 100vw; } #editor-divider { display: none; } #viewer-help { display: none; } .viewer-toolbar { gap: 5px; top: max(10px, env(safe-area-inset-top)); left: max(10px, env(safe-area-inset-left)); right: calc(max(10px, env(safe-area-inset-right)) + 54px); } #viewer-close { top: max(10px, env(safe-area-inset-top)); right: max(10px, env(safe-area-inset-right)); } .viewer-toolbar button, .viewer-toolbar a, #viewer-copy-slot button { padding: 7px 9px; } #viewer-scale { display: none; } }
     @media (prefers-reduced-motion: reduce) { .collection-toggle svg { transition: none; } }
 
 body.compact-navigation .library-layout { display: block; }
@@ -693,7 +693,7 @@ body.compact-navigation .ambient div { width: 120vw; }
       & :is(.collection-icon,.collection-row.has-children .collection-icon) { color:var(--accent); }
       & svg.collection-icon { stroke-linecap:square; stroke-linejoin:miter; }
       & #image-viewer { background:var(--background); }
-      & .viewer-toolbar :is(button,a) { color:var(--ink); background:var(--card); border-color:var(--line); }
+      & :is(.viewer-toolbar button,.viewer-toolbar a,#viewer-close) { color:var(--ink); background:var(--card); border-color:var(--line); }
       & :is(#viewer-help,#viewer-scale,#viewer-caption) { color:var(--muted); }
       & ::selection { background:var(--accent); color:var(--background); }
     }
@@ -1173,7 +1173,8 @@ body.compact-navigation .ambient div { width: 120vw; }
     </form>
   </dialog>
   <dialog id="image-viewer" aria-label="Image viewer">
-    <div class="viewer-toolbar"><button id="viewer-zoom-out" aria-label="Zoom out">−</button><button id="viewer-zoom-in" aria-label="Zoom in">＋</button><span id="viewer-scale" aria-live="polite">100%</span><button id="viewer-fit">Fit</button><button id="viewer-actual">100%</button><button id="viewer-previous" aria-label="Previous image" hidden>Previous</button><button id="viewer-next" aria-label="Next image" hidden>Next</button><span id="viewer-copy-slot"></span><a id="viewer-original" target="_blank" rel="noopener noreferrer">Open original ↗</a><span id="viewer-help">Scroll to zoom · drag to pan</span><button id="viewer-close" aria-label="Close image viewer">×</button></div>
+    <div class="viewer-toolbar"><button id="viewer-zoom-out" aria-label="Zoom out">−</button><button id="viewer-zoom-in" aria-label="Zoom in">＋</button><span id="viewer-scale" aria-live="polite">100%</span><button id="viewer-fit">Fit</button><button id="viewer-actual">100%</button><button id="viewer-previous" aria-label="Previous image" hidden>Previous</button><button id="viewer-next" aria-label="Next image" hidden>Next</button><span id="viewer-copy-slot"></span><a id="viewer-original" target="_blank" rel="noopener noreferrer">Open original ↗</a><span id="viewer-help">Scroll to zoom · drag to pan</span></div>
+    <button id="viewer-close" type="button" aria-label="Close image viewer">×</button>
     <div id="image-stage" tabindex="0" aria-label="Image. Scroll to zoom, drag or use arrow keys to pan."><img id="viewer-image" alt="" draggable="false"></div>
     <div id="viewer-caption"></div>
   </dialog>

@@ -120,3 +120,35 @@ html[data-readonly-share] #table-wrap th:nth-child(3) { width:20%; }
 /* Inline search filters the normal tree; focused matches use its existing rows. */
 #collection-tree[data-searching="true"] .collection-chip:is([data-search-active="true"],:focus-visible) { background:color-mix(in srgb,var(--accent) 15%,transparent);outline:none;box-shadow:inset 0 0 0 2px var(--accent);border-radius:8px; }
 @media (forced-colors:active) { #collection-tree[data-searching="true"] .collection-chip:focus-visible { outline:2px solid Highlight;outline-offset:-2px; } }
+
+/* Content keeps media against its card edges; controls stay in quiet corners. */
+:root[data-library-style] body[data-view="content"] #cards .card:has(> .card-media),
+body[data-view="content"] #cards .card:has(> .card-media) { padding:0;gap:0;overflow:hidden; }
+body[data-view="content"] #cards .card > .card-media { margin:0;border:0;border-radius:0; }
+body[data-view="content"] #cards .card > h2 { margin:0;padding:9px 12px;font-size:13px;line-height:1.35; }
+body[data-view="content"] #cards .card:has(> .card-media) > :is(.summary,.attached-note,.content-actions) { display:none; }
+body[data-view="content"] #cards .card .card-media > :is(.media-external,.media-copy) { display:grid;place-items:center;top:6px;bottom:auto;width:28px;height:28px;min-height:28px;padding:0;font-size:17px;border-radius:5px; }
+body[data-view="content"] #cards .card .card-media > .media-external { right:6px; }
+body[data-view="content"] #cards .card .card-media > .media-copy { right:39px; }
+body[data-view="content"] #cards .card:not(:has(> .card-media)) > h2 { padding:0 62px 7px 0; }
+body[data-view="content"] .content-actions { position:absolute;right:9px;top:9px;gap:5px;margin:0; }
+body[data-view="content"] .content-actions > :is(.content-copy,.content-open) { display:grid;place-items:center;width:26px;height:26px;min-height:26px;padding:0;border:0;background:transparent;color:var(--muted);font-size:17px; }
+body[data-view="content"] .content-actions > :is(.content-copy,.content-open):hover { color:var(--accent); }
+
+/* The original card remains connected; fixed positioning does not reload video. */
+#cards .card.floating-video { position:fixed;z-index:90;box-sizing:border-box;min-width:0;max-width:none;min-height:0;margin:0;padding:0!important;overflow:visible!important;border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 32px #0006;cursor:default; }
+#cards .card.floating-video > :not(.card-media) { display:none!important; }
+#cards .card.floating-video > .card-media:not(.viewport-player):not(:fullscreen) { width:100%;height:100%;min-height:0;margin:0;padding:32px 0 0;border:0;border-radius:7px;box-sizing:border-box;background:#151515; }
+#cards .card.floating-video .card-media:not(.viewport-player):not(:fullscreen) .inline-video { width:100%;height:100%;min-height:0;aspect-ratio:auto; }
+.player-move,.player-resize { position:absolute;z-index:2;touch-action:none;user-select:none;-webkit-user-select:none; }
+.player-move[hidden],.player-resize[hidden] { display:none!important; }
+#cards .floating-video .player-move { left:0;top:0;width:calc(100% - 112px);height:32px;min-height:32px;padding:0 9px;border:0;border-radius:5px 0 0;background:transparent;color:#eee;font-size:11px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:grab; }
+#cards .floating-video .player-resize { right:0;bottom:0;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:5px 0;background:#151515c9;color:white;font-size:17px;cursor:nwse-resize; }
+#cards .floating-video .card-media:not(.viewport-player):not(:fullscreen) > :is(.player-stop,.player-fullscreen,.media-external) { top:3px;bottom:auto;width:26px;height:26px;min-height:26px;padding:0;font-size:17px; }
+#cards .floating-video .card-media:not(.viewport-player):not(:fullscreen) > .player-stop { left:auto;right:4px; }
+#cards .floating-video .card-media:not(.viewport-player):not(:fullscreen) > .player-fullscreen { right:37px; }
+#cards .floating-video .card-media:not(.viewport-player):not(:fullscreen) > .media-external { right:70px; }
+#cards .floating-video .card-media.viewport-player > :is(.player-move,.player-resize),
+#cards .floating-video .card-media:fullscreen > :is(.player-move,.player-resize) { display:none; }
+#cards .player-adjusting .inline-video { pointer-events:none; }
+@media (prefers-reduced-motion:no-preference) { #cards .floating-video { animation:player-appear 120ms ease-out; } @keyframes player-appear { from {opacity:.65;} to {opacity:1;} } }

@@ -1,3 +1,4 @@
+import {createFloatingPlayer} from './floating-player.js';
 import {readClipboardHTML,clipboardImage,validateClipboardBlocks} from './entry-clipboard.js';
 import {resolveLocalEntryReference,planEntryLink,entryLinkInfo} from './entry-links.js';
 import {createCollectionSearch,collectionSearchRows} from './collection-search.js';
@@ -144,6 +145,8 @@ let preferenceCollection = null;
 let editing = null;
 let activeVideo = null;
 let editorRevision = null;
+let editorBaseline = null;
+let itemMutationInFlight = null;
 let saving = false;
 let autosaveTimer;
 let saveInFlight = null;
@@ -1634,16 +1637,37 @@ async function changeItem(source, patch, {undoing=false} = {}) {
   if (drafts.has(source.id) && !await saveDraft(source)) return false;
   organizing = true;
   const before = Object.fromEntries(Object.keys(patch).map(key => [key, itemData(source)[key] ?? null]));
-  try {
+  const flight = {id: source.id, promise: (async () => {
     const response = await libraryFetch(`/api/items/${source.id}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({revision: itemData(source).revision, ...patch})});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not update this item.');
     annotations[source.id] = result.item;
     replaceSources(sources.map(s => s.id === source.id ? result.source : s));
+    const pending = drafts.get(source.id);
+    if (pending) {
+      // This is our acknowledged mutation, not an external revision. Rebase
+      // unchanged patch fields, retaining anything typed/selected while waiting.
+      for (const key of Object.keys(patch)) {
+        if (key === 'collections' && Array.isArray(pending.collections) && Array.isArray(before.collections)) {
+          const removed = before.collections.filter(name => !pending.collections.includes(name));
+          const added = pending.collections.filter(name => !before.collections.includes(name));
+          pending.collections = [...result.item.collections.filter(name => !removed.includes(name)), ...added.filter(name => !result.item.collections.includes(name))];
+        } else if (JSON.stringify(pending[key] ?? null) === JSON.stringify(before[key])) pending[key] = result.item[key];
+      }
+      pending.revision = result.item.revision;
+      persistDrafts();
+    }
+    if (editing?.id === source.id) { editorRevision = result.item.revision; editorBaseline = editorSnapshot(result.item); }
+    return result;
+  })()};
+  itemMutationInFlight = flight;
+  try {
+    const result = await flight.promise;
+    if (itemMutationInFlight === flight) itemMutationInFlight = null;
     if (editing?.id === source.id && result.item.trashed) await closeEditor();
     else if (editing?.id === source.id) {
       editing = result.source; editorRevision = result.item.revision;
-      renderCollectionChecks(result.item.collections);
+      renderCollectionChecks(drafts.get(source.id)?.collections || result.item.collections);
     }
     updateFilters(); render();
     const message = 'trashed' in patch ? (patch.trashed ? 'Moved to Trash.' : 'Item restored.') :
@@ -1654,7 +1678,7 @@ async function changeItem(source, patch, {undoing=false} = {}) {
     else undoStatus(message,undoAction);
     return true;
   } catch (error) { actionStatus(error.message); return false; }
-  finally { organizing = false; }
+  finally { if (itemMutationInFlight === flight) itemMutationInFlight = null; organizing = false; }
 }
 function trashButton(source, menu) {
   const trashed = itemData(source).trashed;
@@ -2120,6 +2144,7 @@ function showOverview(source) {
 }
 
 function fitVideoCard(card) {
+  if(card.classList.contains('floating-video'))return;
   // An old span can create implicit tracks when the grid narrows. Release it
   // before reading CSSOM, which includes those tracks in gridTemplateColumns.
   card.style.gridColumnEnd = '';
@@ -2140,6 +2165,7 @@ function fitVideoCard(card) {
 function clearPlayer() {
   if (!activeVideo) return;
   activeVideo.layoutObserver.disconnect();
+  activeVideo.floating.dispose();
   activeVideo.exitViewport(false);
   activeVideo.media.replaceChildren();
   activeVideo.card.style.gridColumnEnd = '';
@@ -2180,6 +2206,9 @@ function playVideo(source, media, card) {
   stop.setAttribute('aria-label', `Stop ${source.title}`);
   stop.title = 'Stop video'; stop.addEventListener('click', stopVideo);
   const fullscreen = element('button', 'player-fullscreen', '⛶');
+  const handle=element('button','player-move',source.title||'Video');handle.type='button';handle.hidden=true;handle.title='Move video';handle.setAttribute('aria-label','Move video (arrow keys also work)');
+  const resize=element('button','player-resize','◢');resize.type='button';resize.hidden=true;resize.title='Resize video';resize.setAttribute('aria-label','Resize video (arrow keys also work)');
+  const floating=createFloatingPlayer({card,handle,resize});
   let placeholder, previousScroll;
   function updateFullscreen() {
     const expanded = !!placeholder || document.fullscreenElement === media;
@@ -2227,16 +2256,16 @@ function playVideo(source, media, card) {
     if (activeVideo?.media === media && !placeholder) enterViewport();
   });
   media.classList.add('playing');
-  media.replaceChildren(frame, externalButton(source, 'media-external'), stop, fullscreen);
+  media.replaceChildren(frame, externalButton(source, 'media-external'), stop, handle, resize, fullscreen);
   const sizePlayer = () => fitVideoCard(card);
   const layoutObserver = new ResizeObserver(sizePlayer);
   layoutObserver.observe(cards);
   const previousTop = media.getBoundingClientRect().top;
-  activeVideo = { id: source.id, media, card, exitViewport, updateFullscreen, sizePlayer, layoutObserver };
+  activeVideo = { id: source.id, media, card, floating, exitViewport, updateFullscreen, sizePlayer, layoutObserver };
   // Keep the playing card connected during catalog refreshes and note saves.
   render();
   requestAnimationFrame(() => {
-    if (activeVideo?.media === media && !placeholder) window.scrollBy(0, media.getBoundingClientRect().top - previousTop);
+    if (activeVideo?.media === media && !placeholder && !floating.floating) window.scrollBy(0, media.getBoundingClientRect().top - previousTop);
   });
 }
 
@@ -2302,6 +2331,8 @@ function refreshCardControls(card,source,projected){
     if(meta&&!meta.querySelector('.external-link'))meta.append(externalButton({...source,title:projected.title}));
   }
   const sourceLabel=meta?.querySelector('.source-label');if(sourceLabel)sourceLabel.textContent=video?'YouTube':webLink(source.url)?.hostname.replace(/^www\./,'')||(liveImages.length?'Image':'Note');
+  const actions=card.querySelector(':scope > .content-actions'),actionKey=JSON.stringify([source.url,liveImages.length,projected.title,projected.body]);
+  if(actions&&card._contentActionsKey!==actionKey){actions.replaceWith(contentActions(source));card._contentActionsKey=actionKey;}
 }
 
 function cardNotes(source,projected){
@@ -2338,10 +2369,6 @@ function updateCardText(card, source) {
     }
     if (anchor.nextSibling !== notes) anchor.after(notes);
   } else notes?.remove();
-  for (const button of card.querySelectorAll('.content-copy')) {
-    button.disabled = !contentCopyValue(source, button.dataset.copy);
-    button.setAttribute('aria-label', `${button.title} for ${label}`);
-  }
   const drag = card.querySelector('.drag-handle');
   if (drag) drag.setAttribute('aria-label', `Drag ${projected.title}`);
   const actions = card.querySelector('.card-actions-menu > summary');
@@ -2350,8 +2377,8 @@ function updateCardText(card, source) {
   if (play) { const start = videoStart(source.url); play.setAttribute('aria-label', `Play ${label}${start ? ' from ' + timeLabel(start) : ''}`); }
   const image = card.querySelector('.photo');
   if (image) image.alt = youtubeVideoId(source.url) ? `YouTube video: ${label}` : source.images?.[0]?.title || label;
-  for(const copy of card.querySelectorAll('.context-copy'))copy.setAttribute('aria-label', `Copy ${copy.classList.contains('media-copy')&&activeEntryImages(source).length&&!youtubeVideoId(source.url)?'image':copyKind(source)} for ${label}`);
-  if (youtubeVideoId(source.url) || !source.images?.length) for (const link of card.querySelectorAll('.external-link')) link.setAttribute('aria-label', `Open original: ${label}`);
+  for(const copy of card.querySelectorAll('.context-copy'))copy.setAttribute('aria-label', `Copy ${copy.classList.contains('content-copy')?'text':copy.classList.contains('media-copy')&&activeEntryImages(source).length&&!youtubeVideoId(source.url)?'image':copyKind(source)} for ${label}`);
+  if (youtubeVideoId(source.url) || !source.images?.length) for (const link of card.querySelectorAll('a.external-link')) link.setAttribute('aria-label', `Open original: ${label}`);
 }
 
 function updateDraftPreview(source) {
@@ -2407,7 +2434,14 @@ function refreshCardImages(card, source) {
     media.append(renderEntryGallery(source, {images, frame:media, onOpen:index=>openImageViewer({...source, images},index), setImage:(image,path)=>setSavedImage(image,path)}));
   }
   const copySource = {...source, images};
-  media.append(externalButton(video ? source : images[0], 'media-external'), contextCopyButton(copySource, 'media-copy'));
+  // The entry's web target is distinct from its saved thumbnail/image file.
+  const target = webLink(source.url) ? source : webLink(images[0]?.url) ? {...images[0], title:source.title} : null;
+  const open = target ? externalButton(target, 'media-external') : element('button', 'external-link media-external', '⛶');
+  if (!target) {
+    open.type = 'button'; open.title = 'Open image viewer'; open.setAttribute('aria-label', `Open image viewer: ${source.title}`);
+    open.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openImageViewer({...source, images}); });
+  }
+  media.append(open, contextCopyButton(copySource, 'media-copy'));
   card.insertBefore(media, card.firstChild);
 }
 function refreshRowImages(row, source) {
@@ -2423,25 +2457,11 @@ function refreshRowImages(row, source) {
   button.append(image); button.addEventListener('click', () => openEditor(source)); cell.insertBefore(button,cell.firstChild);
 }
 
-function contentCopyValue(source, part) {
-  const latest = sources.find(item => item.id === source.id) || source;
-  const projected = entryProjection(latest);
-  return part === 'title' ? projected.title : part === 'body' ? projected.body : webLink(latest.url)?.href || '';
-}
 function contentActions(source) {
-  const actions = element('div', 'content-actions');
-  if (!youtubeVideoId(source.url)) { actions.hidden = true; return actions; }
-  for (const [part, label] of [['body', '⧉'], ['link', '↗']]) {
-    const button = element('button', 'content-copy', label); button.type = 'button'; button.dataset.copy = part;
-    button.title = `Copy ${part === 'body' ? 'full entry' : part}`;
-    button.setAttribute('aria-label', `${button.title} for ${entryProjection(source).title}`);
-    button.disabled = !contentCopyValue(source, part);
-    button.addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(contentCopyValue(source, part)); successStatus(part === 'body' ? 'Text copied.' : 'Link copied.'); }
-      catch { actionStatus('Could not copy. Check clipboard access and try again.'); }
-    });
-    actions.append(button);
-  }
+  const actions=element('div','content-actions');
+  if(youtubeVideoId(source.url)||activeEntryImages(source).length){actions.hidden=true;return actions;}
+  actions.append(contextCopyButton({...source,title:entryProjection(source).title,url:null,urls:[],fullText:entryProjection(source).body,images:[]},'content-copy'));
+  if(webLink(source.url))actions.append(externalButton(source,'content-open'));
   return actions;
 }
 
@@ -2699,6 +2719,7 @@ function reconcileItemNodes(container, visible, table = false, browseKey = null)
     return node;
   });
   const retained = new Set(next);
+  if(container===cards&&activeVideo)retained.add(activeVideo.card);
   for (const node of [...container.children]) if (!retained.has(node)) {
     cardLayoutObserver.unobserve(node);
     for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
@@ -2752,7 +2773,11 @@ function render() {
     const text = [source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description, source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text), item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || []].join(' ').toLowerCase();
     return matchesArchive(source) && (!$('#core-only').checked || item.core) && (!activeCategory || item.category === activeCategory) && (!collection || itemCollections(source).some(name => inCollection(name, collection))) && (!searchedEntryId || source.id === searchedEntryId) && words.every(word => text.includes(word));
   }).sort(compareSources);
-  if (activeVideo && (view === 'table' || !visible.some(source => source.id === activeVideo.id))) clearPlayer();
+  if(activeVideo){
+    const current=sources.find(source=>source.id===activeVideo.id);
+    if(!current||itemData(current).trashed||current.url!==activeVideo.card._mediaUrl)clearPlayer();
+    else activeVideo.floating.setFloating(view==='table'||!visible.some(source=>source.id===activeVideo.id));
+  }
   const total = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection)))).length;
   count.textContent = `${visible.length}${visible.length !== total ? ` of ${total}` : ''} ${archiveFilter === 'archived' ? 'archived ' : archiveFilter === 'trash' ? 'deleted ' : ''}${total === 1 ? 'item' : 'items'}`;
   renderCollectionTrash();
@@ -2772,7 +2797,7 @@ function render() {
     const reset = element('button', 'secondary-action', 'Clear search and filters');
     reset.addEventListener('click', () => { search.value = ''; resetBrowseFilters(); }); empty.append(reset);
   }
-  cards.hidden = view === 'table';
+  cards.hidden = view === 'table' && !activeVideo;
   $('#table-wrap').hidden = view !== 'table';
   $('#cards-view').setAttribute('aria-pressed', String(view === 'cards'));
   $('#table-view').setAttribute('aria-pressed', String(view === 'table'));
@@ -2789,7 +2814,12 @@ const imageStage = $('#image-stage');
 const viewerImage = $('#viewer-image');
 let viewerSource = null, viewerIndex = 0, imageScale = 1, imageOffset = {x: 0, y: 0}, imageFits = true;
 const imagePointers = new Map();
-let imageGesture = null;
+let imageGesture = null, imageBackdropTap = null;
+function outsideViewerImage(event) {
+  if (viewerImage.hidden || !viewerImage.naturalWidth) return true;
+  const bounds = viewerImage.getBoundingClientRect();
+  return event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom;
+}
 function imageFitScale() {
   if (!viewerImage.naturalWidth) return 1;
   return Math.min(1, Math.max(1, imageStage.clientWidth - 36) / viewerImage.naturalWidth, Math.max(1, imageStage.clientHeight - 36) / viewerImage.naturalHeight);
@@ -2819,7 +2849,7 @@ let viewerImageRequest = 0;
 async function showViewerImage(index) {
   const request = ++viewerImageRequest, source = viewerSource;
   if (!source) return;
-  viewerIndex = index; imagePointers.clear(); imageGesture = null; imageStage.classList.remove('panning');
+  viewerIndex = index; imagePointers.clear(); imageGesture = imageBackdropTap = null; imageStage.classList.remove('panning');
   const attachment = viewerSource.images[index];
   viewerImage.onload = null; viewerImage.onerror = null; viewerImage.removeAttribute('src');
   viewerImage.hidden = true; viewerImage.alt = viewerSource.title;
@@ -2851,7 +2881,12 @@ function openImageViewer(source, index = 0) {
   showViewerImage(index); imageStage.focus({preventScroll: true});
 }
 $('#viewer-close').addEventListener('click', () => imageDialog.close());
-imageDialog.addEventListener('close', () => { imagePointers.clear(); imageGesture = null; viewerSource = null; viewerImage.onload = null; viewerImage.removeAttribute('src'); imageStage.classList.remove('panning'); });
+imageDialog.addEventListener('click', event => { if (event.target === imageDialog) { event.stopPropagation(); imageDialog.close(); } });
+imageDialog.addEventListener('close', () => {
+  for (const id of imagePointers.keys()) if (imageStage.hasPointerCapture(id)) imageStage.releasePointerCapture(id);
+  imagePointers.clear(); imageGesture = imageBackdropTap = null; viewerSource = null; viewerImageRequest++;
+  viewerImage.onload = viewerImage.onerror = null; viewerImage.removeAttribute('src'); imageStage.classList.remove('panning');
+});
 $('#viewer-zoom-in').addEventListener('click', () => zoomViewerImage(imageScale * 1.35));
 $('#viewer-zoom-out').addEventListener('click', () => zoomViewerImage(imageScale / 1.35));
 $('#viewer-fit').addEventListener('click', fitViewerImage);
@@ -2867,10 +2902,13 @@ function startImageGesture() {
   else imageGesture = null;
 }
 imageStage.addEventListener('pointerdown', event => {
-  if (event.button !== 0 || !viewerImage.naturalWidth) return;
+  if (event.button !== 0) return;
+  imageBackdropTap = !imagePointers.size && outsideViewerImage(event) ? {id:event.pointerId, x:event.clientX, y:event.clientY} : null;
+  if (!viewerImage.naturalWidth) return;
   imagePointers.set(event.pointerId, {x: event.clientX, y: event.clientY}); imageStage.setPointerCapture(event.pointerId); imageStage.classList.add('panning'); startImageGesture(); event.preventDefault();
 });
 imageStage.addEventListener('pointermove', event => {
+  if (imageBackdropTap && Math.hypot(event.clientX - imageBackdropTap.x, event.clientY - imageBackdropTap.y) > 8) imageBackdropTap = null;
   if (!imagePointers.has(event.pointerId) || !imageGesture) return;
   imagePointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
   const points = [...imagePointers.values()];
@@ -2884,9 +2922,13 @@ imageStage.addEventListener('pointermove', event => {
   imageFits = false; drawViewerImage();
 });
 function finishImagePointer(event) {
+  const dismiss = event.type === 'pointerup' && imageBackdropTap?.id === event.pointerId
+    && Math.hypot(event.clientX - imageBackdropTap.x, event.clientY - imageBackdropTap.y) <= 8 && outsideViewerImage(event);
+  imageBackdropTap = null;
   imagePointers.delete(event.pointerId);
   if (imageStage.hasPointerCapture(event.pointerId)) imageStage.releasePointerCapture(event.pointerId);
   if (!imagePointers.size) imageStage.classList.remove('panning'); startImageGesture();
+  if (dismiss) { event.preventDefault(); event.stopPropagation(); imageDialog.close(); }
 }
 imageStage.addEventListener('pointerup', finishImagePointer); imageStage.addEventListener('pointercancel', finishImagePointer);
 imageStage.addEventListener('keydown', event => {
@@ -2904,7 +2946,10 @@ imageStage.addEventListener('keydown', event => {
   event.preventDefault();
 });
 const viewerLayoutObserver = new ResizeObserver(() => { if (imageDialog.open && viewerImage.naturalWidth) { if (imageFits) fitViewerImage(); else drawViewerImage(); } }); viewerLayoutObserver.observe(imageStage);
-const viewerToolbarObserver = new ResizeObserver(() => { imageStage.style.top = $('#image-viewer .viewer-toolbar').offsetHeight + 32 + 'px'; }); viewerToolbarObserver.observe($('#image-viewer .viewer-toolbar'));
+const viewerToolbarObserver = new ResizeObserver(() => {
+  const toolbar = $('#image-viewer .viewer-toolbar');
+  imageStage.style.top = toolbar.offsetTop + Math.max(toolbar.offsetHeight, 44) + 16 + 'px';
+}); viewerToolbarObserver.observe($('#image-viewer .viewer-toolbar'));
 
 const richEntry = createEntryImageEditor({container:$('#entry-rich'), input:fields.body,
   readOnly:()=>globalThis.inntakeViewerCapabilities?.readOnly === true,
@@ -2938,10 +2983,15 @@ const richEntry = createEntryImageEditor({container:$('#entry-rich'), input:fiel
 $('#entry-add-image').addEventListener('click',()=>$('#entry-image-file').click());
 $('#entry-image-file').addEventListener('change',event=>{richEntry.addFiles([...event.target.files||[]]);event.target.value='';});
 
+function editorSnapshot(data) {
+  return {body: data.body ?? '', category: data.category ?? '', collections: [...(data.collections || (data.collection ? [data.collection] : []))],
+    core: Boolean(data.core), impact: data.impact ?? null, trashed: Boolean(data.trashed)};
+}
+
 async function openEditor(source) {
   source = sources.find(item => item.id === source.id) || source;
   const transition = ++editorTransition;
-  if (editing && editing.id !== source.id) { await richEntry.flush(); if (!await saveDraft(editing)) return false; }
+  if (editing && editing.id !== source.id && !await prepareEditorNavigation(editing)) return false;
   if (transition !== editorTransition) return false;
   if (editing?.id !== source.id) { editor.scrollTop = 0; $('#entry-media').replaceChildren(); $('#entry-media').hidden = true; $('#entry-context').open = false; $('#edit-collection-picker').open = false; }
   editing = source;
@@ -2950,6 +3000,7 @@ async function openEditor(source) {
   const data = drafts.get(source.id) || itemData(source);
   if (data.body === undefined) data.body = (source.fullText || '') + (data.notes ? '\n\n## Recovered unsaved notes\n' + data.notes : '');
   editorRevision = data.revision;
+  editorBaseline = data.revision === itemData(source).revision ? editorSnapshot(itemData(source)) : null;
   for (const [key, input] of Object.entries(fields)) {
     if (key === 'collections') { if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) renderCollectionChecks(data.collections || itemCollections(source)); }
     else if (key === 'core') input.checked = Boolean(data[key]);
@@ -2971,6 +3022,14 @@ function refreshCleanEditor(source) {
   const latest = itemData(source);
   if (latest.revision === editorRevision) return;
   if (drafts.has(source.id)) {
+    if (editorBaseline && JSON.stringify(editorSnapshot(latest)) === JSON.stringify(editorSnapshot(editorBaseline))) {
+      drafts.get(source.id).revision = latest.revision;
+      editorRevision = latest.revision;
+      editorBaseline = editorSnapshot(latest);
+      persistDrafts();
+      editorSaveState('Waiting to save…');
+      return;
+    }
     editorSaveState('Entry changed elsewhere. Copy any draft, then load the latest entry to merge changes.', true);
     return;
   }
@@ -2984,6 +3043,7 @@ function refreshCleanEditor(source) {
   if (selected) input.setSelectionRange(globalThis.inntakeEntryText.mapSelection(before, input.value, selected[0]), globalThis.inntakeEntryText.mapSelection(before, input.value, selected[1]), selected[2]);
   input.scrollTop = scrollTop; input.scrollLeft = scrollLeft;
   editorRevision = latest.revision;
+  editorBaseline = editorSnapshot(latest);
   richEntry.refresh(source);
   editorSaveState('Autosave on');
 }
@@ -3010,6 +3070,11 @@ function captureDraft() {
 async function saveDraft(source) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return true;
   clearTimeout(autosaveTimer);
+  while (itemMutationInFlight?.id === source.id) {
+    const flight = itemMutationInFlight;
+    try { await flight.promise; } catch { return false; }
+    if (itemMutationInFlight === flight) itemMutationInFlight = null;
+  }
   while (saveInFlight) {
     if (!await saveInFlight) return false;
   }
@@ -3027,7 +3092,7 @@ async function saveDraft(source) {
       if (result.source) replaceSources(sources.map(value => value.id === source.id ? result.source : value));
       if (drafts.get(source.id) === draft) drafts.delete(source.id);
       else drafts.get(source.id).revision = result.item.revision;
-      if (editing?.id === source.id) editorRevision = result.item.revision;
+      if (editing?.id === source.id) { editorRevision = result.item.revision; editorBaseline = editorSnapshot(result.item); }
       persistDrafts();
       if (editing?.id === source.id) editorSaveState(drafts.has(source.id) ? 'Waiting to save…' : 'Saved');
       actionStatus(result.warning || '');
@@ -3051,15 +3116,28 @@ async function saveDraft(source) {
   return drafts.has(source.id) ? saveDraft(source) : true;
 }
 
+async function prepareEditorNavigation(source) {
+  await richEntry.flush();
+  if (await saveDraft(source)) return true;
+  // Image paths enter the Markdown only after their upload/staging has committed.
+  // Keep the unresolved text/metadata draft durably before allowing navigation.
+  if (drafts.has(source.id) && persistDrafts()) {
+    actionStatus('Unsaved draft kept on this device. Reopen this entry to review it.');
+    return true;
+  }
+  editorSaveState('Could not save or back up this draft. Keep this entry open or copy the draft before leaving.', true);
+  return false;
+}
+
 async function closeEditor() {
   const transition = ++editorTransition;
-  await richEntry.flush();
-  if (editing && !await saveDraft(editing)) return false;
+  if (editing && !await prepareEditorNavigation(editing)) return false;
   if (transition !== editorTransition) return false;
   editor.hidden = true;
   document.body.classList.remove('editor-open');
   syncWorkspaceLayout();
   editing = null;
+  editorBaseline = null;
   richEntry.reset();
   render();
   $('#entry-media').replaceChildren();
@@ -3610,10 +3688,10 @@ $('#table-view').addEventListener('click', () => { view = 'table'; saveViewPrefe
 $('#content-view').addEventListener('click', () => { view = 'content'; saveViewPreference(); render(); });
 $('#card-size').addEventListener('change', () => { cardSize = $('#card-size').value; saveViewPreference(); render(); });
 function persistDrafts() {
-  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
-  if (!libraryId) return;
-  try { localStorage.setItem(`personal-library-drafts-${libraryId}`, JSON.stringify([...drafts])); }
-  catch { actionStatus('Draft backup is unavailable in this browser. Keep this tab open or use Copy draft.'); }
+  if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return true;
+  if (!libraryId) return false;
+  try { localStorage.setItem(`personal-library-drafts-${libraryId}`, JSON.stringify([...drafts])); return true; }
+  catch { actionStatus('Draft backup is unavailable in this browser. Keep this tab open or use Copy draft.'); return false; }
 }
 
 const captureDialog = $('#capture-dialog');
