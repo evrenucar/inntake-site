@@ -642,15 +642,22 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       if (!cachedBlobs.has(id)) cachedBlobs.set(id, await store.readValue('blobs', id) || null);
       return cachedBlobs.get(id);
     };
+    // Keep the staged snapshot across pages. Every returned manifest is still
+    // validated, but cache discovery/checkpoint work runs once per path+hash,
+    // rather than rescanning all cached/missing files after every 25 blobs.
+    let stagedPaths = new Map(), stagedFiles = new Map();
     const hydrateRemote = async pullPayload => {
-      const blobShas = pullPayload.blobShas || {};
-      const files = new Map();
       const paths = new Map();
-      for (const [path, blobSha] of Object.entries(blobShas)) {
+      for (const [path, blobSha] of Object.entries(pullPayload.blobShas || {})) {
         if (!dataPath(path)) throw new Error('This branch contains files outside the Inntake library.');
         sha(blobSha);
         paths.set(path, blobSha);
       }
+      for (const path of stagedFiles.keys()) {
+        if (!paths.has(path) || paths.get(path) !== stagedPaths.get(path)) stagedFiles.delete(path);
+      }
+      const previousPaths = stagedPaths;
+      stagedPaths = paths;
       for (const rec of pullPayload.files || []) {
         if (!dataPath(rec.path)) throw new Error('This branch contains files outside the Inntake library.');
         let bytes;
@@ -663,18 +670,17 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
         if (paths.has(rec.path) && paths.get(rec.path) !== gitSha) throw new Error('Git blob verification failed for ' + rec.path);
         if (!(direct && rec.persisted === true)) await store.writeValues('blobs', [[gitSha, bytes]]);
         cachedBlobs.set(gitSha, bytes);
-        files.set(rec.path, bytes);
+        stagedFiles.set(rec.path, bytes);
         paths.set(rec.path, gitSha);
       }
-      let missing = false;
       for (const [path, blobSha] of paths) {
-        if (files.has(path)) continue;
+        if (stagedFiles.has(path)) continue;
+        if (previousPaths.get(path) === blobSha && !cachedBlobs.get(blobSha)) continue;
         const cachedBytes = await readBlob(blobSha);
-        if (!cachedBytes) missing = true;
-        else files.set(path, cachedBytes);
+        if (cachedBytes) stagedFiles.set(path, cachedBytes);
         await checkpoint();
       }
-      return missing ? null : {files, paths};
+      return stagedFiles.size === paths.size ? {files: stagedFiles, paths} : null;
     };
 
     let hydrated = await hydrateRemote(pulled);
@@ -683,9 +689,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       if (!pulled.partial && fullRetry) throw new Error('Could not read all library files from sync service.');
       if (!pulled.partial) fullRetry = true;
       const knownBlobs = Object.create(null);
-      for (const [path, id] of Object.entries(pulled.blobShas || {})) {
-        if (await readBlob(id)) knownBlobs[path] = id;
-      }
+      for (const path of stagedFiles.keys()) knownBlobs[path] = stagedPaths.get(path);
       if (++rounds > Object.keys(pulled.blobShas || {}).length + 3) throw new Error('Could not finish downloading this library. Try again.');
       report?.('Reading private library · ' + Object.keys(knownBlobs).length + '/' + Object.keys(pulled.blobShas || {}).length);
       const next = await client.pullArchive({knownBlobs, limit: 25});

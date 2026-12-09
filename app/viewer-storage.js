@@ -897,6 +897,9 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
         const device = await deviceQueue.snapshot();
         const data = load(storage);
         const result = catalog(data, device.jobs);
+        // A successfully decoded snapshot distinguishes an intentional local
+        // empty library from a browser with no saved catalog at all.
+        result.deviceSnapshotPresent = storage.getItem(libraryKey) !== null;
         deviceQueue.resume();
         youtubeQueue.enqueue(data.items.filter(item => !item.trashed && isYouTubePlaceholder(item)));
         genericQueue.enqueue(data.items);

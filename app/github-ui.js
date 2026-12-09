@@ -197,6 +197,10 @@ async function manualSync() {
 if (mounted !== null) { repo.value = mounted; repo.readOnly = true; }
 restoreConnection().catch(() => { issue = 'auth'; renderSyncState(); report('Reconnect to GitHub to sync this library.'); });
 run.addEventListener('click', manualSync);
+window.addEventListener('inntake-sync-retry', () => {
+  if (serviceModeActive && serviceController) serviceController.manualSync();
+  else manualSync();
+});
 window.addEventListener('inntake-local-edit', () => { dirty = true; renderSyncState(); scheduler.schedule(1200); });
 window.addEventListener('inntake-other-tab-synced', async () => {
   dirty = !!(await readValue('state', 'syncDirty'));

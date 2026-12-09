@@ -112,6 +112,7 @@ const empty = $('#empty');
 const editor = $('#editor');
 const fields = Object.fromEntries(['category', 'collections', 'body', 'core', 'impact'].map(key => [key, $(`#edit-${key}`)]));
 let sources = [];
+let catalogAvailable = false, catalogError = false, deviceSnapshotPresent = false, finishingRestore = false;
 // Keep references held by card actions current when the catalog returns new objects.
 function replaceSources(next) {
   const previous = new Map(sources.map(source => [source.id, source]));
@@ -2310,8 +2311,18 @@ function contextCopyButton(source, className = '') {
   return button;
 }
 
+// Cache only the scalar inputs consumed by projectEntry. Catalog reconciliation
+// deliberately keeps source object identities, and draft records can be mutated.
+const entryProjectionCache = new WeakMap();
 function entryProjection(source) {
-  return globalThis.inntakeEntryText.projectEntry(source, itemData(source), drafts.get(source.id));
+  const saved = itemData(source), draft = drafts.get(source.id), cached = entryProjectionCache.get(source);
+  if (cached && cached.title === source.title && cached.url === source.url && cached.fullText === source.fullText
+      && cached.savedBody === saved.body && cached.savedRevision === saved.revision
+      && cached.hasDraft === Boolean(draft) && cached.draftBody === draft?.body && cached.draftRevision === draft?.revision) return cached.value;
+  const value = globalThis.inntakeEntryText.projectEntry(source, saved, draft);
+  entryProjectionCache.set(source, {title:source.title, url:source.url, fullText:source.fullText,
+    savedBody:saved.body, savedRevision:saved.revision, hasDraft:Boolean(draft), draftBody:draft?.body, draftRevision:draft?.revision, value});
+  return value;
 }
 
 function entryTableNotes(source) {
@@ -2713,9 +2724,16 @@ function reconcileItemNodes(container, visible, table = false, browseKey = null)
       node = table ? renderRow(source) : renderCard(source);
     }
     if (node === activeVideo?.card && node._renderKey !== key) refreshPlayingCard(node, source);
+    // The structural key excludes writing and metadata titles. Patch those only
+    // when their projection/labels change; keep focused controls and media in place.
+    const projected = entryProjection(source);
+    const textKey = JSON.stringify([source.userNotes, source.images?.map(image => image.title), source.linkPreview?.title]);
+    if (node._textProjection !== projected || node._textKey !== textKey || node._renderKey !== key) {
+      if (table) updateRowText(node, source); else updateCardText(node, source);
+      node._textProjection = projected; node._textKey = textKey;
+    }
     node._renderKey = key;
     node._mediaUrl = source.url;
-    if (table) updateRowText(node, source); else updateCardText(node, source);
     return node;
   });
   const retained = new Set(next);
@@ -2762,32 +2780,64 @@ function render() {
   if (libraryId && archiveFilter !== 'trash') {
     try { localStorage.setItem(`personal-library-collection-${libraryId}`, collection); } catch {}
   }
+  // Category badges and the total use the same archive/collection scope. Build it
+  // once instead of rescanning every source for every badge and again for results.
+  const scoped = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection))));
+  const categoryCounts = new Map();
+  for (const source of scoped) {
+    const category = itemData(source).category;
+    categoryCounts.set(category, (categoryCounts.get(category) || 0) + 1);
+  }
   for (const button of $('#categories').querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(button.dataset.category === activeCategory));
-    button.querySelector('.category-count').textContent = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection))) && (!button.dataset.category || itemData(source).category === button.dataset.category)).length;
+    button.querySelector('.category-count').textContent = button.dataset.category ? categoryCounts.get(button.dataset.category) || 0 : scoped.length;
   }
   const filterCount = Number(Boolean(activeCategory)) + Number($('#core-only').checked) + Number(archiveFilter !== 'active');
   $('#filter-summary').textContent = 'Filters' + (filterCount ? ` · ${filterCount}` : '');
-  const visible = sources.filter(source => {
+  const coreOnly = $('#core-only').checked;
+  const visible = scoped.filter(source => {
     const item = itemData(source);
+    if (coreOnly && !item.core || activeCategory && item.category !== activeCategory || searchedEntryId && source.id !== searchedEntryId) return false;
+    if (!words.length) return true;
     const text = [source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description, source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text), item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || []].join(' ').toLowerCase();
-    return matchesArchive(source) && (!$('#core-only').checked || item.core) && (!activeCategory || item.category === activeCategory) && (!collection || itemCollections(source).some(name => inCollection(name, collection))) && (!searchedEntryId || source.id === searchedEntryId) && words.every(word => text.includes(word));
+    return words.every(word => text.includes(word));
   }).sort(compareSources);
   if(activeVideo){
     const current=sources.find(source=>source.id===activeVideo.id);
     if(!current||itemData(current).trashed||current.url!==activeVideo.card._mediaUrl)clearPlayer();
     else activeVideo.floating.setFloating(view==='table'||!visible.some(source=>source.id===activeVideo.id));
   }
-  const total = sources.filter(source => matchesArchive(source) && (!collection || itemCollections(source).some(name => inCollection(name, collection)))).length;
+  const total = scoped.length;
   count.textContent = `${visible.length}${visible.length !== total ? ` of ${total}` : ''} ${archiveFilter === 'archived' ? 'archived ' : archiveFilter === 'trash' ? 'deleted ' : ''}${total === 1 ? 'item' : 'items'}`;
   renderCollectionTrash();
   if (archiveFilter === 'trash' && deletedCollections.length) count.textContent += ` · ${deletedCollections.length} ${deletedCollections.length === 1 ? 'collection' : 'collections'}`;
   empty.hidden = visible.length > 0 || archiveFilter === 'trash' && deletedCollections.length > 0;
   const emptyCollection = collection && !sources.some(s => itemCollections(s).some(name => inCollection(name, collection)));
-  empty.replaceChildren(
-    element('h2', '', archiveFilter === 'trash' && !total ? 'Trash is empty.' : emptyCollection ? 'This collection is ready.' : sources.length ? 'Nothing here matches yet.' : 'A little room for your next big idea.')
-  );
-  if (archiveFilter !== 'trash') {
+  const deviceEmpty = browserLocalViewer && !readOnlyViewer && !sources.length && archiveFilter !== 'trash' && !collection;
+  const restoring = finishingRestore || ['syncing', 'checking'].includes(visibleSyncState);
+  const needsRestore = deviceEmpty && (catalogError || !catalogAvailable || restoring || !deviceSnapshotPresent && ['waiting', 'offline', 'pending', 'paused', 'auth', 'conflict'].includes(visibleSyncState));
+  const restoreTitle = catalogError ? 'Could not read this device library.' : !catalogAvailable ? 'Opening this device library…'
+    : finishingRestore ? 'Finishing restore…' : restoring ? 'Restoring your library…' : visibleSyncState === 'offline' ? 'Offline · library not downloaded yet.'
+    : visibleSyncState === 'auth' ? 'Reconnect to restore your library.' : 'Library restore is waiting.';
+  empty.replaceChildren(element('h2', '', needsRestore ? restoreTitle
+    : archiveFilter === 'trash' && !total ? 'Trash is empty.' : emptyCollection ? 'This collection is ready.' : sources.length ? 'Nothing here matches yet.' : 'A little room for your next big idea.'));
+  if (needsRestore) {
+    const hint = element('p', '', catalogError ? 'Try reading local storage again. Your saved library and drafts have not been replaced.' : !catalogAvailable ? 'Reading local storage…'
+      : restoring ? restoreProgressText() : 'No library is saved in this browser yet. Retry sync or restore a backup in Settings.');
+    if (restoring) hint.dataset.restoreProgress = '';
+    empty.append(hint);
+    if (catalogError) {
+      const retryRead = element('button', 'secondary-action', 'Retry reading library');
+      retryRead.addEventListener('click', () => loadCatalog(true)); empty.append(retryRead);
+    } else if (catalogAvailable && !restoring) {
+      if (['waiting', 'pending', 'paused'].includes(visibleSyncState)) {
+        const retry = element('button', 'secondary-action', 'Retry sync');
+        retry.addEventListener('click', () => window.dispatchEvent(new Event('inntake-sync-retry'))); empty.append(retry);
+      }
+      const settings = element('button', 'secondary-action', 'Open sync settings');
+      settings.addEventListener('click', () => $('#settings-open').click()); empty.append(settings);
+    }
+  } else if (archiveFilter !== 'trash') {
     let hint = browserLocalViewer ? 'Paste text, a link or images here, or type above and choose Add.' : 'Drop a note, link, or photo in Intake. Your saved ideas and references will appear here automatically.';
     if (sources.length) hint = 'Try another search or change the filters.';
     if (emptyCollection) hint = browserLocalViewer ? 'Paste here or choose Add to save in this collection.' : 'Drag cards here, use Move in a card’s menu, or save something here with Intake.';
@@ -4154,19 +4204,34 @@ document.addEventListener('keydown',event=>{if(event.defaultPrevented||event.isC
 const requestedReference = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
 let requestedItem = requestedReference ? resolveEntryReference(requestedReference) || requestedReference : null;
 let visibleSyncState = '', visibleSyncProgress = null;
+function restoreProgressText() {
+  if (finishingRestore) return 'Opening the downloaded library…';
+  const progress = visibleSyncProgress;
+  return (progress ? `${progress.completed} of ${progress.total} files downloaded. ` : 'Checking for your saved library. ') + 'Files include notes, images and attachments. Items appear after the complete download is verified. You can keep capturing.';
+}
 function showSyncState(state) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
+  const previousState = visibleSyncState;
+  if (state === 'synced' && ['syncing', 'checking'].includes(previousState) && !sources.length) finishingRestore = true;
+  if (state !== 'synced') finishingRestore = false;
   visibleSyncState = state;
   if (!['syncing', 'checking'].includes(state)) visibleSyncProgress = null;
   const indicator = $('#sync-indicator');
   const labels = {local:'On device', pending:'Pending sync', syncing:'Syncing…', synced:'Synced', offline:'Offline · on device',
     waiting:'Will retry', conflict:'Review sync', auth:'Reconnect GitHub', paused:'Sync paused', checking:'Checking sync…'};
   const label = state === 'syncing' && visibleSyncProgress
-    ? `${visibleSyncProgress.phase === 'uploading' ? 'Saving' : 'Syncing'} ${visibleSyncProgress.completed}/${visibleSyncProgress.total}`
+    ? `${visibleSyncProgress.phase === 'uploading' ? 'Saving' : !sources.length ? 'Restoring' : 'Syncing'} ${visibleSyncProgress.completed}/${visibleSyncProgress.total} files`
     : labels[state];
   indicator.hidden = !label;
   indicator.dataset.state = state || '';
   if (indicator.textContent !== (label || '')) indicator.textContent = label || '';
+  if (browserLocalViewer && !sources.length && catalogAvailable) {
+    if (previousState !== state) render();
+    else {
+      const progress = empty.querySelector('[data-restore-progress]');
+      if (progress && progress.textContent !== restoreProgressText()) progress.textContent = restoreProgressText();
+    }
+  }
 }
 window.addEventListener('inntake-sync-state', event => showSyncState(event.detail));
 window.addEventListener('inntake-sync-progress', event => {
@@ -4201,9 +4266,14 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
         if (drafts.size) actionStatus('Recovered an unsaved draft. Open Notes / edit for the entry to review it.');
       } catch { actionStatus('A saved browser draft could not be read. Existing library files are unaffected.'); }
     }
-    if (catalogVersion === catalog.version && !manual) return;
     // A save can begin while the fetch is in flight. Let its result win.
     if (saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
+    const restoreStateChanged = browserLocalViewer && !sources.length && (finishingRestore || catalogError || !catalogAvailable || deviceSnapshotPresent !== (catalog.deviceSnapshotPresent === true));
+    catalogAvailable = true;
+    catalogError = false;
+    deviceSnapshotPresent = catalog.deviceSnapshotPresent === true;
+    finishingRestore = false;
+    if (catalogVersion === catalog.version && !manual) { if (restoreStateChanged) render(); return; }
     catalogVersion = catalog.version;
     deletedCollections = catalog.deletedCollections || [];
     collectionIds = catalog.collectionIds || {};
@@ -4242,7 +4312,10 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
       else actionStatus('This item is unavailable in this browser.');
     }
   } catch (error) {
-    if (!catalogVersion) count.textContent = 'Library unavailable';
+    catalogError = true;
+    finishingRestore = false;
+    if (!sources.length) render();
+    if (!catalogAvailable) count.textContent = 'Library unavailable';
     actionStatus(error.message);
   } finally { loading = false; window.dispatchEvent(new Event('inntake-viewer-ready')); }
 }
