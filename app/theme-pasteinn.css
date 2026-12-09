@@ -1,0 +1,184 @@
+/* Party Pixel: atmospheric sanctuary floating over a slow, finely pixelated
+   primordial-soup canvas tinted by collection colors, paired with crisp
+   pixelated icons, seamless card notes, and terracotta-amber action accents. */
+
+:root[data-library-style="pasteinn"] {
+  --ink: #f0efda;
+  --muted: #b4bfa8;
+  --line: #495642;
+  --sanctuary-border: color-mix(in srgb, var(--line) 82%, var(--glow-a));
+  accent-color: var(--accent);
+
+  & body {
+    background: var(--background);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+
+  /* Subtle monochrome analog paper finish over the primordial pixel soup. */
+  & body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: .04;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZmlsdGVyIGlkPSJnIj48ZmVUdXJidWxlbmNlIHR5cGU9ImZyYWN0YWxOb2lzZSIgYmFzZUZyZXF1ZW5jeT0iMS40NSIgbnVtT2N0YXZlcz0iMiIgc3RpdGNoVGlsZXM9InN0aXRjaCIvPjxmZUNvbG9yTWF0cml4IHR5cGU9InNhdHVyYXRlIiB2YWx1ZXM9IjAiLz48L2ZpbHRlcj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWx0ZXI9InVybCgjZykiLz48L3N2Zz4=");
+  }
+
+  /* Animated primordial pixelated-soup canvas replaces soft ambient blobs. */
+  & body > .ambient { opacity: 1; }
+  & body > .ambient div { display: none; }
+  & .ambient .inn-rays { display: block; position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+
+  & #library-sidebar {
+    background: color-mix(in srgb, var(--background) 80%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-inline-end: 1px solid var(--sanctuary-border);
+  }
+
+  & .library-brand {
+    font-size: 22px;
+    font-weight: 550;
+    letter-spacing: -.04em;
+    color: var(--ink);
+  }
+
+  & #view-title {
+    font-size: clamp(23px, 2.5vw, 30px);
+    font-weight: 550;
+    letter-spacing: -.03em;
+    color: var(--ink);
+  }
+  &[data-collection-active] #view-title { color: var(--accent); }
+
+  /* Calm rounded sanctuary cards floating gently above the animated soup. */
+  & .card {
+    background: color-mix(in srgb, var(--card) 84%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid var(--sanctuary-border);
+    border-radius: 10px;
+    box-shadow: 0 6px 24px #06100a38;
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+  & .card:hover {
+    border-color: color-mix(in srgb, var(--accent) 72%, var(--line));
+    background: color-mix(in srgb, var(--card) 92%, transparent);
+  }
+
+  & .card .card-title { font-size: 16px; font-weight: 550; letter-spacing: -.015em; color: var(--ink); }
+  & .card .summary { color: var(--muted); line-height: 1.55; }
+  /* Seamless card text — part of the card, no inner box or "Your notes" label. */
+  & .card .note-label { display: none; }
+  & .card .attached-note {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    margin: 6px 0 0;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  & .card .card-media { border-radius: 7px; }
+  & .card .tag {
+    border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+    background: color-mix(in srgb, var(--background) 55%, transparent);
+    color: var(--muted);
+    border-radius: 999px;
+  }
+
+  & #search {
+    background: color-mix(in srgb, var(--card) 78%, transparent);
+    backdrop-filter: blur(8px);
+    border: 1px solid var(--sanctuary-border);
+    border-radius: 10px;
+    padding-inline: 14px;
+    color: var(--ink);
+  }
+  & #search::placeholder { color: var(--muted); opacity: .85; }
+  & #search:focus { border-color: var(--accent); outline: none; }
+
+  /* Single clean button face via --capture-* tokens (no double borders). */
+  & .capture-buttons > button { border: 0; background: transparent; box-shadow: none; border-radius: 7px; }
+  & #capture-paste {
+    --capture-face: var(--accent);
+    --capture-border: var(--accent);
+    --capture-shadow: 0 2px 12px color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--capture-ink, #291d15);
+    font-weight: 600;
+  }
+  & #capture-paste:hover:not(:disabled) {
+    --capture-face: color-mix(in srgb, var(--accent) 88%, #fff);
+  }
+  & #capture-open {
+    --capture-face: color-mix(in srgb, var(--card) 82%, transparent);
+    --capture-border: var(--sanctuary-border);
+    --capture-shadow: none;
+  }
+
+  & .toolbar :is(select, summary),
+  & .view-switch {
+    border: 1px solid var(--sanctuary-border);
+    border-radius: 7px;
+    background-color: color-mix(in srgb, var(--card) 82%, transparent);
+  }
+  & .toolbar > .browse-controls > select { padding-left: 10px; }
+  & .view-switch button { border-radius: 5px; }
+  & .view-switch button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 18%, var(--card));
+    color: var(--accent);
+  }
+
+  & .collection-row { border-radius: 7px; }
+  & .collection-row:hover { background: color-mix(in srgb, var(--line) 28%, transparent); }
+  & #library-sidebar .collection-row.selected {
+    background: color-mix(in srgb, var(--glow-a) 24%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  }
+
+  /* Pixelated icons matching Party Pixel's digital pixel aesthetic. */
+  & svg.collection-icon,
+  & #library-sidebar svg,
+  & #settings-nav svg,
+  & #navigation-toggle svg,
+  & #settings-close svg {
+    filter: url(#pixelate-icon);
+    shape-rendering: crispEdges;
+    stroke-linecap: square;
+    stroke-linejoin: miter;
+    stroke-width: 1.85;
+  }
+
+  & :is(dialog, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #drag-feedback) {
+    background: color-mix(in srgb, var(--card) 94%, var(--background));
+    border: 1px solid var(--sanctuary-border);
+    border-radius: 11px;
+    box-shadow: 0 18px 56px #07110b59;
+  }
+  & #editor {
+    background: color-mix(in srgb, var(--card) 92%, var(--background));
+    border-inline-start: 1px solid var(--sanctuary-border);
+    box-shadow: -12px 0 40px #06100a44;
+  }
+  & #action-status {
+    background: var(--ink);
+    color: var(--background);
+    border: 0;
+    border-radius: 8px;
+    box-shadow: 0 10px 30px #07110b66;
+  }
+  & #action-status button, & #action-status select {
+    color: var(--background);
+    border-color: color-mix(in srgb, var(--background) 32%, transparent);
+    background: color-mix(in srgb, var(--background) 10%, transparent);
+  }
+
+  & #table-wrap { border: 1px solid var(--sanctuary-border); border-radius: 10px; background: color-mix(in srgb, var(--card) 86%, transparent); }
+  & #table-wrap th { border-bottom: 1px solid var(--sanctuary-border); color: var(--muted); }
+  & #table-wrap td { border-bottom: 1px solid color-mix(in srgb, var(--line) 45%, transparent); }
+  & #empty { border: 1px dashed var(--sanctuary-border); border-radius: 10px; background: color-mix(in srgb, var(--card) 68%, transparent); }
+  & :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+}

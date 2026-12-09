@@ -1,6 +1,6 @@
 import {exclusive, libraryView, namespace, readValue, writeThumbnail} from './browser-store.js';
 import {load, save} from './viewer-storage.js';
-import {createServiceClient} from './github-connect.js';
+import {getSharedServiceClient as createServiceClient} from './github-connect.js';
 import {createPublicationManager} from './public-publishing.js';
 import {workspaceAccount,invalidateWorkspaceConnection} from './workspace-owner.js';
 import {createPublicationPreviewSession} from './publication-thumbnails.js';
@@ -116,6 +116,7 @@ export async function openPublicationDialog(collectionName) {
         remember({collectionName}); dialog.close();
         const settings = document.querySelector('#settings-dialog'), panel = document.querySelector('#github-sync-panel');
         if (settings && !settings.open) settings.showModal();
+        settings?.dispatchEvent?.(new CustomEvent('inntake-settings-section', {detail: 'sync'}));
         if (panel) { panel.hidden = false; panel.open = true; panel.scrollIntoView?.({block: 'nearest'}); }
       }, 'Opening GitHub connection…'));
       status.textContent = '';

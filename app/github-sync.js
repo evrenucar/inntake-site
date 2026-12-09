@@ -1,5 +1,5 @@
 import {createSyncCheckpoint, decodeWorkspaceAsync, encodeWorkspaceAsync} from './github-codec.js';
-import {exclusive, libraryView, mounted, namespace, readValue, writeValues} from './browser-store.js';
+import {exclusive, libraryView, mounted, namespace, readValue, readValues, writeValues} from './browser-store.js';
 import {workspaceAccount, checkTokenAccount} from './workspace-owner.js';
 import {gitBlobId} from './library-archive.js';
 import {createDirectArchiveClient} from './github-direct.js';
@@ -27,7 +27,7 @@ const utf8Fatal = new TextDecoder('utf-8', {fatal: true});
 const sorted = value => Array.isArray(value) ? value.map(sorted) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : value;
 const stringify = value => JSON.stringify(sorted(value));
-const defaultStore = {readValue, writeValues, libraryView, exclusive};
+const defaultStore = {readValue, readValues, writeValues, libraryView, exclusive};
 const directClients = new WeakMap();
 
 async function sha256Hex(bytes) {
@@ -197,7 +197,7 @@ async function alignCollectionRenames(local, remote, base, resolutions) {
   }
 }
 
-export async function mergeLibraries(local, remote, base = {}, resolutions = {}, {baseRow, baseLibrary} = {}) {
+export async function mergeLibraries(local, remote, base = {}, resolutions = {}, {baseRow, baseLibrary, includeHashes = true} = {}) {
   const aligned = await alignCollectionRenames(local, remote, base, resolutions);
   if (aligned.conflicts.length) return {conflicts: aligned.conflicts};
   ({local, remote, base} = aligned);
@@ -289,7 +289,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {},
   }
   if (conflicts.length) return {conflicts};
   const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories: remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
-  return {library, hashes:await fingerprints(snapshot(library))};
+  return includeHashes ? {library, hashes:await fingerprints(snapshot(library))} : {library};
 }
 
 export function github(repo, token, network = fetch, beforeWrite) {
@@ -454,7 +454,7 @@ export async function syncWorkspace({repo, branch, token, report, resolutions, a
       view:await libraryView(), imports:(await readValue('state','assets'))?.pending || {}
     }));
     const local = load(view);
-    const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes, resolutions, {baseRow:cachedSyncBase(cached,prior,id=>readValue('blobs',id),checkpoint,imageCache)});
+    const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes, resolutions, {baseRow:cachedSyncBase(cached,prior,id=>readValue('blobs',id),checkpoint,imageCache), includeHashes: false});
     if (merged.conflicts) return merged;
     // Imported archives can contain arbitrary source attachments and native metadata.
     // Stage their validated bytes on the same atomic Git commit as the imported cards.
@@ -568,6 +568,72 @@ function buildKnownBlobs(cached, limit = 48000) {
 export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, allowAdoption = false, onMetadataPreview, store = defaultStore} = {}) {
   if ((store === defaultStore || client?.requiresWorkspaceLease) && !client?.workspaceLease)
     throw Error('Could not verify the owner of this device library.');
+  const repo = String(binding?.repoFullName || '').trim().toLowerCase();
+  const branch = String(binding?.branch || '').trim();
+  const validBindingShape = repoPattern.test(repo) && !repo.split('/').some(part => ['.', '..'].includes(part)) &&
+    branchPattern.test(branch) && !branch.includes('..') && !branch.endsWith('.') &&
+    branch.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock')) &&
+    (mounted === null || repo === mounted.toLowerCase());
+  const bindingKey = repo + '#' + branch;
+  const directKey = JSON.stringify([binding?.ownerId, binding?.bindingId, binding?.repoId, binding?.repoFullName, binding?.branch]);
+  const withLock = store.syncLock || (fn => (globalThis.navigator?.locks ? globalThis.navigator.locks.request('inntake-github:' + namespace, fn) : fn()));
+
+  if (automatic && validBindingShape) {
+    const [prior, dirty, cached] = await Promise.all([
+      store.readValue('state', 'sync'),
+      store.readValue('state', 'syncDirty'),
+      store.readValue('state', 'assets'),
+    ]);
+    const cleanPrior = Boolean(cached?.files && prior && prior.binding === bindingKey &&
+      (!prior.repoId || !binding?.repoId || prior.repoId === binding.repoId) && dirty === false);
+    if (cleanPrior && Date.now() - (prior.checked || 0) < 12000) {
+      return {unchanged: true};
+    }
+    if (cleanPrior && prior.head && oid.test(prior.head)) {
+      const cachedDirect = client ? directClients.get(client) : null;
+      const fastAdapter = cachedDirect && cachedDirect.key === directKey && cachedDirect.store === store && cachedDirect.adapter.hasValidToken?.()
+        ? cachedDirect.adapter
+        : typeof client?.hasValidToken === 'function' && client.hasValidToken()
+          ? client
+          : null;
+      const canCheckLocalOwner = !client?.workspaceLease || typeof client.workspaceGeneration === 'function';
+      if (fastAdapter && canCheckLocalOwner) {
+        const checkLocalOwner = async () => {
+          if (!client?.workspaceLease) return true;
+          const [owner, restored] = await Promise.all([
+            store.readValue('state', 'workspace-owner-v1'),
+            store.readValue('state', 'workspace-restored-v1'),
+          ]);
+          return Number.isSafeInteger(owner?.ownerId) && owner.ownerId > 0 &&
+            (binding?.ownerId === undefined || owner.ownerId === binding.ownerId) &&
+            owner.restoreId === restored;
+        };
+        const startGen = client?.workspaceGeneration?.();
+        const startEpoch = client?.credentialEpoch;
+        if (await checkLocalOwner()) {
+          const fastResult = await withLock(async () => {
+            const [p, d, c] = await Promise.all([
+              store.readValue('state', 'sync'),
+              store.readValue('state', 'syncDirty'),
+              store.readValue('state', 'assets'),
+            ]);
+            if (!c?.files || !p || p.binding !== bindingKey || (p.repoId && binding?.repoId && p.repoId !== binding.repoId) || d !== false || !p.head || !oid.test(p.head)) return null;
+            if (Date.now() - (p.checked || 0) < 12000) return {unchanged: true};
+            if (client?.workspaceGeneration?.() !== startGen || client?.credentialEpoch !== startEpoch || !await checkLocalOwner()) return null;
+            if (!fastAdapter.hasValidToken?.()) return null;
+            fastAdapter.setReport?.(report);
+            const probe = await fastAdapter.pullArchive({ifHeadNot: p.head, headOnly: true});
+            if (!probe?.unchanged) return null;
+            if (client?.workspaceGeneration?.() !== startGen || client?.credentialEpoch !== startEpoch || !await checkLocalOwner()) return null;
+            await store.writeValues('state', [['sync', {...p, checked: Date.now()}]]);
+            return {unchanged: true};
+          });
+          if (fastResult?.unchanged) return fastResult;
+        }
+      }
+    }
+  }
+
   const accountCheck = await client?.workspaceLease?.({ownerId: binding?.ownerId, allowAdoption});
   if (accountCheck && await client.getTransport() !== 'github-direct') throw Error('Verified direct GitHub sync is required for this device library.');
   const direct = await client?.getTransport?.() === 'github-direct';
@@ -583,11 +649,10 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     requirePublicationDirect(local);
   }
   if (direct) {
-    const key = JSON.stringify([binding?.ownerId, binding?.bindingId, binding?.repoId, binding?.repoFullName, binding?.branch]);
     let cached = directClients.get(client);
-    if (!cached || cached.key !== key || cached.store !== store) {
+    if (!cached || cached.key !== directKey || cached.store !== store) {
       cached?.adapter.clearCredential();
-      cached = {key, store, adapter: createDirectArchiveClient({broker: client, binding, store, report})};
+      cached = {key: directKey, store, adapter: createDirectArchiveClient({broker: client, binding, store, report})};
       directClients.set(client, cached);
     }
     cached.adapter.setReport(report);
@@ -596,8 +661,6 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
   if (!client || typeof client.pullArchive !== 'function' || typeof client.pushArchive !== 'function') {
     throw new Error('GitHub access service client is unavailable.');
   }
-  const repo = String(binding?.repoFullName || '').trim().toLowerCase();
-  const branch = String(binding?.branch || '').trim();
   if (!repoPattern.test(repo) || repo.split('/').some(part => ['.', '..'].includes(part))) {
     throw new Error('Bound repository name is invalid.');
   }
@@ -605,10 +668,8 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
   if (mounted !== null && repo !== mounted.toLowerCase()) {
     throw new Error('This shared library belongs to a different repository.');
   }
-  const bindingKey = repo + '#' + branch;
-  const withLock = store.syncLock || (fn => (globalThis.navigator?.locks ? globalThis.navigator.locks.request('inntake-github:' + namespace, fn) : fn()));
 
-  let previewActive = false, previewInvalidated = false;
+  let previewActive = false, previewInvalidated = false, previewHead = null, previewTree = null;
   const previewGeneration = typeof previewCredentialClient.workspaceGeneration === 'function' ? previewCredentialClient.workspaceGeneration() : undefined;
   const bindingIdentity = () => JSON.stringify([binding?.ownerId, binding?.bindingId, binding?.repoId, String(binding?.repoFullName || '').toLowerCase(), binding?.branch]);
   const previewBindingIdentity = bindingIdentity();
@@ -622,7 +683,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     if (typeof onMetadataPreview !== 'function') return;
     try { if (event.type === 'ready' && !previewCurrent()) return; await onMetadataPreview({...event, scope: namespace, binding: bindingKey, generation: previewGeneration}); } catch {}
   };
-  const forgetPreview = () => { previewActive = false; return previewEvent({type: 'clear'}); };
+  const forgetPreview = () => { previewActive = false; previewHead = null; previewTree = null; return previewEvent({type: 'clear'}); };
   const unsubscribePreview = typeof onMetadataPreview === 'function' ? previewCredentialClient.onCredentialsChanged?.(() => { previewInvalidated = true; return forgetPreview(); }) : null;
   try {
   const result = await withLock(async () => {
@@ -645,9 +706,10 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
 
     report?.('Reading private library…');
     const ifHeadNot = cached?.files && prior && dirty === false && prior.head && oid.test(prior.head) ? prior.head : undefined;
+    const pageLimit = direct ? 64 : 25;
     // The HTTP broker bounds its JSON body; the direct adapter is in-process
     // and can receive the complete cache index without redownloading images.
-    let pulled = await client.pullArchive({ifHeadNot, knownBlobs: buildKnownBlobs(cached, direct ? Infinity : 48000), limit: 25});
+    let pulled = await client.pullArchive({ifHeadNot, knownBlobs: buildKnownBlobs(cached, direct ? Infinity : 48000), limit: pageLimit});
     if (pulled.unchanged) {
       await store.writeValues('state', [['sync', {...prior, checked: Date.now()}]]);
       return {unchanged: true};
@@ -664,11 +726,12 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       return cachedBlobs.get(id);
     };
     // Keep the staged snapshot across pages. Every returned manifest is still
-    // validated, but cache discovery/checkpoint work runs once per path+hash,
-    // rather than rescanning all cached/missing files after every 25 blobs.
-    let stagedPaths = new Map(), stagedFiles = new Map(), previewRevision = null;
+    // validated on head/tree change, avoiding O(N^2) rescans on subsequent pages.
+    let stagedHead = Symbol('uninitialized'), stagedTree = Symbol('uninitialized');
+    let stagedPaths = new Map(), stagedFiles = new Map(), missingBySha = new Map(), previewRevision = null;
     const publishMetadataPreview = async payload => {
       if (!previewEligible || previewInvalidated) return;
+      if (previewActive && previewHead === payload.head && previewTree === payload.tree) return;
       const metadataPaths = [...stagedPaths].filter(([path]) => path === 'collections.json' || path.startsWith('entries/'));
       const revision = JSON.stringify([payload.head, payload.tree, metadataPaths]);
       if (previewRevision === revision) return;
@@ -695,23 +758,34 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
         if (!previewCurrent()) return;
         previewActive = true;
         previewRevision = revision;
+        previewHead = payload.head;
+        previewTree = payload.tree;
         await previewEvent({type: 'ready', head: payload.head, notes,
           collections: library.collections.filter(name => !deleted.has(name)),
           completed: stagedFiles.size, total: stagedPaths.size});
       });
     };
     const hydrateRemote = async pullPayload => {
-      const paths = new Map();
-      for (const [path, blobSha] of Object.entries(pullPayload.blobShas || {})) {
-        if (!dataPath(path)) throw new Error('This branch contains files outside the Inntake library.');
-        sha(blobSha);
-        paths.set(path, blobSha);
+      const sameManifest = typeof pullPayload.head === 'string' && oid.test(pullPayload.head) &&
+        pullPayload.head === stagedHead && pullPayload.tree === stagedTree;
+      let paths;
+      if (sameManifest) {
+        paths = stagedPaths;
+      } else {
+        paths = new Map();
+        for (const [path, blobSha] of Object.entries(pullPayload.blobShas || {})) {
+          if (!dataPath(path)) throw new Error('This branch contains files outside the Inntake library.');
+          sha(blobSha);
+          paths.set(path, blobSha);
+        }
+        for (const path of stagedFiles.keys()) {
+          if (!paths.has(path) || paths.get(path) !== stagedPaths.get(path)) stagedFiles.delete(path);
+        }
+        stagedPaths = paths;
+        stagedHead = pullPayload.head;
+        stagedTree = pullPayload.tree;
+        missingBySha = new Map();
       }
-      for (const path of stagedFiles.keys()) {
-        if (!paths.has(path) || paths.get(path) !== stagedPaths.get(path)) stagedFiles.delete(path);
-      }
-      const previousPaths = stagedPaths;
-      stagedPaths = paths;
       for (const rec of pullPayload.files || []) {
         if (!dataPath(rec.path)) throw new Error('This branch contains files outside the Inntake library.');
         let bytes;
@@ -719,20 +793,47 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
         else if (rec.encoding === 'utf-8' && typeof rec.content === 'string') bytes = text.encode(rec.content);
         else if (rec.encoding === 'base64' && typeof rec.content === 'string') bytes = Uint8Array.from(atob(rec.content.replace(/\s/g, '')), c => c.charCodeAt(0));
         else throw new Error('Service returned an unreadable file.');
-        if (rec.sha256 && (await sha256Hex(bytes)) !== rec.sha256) throw new Error('File checksum verification failed for ' + rec.path);
-        const gitSha = await gitBlobId(bytes);
-        if (paths.has(rec.path) && paths.get(rec.path) !== gitSha) throw new Error('Git blob verification failed for ' + rec.path);
+        const preverified = direct && rec.persisted === true && typeof rec.gitSha === 'string' && paths.get(rec.path) === rec.gitSha;
+        let gitSha;
+        if (preverified) {
+          gitSha = rec.gitSha;
+        } else {
+          if (rec.sha256 && (await sha256Hex(bytes)) !== rec.sha256) throw new Error('File checksum verification failed for ' + rec.path);
+          gitSha = await gitBlobId(bytes);
+          if (paths.has(rec.path) && paths.get(rec.path) !== gitSha) throw new Error('Git blob verification failed for ' + rec.path);
+        }
         if (!(direct && rec.persisted === true)) await store.writeValues('blobs', [[gitSha, bytes]]);
         cachedBlobs.set(gitSha, bytes);
         stagedFiles.set(rec.path, bytes);
         paths.set(rec.path, gitSha);
+        const aliases = missingBySha.get(gitSha);
+        if (aliases) {
+          for (const aliasPath of aliases) stagedFiles.set(aliasPath, bytes);
+          missingBySha.delete(gitSha);
+        }
       }
-      for (const [path, blobSha] of paths) {
-        if (stagedFiles.has(path)) continue;
-        if (previousPaths.get(path) === blobSha && !cachedBlobs.get(blobSha)) continue;
-        const cachedBytes = await readBlob(blobSha);
-        if (cachedBytes) stagedFiles.set(path, cachedBytes);
-        await checkpoint();
+      if (!sameManifest) {
+        if (typeof store.readValues === 'function') {
+          const unknownIds = [];
+          for (const [path, blobSha] of paths) {
+            if (!stagedFiles.has(path) && !cachedBlobs.has(blobSha)) unknownIds.push(blobSha);
+          }
+          if (unknownIds.length) {
+            const batch = await store.readValues('blobs', unknownIds);
+            for (const id of unknownIds) cachedBlobs.set(id, batch.get(id) || null);
+          }
+        }
+        for (const [path, blobSha] of paths) {
+          if (stagedFiles.has(path)) continue;
+          const cachedBytes = await readBlob(blobSha);
+          if (cachedBytes) stagedFiles.set(path, cachedBytes);
+          else {
+            let set = missingBySha.get(blobSha);
+            if (!set) { set = new Set(); missingBySha.set(blobSha, set); }
+            set.add(path);
+          }
+          await checkpoint();
+        }
       }
       return stagedFiles.size === paths.size ? {files: stagedFiles, paths} : null;
     };
@@ -747,7 +848,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       for (const path of stagedFiles.keys()) knownBlobs[path] = stagedPaths.get(path);
       if (++rounds > Object.keys(pulled.blobShas || {}).length + 3) throw new Error('Could not finish downloading this library. Try again.');
       report?.('Reading private library · ' + Object.keys(knownBlobs).length + '/' + Object.keys(pulled.blobShas || {}).length);
-      const next = await client.pullArchive({knownBlobs, limit: 25});
+      const next = await client.pullArchive({knownBlobs, limit: pageLimit});
       if (next.unchanged) throw new Error('Sync service returned an incomplete library.');
       if (next.head !== null && next.head !== undefined) sha(next.head);
       if (next.tree !== null && next.tree !== undefined) sha(next.tree);
@@ -775,7 +876,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     const local = load(view);
     requirePublicationDirect(local);
     requirePublicationDirect(remoteLibrary);
-    const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes, resolutions, {baseRow:cachedSyncBase(cached,prior,readBlob,checkpoint,imageCache)});
+    const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes, resolutions, {baseRow:cachedSyncBase(cached,prior,readBlob,checkpoint,imageCache), includeHashes: false});
     if (merged.conflicts) return merged;
 
     const imported = new Map();
@@ -810,12 +911,14 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
         message: 'Sync Inntake library',
       });
       head = sha(pushed.head);
+      const writtenBlobs = [];
       for (const [path, bytes] of changes) {
         const gitSha = await gitBlobId(bytes);
-        await store.writeValues('blobs', [[gitSha, bytes]]);
+        writtenBlobs.push([gitSha, bytes]);
         remotePaths.set(path, gitSha);
         remoteFiles.set(path, bytes);
       }
+      if (writtenBlobs.length) await store.writeValues('blobs', writtenBlobs);
       for (const path of deletions) {
         remotePaths.delete(path);
         remoteFiles.delete(path);

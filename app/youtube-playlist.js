@@ -3,6 +3,7 @@ import './entry-text.js';
 // inventory before calling applyPlaylistSnapshot; a feed or player window is
 // not automatically a complete playlist.
 import {isYouTubePlaceholder, youtubeVideoId, videoTitleLanguage} from './link-metadata.js';
+import {getSharedCsrfToken, setSharedCsrfToken} from './github-connect.js';
 
 const playlistPattern = /^[A-Za-z0-9_-]{2,150}$/;
 const videoPattern = /^[A-Za-z0-9_-]{11}$/;
@@ -295,12 +296,17 @@ export function createPublicPlaylistClient({
   if (typeof network !== 'function') throw Error('A playlist network client is required.');
   const origin = new URL(base).origin;
   let csrf = null, opening;
+  const inflight = new Map(), snapshots = new Map();
   const parser = parse || (async (raw, {format, id}) => {
     const module = await import('./youtube-playlist-parser.js');
     return format === 'html' ? module.parseInitialPlaylistPage(raw, id) : module.parseContinuationPlaylistPage(raw, id);
   });
   async function session(signal, force = false) {
-    if (csrf && !force) return csrf;
+    if (force) { csrf = null; setSharedCsrfToken(null); }
+    if (!force) {
+      const shared = csrf || getSharedCsrfToken();
+      if (shared) return csrf = shared;
+    }
     if (opening && !force) return opening;
     const work = (async () => {
       const request = childSignal(signal, timeoutMs);
@@ -310,7 +316,9 @@ export function createPublicPlaylistClient({
         const raw = await boundedText(response, 100000); let value;
         try { value = JSON.parse(raw); } catch {}
         if (!response.ok || typeof value?.csrfToken !== 'string' || value.csrfToken.length > 300) throw requestError('Could not initialize public playlist access. Try again.', response.status, 'playlist_session');
-        csrf = value.csrfToken; return csrf;
+        csrf = value.csrfToken;
+        setSharedCsrfToken(csrf);
+        return csrf;
       } catch (error) {
         if (request.signal.aborted && !signal?.aborted) throw requestError('The public playlist request timed out. Retry on this device.', 504, 'playlist_fetch_timeout');
         throw error;
@@ -346,6 +354,30 @@ export function createPublicPlaylistClient({
       throw error;
     } finally { request.dispose(); }
   }
+  function rememberSnapshot(cacheKey, snapshot) {
+    snapshots.delete(cacheKey);
+    snapshots.set(cacheKey, {snapshot: structuredClone(snapshot), expiresAt: now() + 60000});
+    while (snapshots.size > 16) snapshots.delete(snapshots.keys().next().value);
+  }
+  function awaitShared(shared, signal) {
+    if (signal?.aborted) return Promise.reject(new DOMException('Playlist request paused.', 'AbortError'));
+    shared.waiters++;
+    let settled = false;
+    const release = () => {
+      if (settled) return;
+      settled = true;
+      shared.waiters--;
+      if (shared.waiters <= 0) shared.controller.abort();
+    };
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { release(); reject(new DOMException('Playlist request paused.', 'AbortError')); };
+      signal?.addEventListener('abort', onAbort, {once: true});
+      shared.promise.then(
+        value => { settled = true; signal?.removeEventListener('abort', onAbort); resolve(structuredClone(value)); },
+        err => { settled = true; signal?.removeEventListener('abort', onAbort); reject(err); },
+      );
+    });
+  }
   return {
     async read(playlist, {checkpoint = null, language = 'en', signal, report = () => {}, persist = async () => {}} = {}) {
       const id = playlistId(playlist);
@@ -354,28 +386,49 @@ export function createPublicPlaylistClient({
           checkpoint.pages < 1 || checkpoint.pages > maxPages || checkpoint.videos.length > maxItems ||
           (checkpoint.nextToken && (!cursorPattern.test(checkpoint.nextToken) || !versionPattern.test(checkpoint.clientVersion))))) throw Error('The saved playlist checkpoint is invalid. Retry the import.');
       language = videoTitleLanguage(language);
-      const requestPolicy = 'title-locale-v2:' + language;
-      let current = checkpoint?.titleRequestPolicy === requestPolicy ? checkpoint : null;
-      let qualified = true;
-      // Provider continuation cursors are short-lived. Restarting an old device
-      // checkpoint is safe because no partial inventory has been published.
-      if (current?.savedAt && now() - current.savedAt > 15 * 60 * 1000) current = null;
-      while (!current?.complete) {
-        if (signal?.aborted) throw new DOMException('Playlist request paused.', 'AbortError');
-        const body = current?.nextToken ? {playlistId: id, continuation: current.nextToken, clientVersion: current.clientVersion} : {playlistId: id};
-        if (language !== 'en') body.language = language;
-        report({phase: 'reading', completed: current?.videos.length || 0, total: current?.total ?? null, pages: current?.pages || 0});
-        const parsed = await page(body, {signal});
-        if (language !== 'en' && parsed.requestedLanguage !== language) throw requestError('This playlist service needs an update for the selected title language. Choose English for now.', 409, 'playlist_language_unavailable');
-        qualified = qualified && parsed.requestedLanguage === language;
-        current = appendPlaylistPage(current, {...parsed, nextToken: parsed.continuation}, {maxPages, maxItems});
-        current.savedAt = now();
-        current.titleRequestPolicy = qualified ? requestPolicy : null;
-        await persist(current);
-        report({phase: 'reading', completed: current.videos.length, total: current.total, pages: current.pages});
-        await new Promise(resolve => setTimeout(resolve, 0));
+      const cacheKey = id + ':' + language;
+      if (!checkpoint) {
+        const cached = snapshots.get(cacheKey);
+        if (cached && cached.expiresAt > now()) {
+          report({phase: 'reading', completed: cached.snapshot.videos.length, total: cached.snapshot.videos.length, pages: 1});
+          return structuredClone(cached.snapshot);
+        }
+        if (cached) snapshots.delete(cacheKey);
+        if (inflight.has(cacheKey)) return awaitShared(inflight.get(cacheKey), signal);
       }
-      return validatePlaylistSnapshot(current, id);
+      const runRead = async activeSignal => {
+        const requestPolicy = 'title-locale-v2:' + language;
+        let current = checkpoint?.titleRequestPolicy === requestPolicy ? checkpoint : null;
+        let qualified = true;
+        // Provider continuation cursors are short-lived. Restarting an old device
+        // checkpoint is safe because no partial inventory has been published.
+        if (current?.savedAt && now() - current.savedAt > 15 * 60 * 1000) current = null;
+        while (!current?.complete) {
+          if (activeSignal?.aborted) throw new DOMException('Playlist request paused.', 'AbortError');
+          const body = current?.nextToken ? {playlistId: id, continuation: current.nextToken, clientVersion: current.clientVersion} : {playlistId: id};
+          if (language !== 'en') body.language = language;
+          report({phase: 'reading', completed: current?.videos.length || 0, total: current?.total ?? null, pages: current?.pages || 0});
+          const parsed = await page(body, {signal: activeSignal});
+          if (language !== 'en' && parsed.requestedLanguage !== language) throw requestError('This playlist service needs an update for the selected title language. Choose English for now.', 409, 'playlist_language_unavailable');
+          qualified = qualified && parsed.requestedLanguage === language;
+          current = appendPlaylistPage(current, {...parsed, nextToken: parsed.continuation}, {maxPages, maxItems});
+          current.savedAt = now();
+          current.titleRequestPolicy = qualified ? requestPolicy : null;
+          await persist(current);
+          report({phase: 'reading', completed: current.videos.length, total: current.total, pages: current.pages});
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        const validated = validatePlaylistSnapshot(current, id);
+        rememberSnapshot(cacheKey, validated);
+        return validated;
+      };
+      if (checkpoint) return structuredClone(await runRead(signal));
+      const shared = {controller: new AbortController(), waiters: 0, promise: null};
+      shared.promise = runRead(shared.controller.signal).finally(() => {
+        if (inflight.get(cacheKey) === shared) inflight.delete(cacheKey);
+      });
+      inflight.set(cacheKey, shared);
+      return awaitShared(shared, signal);
     },
   };
 }

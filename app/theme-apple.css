@@ -1,0 +1,238 @@
+/* Apple UI: macOS Sequoia / iOS 18 Human Interface Guidelines dark design.
+   Flat precision surface with natural monochrome analog finish, single-border
+   controls, authentic segmented switcher, seamless card typography, and full
+   support for custom collection colors & icons. */
+
+:root[data-library-style="apple"] {
+  --ink: #f5f5f7;
+  --muted: #98989f;
+  --line: rgba(255, 255, 255, 0.09);
+  --apple-surface: color-mix(in srgb, var(--card) 92%, #1c1c1e);
+  --apple-surface-hover: color-mix(in srgb, var(--card) 84%, #2c2c2e);
+  --apple-fill: rgba(255, 255, 255, 0.08);
+  --apple-fill-hover: rgba(255, 255, 255, 0.13);
+  --apple-focus: 0 0 0 3px color-mix(in srgb, var(--accent) 34%, transparent);
+  accent-color: var(--accent);
+
+  & body {
+    background: var(--background);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: -.011em;
+  }
+
+  /* Clean flat Apple dark background (no glowing ambient blobs). */
+  & body > .ambient { display: none; }
+
+  /* Subtle, natural monochrome analog grain — crisp like anodized aluminum. */
+  & body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: .032;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZmlsdGVyIGlkPSJnIj48ZmVUdXJidWxlbmNlIHR5cGU9ImZyYWN0YWxOb2lzZSIgYmFzZUZyZXF1ZW5jeT0iMS40NSIgbnVtT2N0YXZlcz0iMiIgc3RpdGNoVGlsZXM9InN0aXRjaCIvPjxmZUNvbG9yTWF0cml4IHR5cGU9InNhdHVyYXRlIiB2YWx1ZXM9IjAiLz48L2ZpbHRlcj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWx0ZXI9InVybCgjZykiLz48L3N2Zz4=");
+  }
+
+  /* macOS Sidebar material. */
+  & #library-sidebar {
+    background: color-mix(in srgb, var(--background) 62%, var(--card));
+    border-inline-end: 1px solid var(--line);
+  }
+
+  & .library-brand {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -.024em;
+    color: var(--ink);
+  }
+
+  & #view-title {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+    font-size: clamp(24px, 2.5vw, 30px);
+    font-weight: 700;
+    letter-spacing: -.028em;
+    color: var(--ink);
+  }
+  &[data-collection-active] #view-title { color: var(--ink); }
+  &[data-collection-active] #view-title .collection-icon { color: var(--accent); }
+
+  /* Clean Apple grouped-material cards with seamless typography. */
+  & .card {
+    background: var(--apple-surface);
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+    transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+  }
+  & .card:hover {
+    background: var(--apple-surface-hover);
+    border-color: color-mix(in srgb, var(--accent) 42%, rgba(255, 255, 255, 0.14));
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  }
+
+  & .card .card-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -.015em;
+    color: var(--ink);
+  }
+  & .card .summary { font-size: 13.5px; color: var(--muted); line-height: 1.48; }
+  /* Clean Apple typography — no "Your notes" header, no nested box. */
+  & .card .note-label { display: none; }
+  & .card .attached-note {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 13.5px;
+    line-height: 1.48;
+  }
+  & .card .card-media { border-radius: 9px; }
+  & .card .tag {
+    background: var(--apple-fill);
+    border: 0;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+
+  /* Apple search field. */
+  & #search {
+    background: var(--apple-fill);
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding-inline: 12px;
+    color: var(--ink);
+  }
+  & #search::placeholder { color: var(--muted); opacity: .9; }
+  & #search:focus {
+    background: var(--apple-fill-hover);
+    border-color: var(--accent);
+    box-shadow: var(--apple-focus);
+    outline: none;
+  }
+
+  /* Authentic iOS / macOS Segmented Control for Cards | Table | Content. */
+  & .view-switch {
+    background: var(--apple-fill);
+    border: 0;
+    border-radius: 9px;
+    padding: 2px;
+    gap: 2px;
+  }
+  & .view-switch button {
+    border: 0;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+    transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+  & .view-switch button[aria-pressed="true"] {
+    background: rgba(255, 255, 255, 0.16);
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  }
+
+  & .toolbar :is(select, summary) {
+    background-color: var(--apple-fill);
+    border: 0;
+    border-radius: 9px;
+  }
+  & .toolbar :is(select, summary):hover { background-color: var(--apple-fill-hover); }
+  & .toolbar > .browse-controls > select { padding-left: 10px; }
+
+  /* Single clean Apple buttons via --capture-* tokens (strictly NO double border). */
+  & .capture-buttons > button {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    border-radius: 9px;
+  }
+  & #capture-paste {
+    --capture-face: var(--accent);
+    --capture-border: transparent;
+    --capture-shadow: 0 1px 6px color-mix(in srgb, var(--accent) 28%, transparent);
+    color: var(--capture-ink, #ffffff);
+    font-weight: 600;
+  }
+  & #capture-paste:hover:not(:disabled) { --capture-face: color-mix(in srgb, var(--accent) 88%, #fff); }
+  & #capture-open {
+    --capture-face: var(--apple-fill);
+    --capture-border: transparent;
+    --capture-shadow: none;
+    color: var(--ink);
+    font-weight: 500;
+  }
+  & #capture-open:hover:not(:disabled) { --capture-face: var(--apple-fill-hover); }
+
+  /* macOS Sidebar selection pills. */
+  & .collection-row { border-radius: 8px; border: 0; }
+  & .collection-row:hover { background: rgba(255, 255, 255, 0.05); }
+  & #library-sidebar .collection-row.selected {
+    background: color-mix(in srgb, var(--accent) 20%, rgba(255, 255, 255, 0.05));
+  }
+
+  & svg.collection-icon { stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Frosted sheets, popovers, and inspector panel. */
+  & :is(dialog, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
+    background: color-mix(in srgb, var(--card) 92%, #1c1c1e);
+    backdrop-filter: saturate(180%) blur(24px);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  }
+  & #editor {
+    background: color-mix(in srgb, var(--card) 94%, #18181a);
+    border-inline-start: 1px solid var(--line);
+    box-shadow: -10px 0 32px rgba(0, 0, 0, 0.30);
+  }
+  & #edit-collection-picker > summary {
+    background: var(--apple-fill);
+    border-color: transparent;
+    border-radius: 10px;
+  }
+  & #edit-collection-search {
+    background: var(--apple-fill);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  & #settings-nav button {
+    background: transparent;
+    border-color: transparent;
+    border-radius: 8px;
+    font-weight: 500;
+  }
+  & #settings-nav button:hover { background: rgba(255, 255, 255, 0.06); color: var(--ink); }
+  & #settings-nav button[aria-current="page"] {
+    background: color-mix(in srgb, var(--accent) 22%, rgba(255, 255, 255, 0.06));
+    border-color: transparent;
+    color: var(--ink);
+  }
+
+  & #table-wrap {
+    background: var(--apple-surface);
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    overflow: hidden;
+  }
+  & #table-wrap th { border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  & #table-wrap td { border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+  & #empty { background: var(--apple-surface); border: 1px solid var(--line); border-radius: 13px; }
+  & :is(button, input, select, textarea, summary):focus-visible { outline: none; box-shadow: var(--apple-focus); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-library-style="apple"] .card { transition: none; }
+}

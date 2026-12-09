@@ -83,7 +83,7 @@ export function renderEntryGallery(source, {images = entryImages(source), onOpen
   visible.forEach((attachment,index) => {
     const button=document.createElement('button');button.type='button';button.className='entry-gallery-item';button.setAttribute('aria-label',`View image ${index+1} of ${images.length}`);
     buttons.push(button);
-    const image=document.createElement('img');image.alt=attachment.title || source.title || 'Saved image';image.loading='lazy';image.decoding='async';
+    const image=document.createElement('img');image.alt=attachment.title || source.title || 'Saved image';image.loading='lazy';image.decoding='async';image.draggable=false;
     if(visible.length===1)followEntryImageAspect(image,previewFrame);
     else {
       const loaded=()=>{const {naturalWidth:width,naturalHeight:height}=image;ratios[index]=width>0&&height>0&&Number.isFinite(width)&&Number.isFinite(height)?width/height:null;compose();};

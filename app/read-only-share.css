@@ -13,4 +13,10 @@ html[data-readonly-share] main.narrow-content .library-header .header-actions { 
 
 html[data-readonly-share] label:has(#archive-filter),html[data-readonly-share] label:has(#core-only) { display:none; }
 
+html[data-readonly-share] #settings-dialog { width:min(440px,calc(100vw - 32px)); }
+html[data-readonly-share] #settings-dialog .settings-shell { grid-template-columns:minmax(0,1fr); }
+html[data-readonly-share] #settings-dialog .settings-pane[data-settings-pane="library"] { display:grid !important; }
+html[data-readonly-share] #settings-dialog .settings-pane:is([data-settings-pane="backup"],[data-settings-pane="sync"],[data-settings-pane="about"]) { display:none !important; }
+html[data-readonly-share] #settings-dialog .settings-group:has(#refresh) { display:none !important; }
 html[data-readonly-share] #settings-dialog > h3 { display:none; }
+html[data-readonly-share] #settings-nav { display:none !important; }

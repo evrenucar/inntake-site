@@ -85,7 +85,7 @@ export function createDevicePlaylistQueue({
 } = {}) {
   if (!client?.read || !readState || !patchState || !readLibrary || !applySnapshot || !unlink) throw Error('Device playlist storage and client callbacks are required.');
   let state = {version: 1, jobs: [], checked: {}}, busy = false, disposed = false, active = null, wake;
-  let problem = null, failures = 0, retryAt = 0, lastNotice = '';
+  let problem = null, failures = 0, retryAt = 0, budgetUntil = 0, lastNotice = '';
   const foreign = new Map();
   const usable = () => !disposed && online() && visible();
   const emit = (job, detail) => { try { report({...job && {key: job.key, id: job.id, collection: job.collection, action: job.action}, ...detail}); } catch {} };
@@ -119,7 +119,7 @@ export function createDevicePlaylistQueue({
     if (!usable() || busy) return;
     const jobs = state.jobs.filter(job => job.status !== 'error');
     if (!jobs.length) return;
-    const due = Math.min(...jobs.map(job => Math.max(job.nextAt || 0, foreign.get(job.key) || 0)));
+    const due = Math.min(...jobs.map(job => Math.max(job.nextAt || 0, foreign.get(job.key) || 0, budgetUntil)));
     const delay = Math.min(2147483647, Math.max(1, Math.max(due, problem ? retryAt : 0) - now()));
     wake = setTimer(start, delay); wake?.unref?.();
   }
@@ -181,6 +181,10 @@ export function createDevicePlaylistQueue({
       } else {
         const attempts = (current.attempts || 0) + 1;
         const retry = error?.status === 429 || error instanceof TypeError || error?.status >= 500 || error?.name === 'AbortError';
+        if (error?.status === 429) {
+          const pauseMs = error.retryAfter > 0 ? error.retryAfter : 60000;
+          budgetUntil = Math.max(budgetUntil, now() + pauseMs);
+        }
         const nextAt = now() + Math.max(error?.retryAfter || 0, Math.min(10 * 60 * 1000, 3000 * 2 ** (attempts - 1)));
         const updated = {...current, attempts, nextAt, status: retry && attempts < 3 ? 'paused' : 'error', error: error.message || 'Could not read this playlist. Retry on this device.'};
         if (!retry) delete updated.checkpoint;
@@ -190,7 +194,7 @@ export function createDevicePlaylistQueue({
   }
   async function pump() {
     await ready;
-    if (!usable() || busy || problem && retryAt > now()) return;
+    if (!usable() || busy || problem && retryAt > now() || budgetUntil > now()) return;
     busy = true;
     try {
       await refresh(true);
@@ -209,7 +213,7 @@ export function createDevicePlaylistQueue({
   }
   function start() { void pump().catch(blocked); }
   const sameTarget = (data, row, request) => row.id === request.id && resolvePlaylistTarget(data, row) === request.collection;
-  const pendingResult = job => ({total: job.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: Math.max(job.nextAt || 0, problem ? retryAt : 0)});
+  const pendingResult = job => ({total: job.checkpoint?.videos?.length || 0, changed: 0, queued: true, executor: 'device', retryAt: Math.max(job.nextAt || 0, problem ? retryAt : 0, budgetUntil)});
   return {
     async enqueue(input) {
       await ready;

@@ -87,6 +87,16 @@ function redditPost(url) {
 function fallbackTitle(value) {
   const url = new URL(value);
   if (youtubeId(value)) return 'YouTube video';
+  const host = url.hostname.toLowerCase().replace(/^(?:www\.|mobile\.|m\.)/, '');
+  if (host === 'x.com' || host === 'twitter.com') {
+    const status = /^\/([A-Za-z0-9_]{1,30})\/status\/\d+/.exec(url.pathname);
+    if (status && !['i', 'web'].includes(status[1].toLowerCase())) return `Post by @${status[1]} on X`;
+    if (/^\/(?:i\/(?:web\/)?)?status\/\d+/.test(url.pathname)) return 'Post on X';
+  }
+  if (host === 'instagram.com') {
+    if (/^\/(?:[A-Za-z0-9_.]+\/)?reels?\/[^/]+/.test(url.pathname)) return 'Instagram reel';
+    if (/^\/(?:[A-Za-z0-9_.]+\/)?p\/[^/]+/.test(url.pathname)) return 'Instagram post';
+  }
   const reddit = url.hostname === 'reddit.com' || url.hostname.endsWith('.reddit.com');
   const post = reddit && /^\/(?:r\/[A-Za-z0-9_]+\/)?comments\/[A-Za-z0-9]+\/([^/]+)/.exec(url.pathname);
   const tail = post ? post[1] : url.pathname.split('/').filter(Boolean).at(-1) || '';
@@ -292,17 +302,23 @@ function writeLibrary(storage, operation) {
   return locks ? locks.request(libraryKey, operation) : operation();
 }
 
-export function load(storage) {
-  const raw = storage.getItem(libraryKey);
+const catalogCache = new WeakMap();
+
+function parseLibraryRaw(raw) {
   if (raw === null) return normalizeLibrary({version: 1, collections: [], items: []});
   try { return normalizeLibrary(JSON.parse(raw)); }
   catch { throw new LocalError('Could not read this browser’s saved library.', 500); }
+}
+
+export function load(storage) {
+  return parseLibraryRaw(storage.getItem(libraryKey));
 }
 
 export function save(storage, data, settingsChanged = false) {
   data.revision = crypto.randomUUID();
   if (settingsChanged) data.settingsRevision = crypto.randomUUID();
   storage.setItem(libraryKey, JSON.stringify(data));
+  catalogCache.delete(storage);
 }
 
 function display(record) {
@@ -895,15 +911,32 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
       if (method === 'GET' && route === '/api/health') return json({app: 'personal-reference-library', libraryId});
       if (method === 'GET' && route === '/api/catalog') {
         const device = await deviceQueue.snapshot();
-        const data = load(storage);
-        const result = catalog(data, device.jobs);
-        // A successfully decoded snapshot distinguishes an intentional local
-        // empty library from a browser with no saved catalog at all.
-        result.deviceSnapshotPresent = storage.getItem(libraryKey) !== null;
+        const raw = storage.getItem(libraryKey);
+        const jobsKey = JSON.stringify(device.jobs || []);
+        let cached = catalogCache.get(storage);
+        if (!cached || cached.raw !== raw || cached.jobsKey !== jobsKey) {
+          const data = parseLibraryRaw(raw);
+          const result = catalog(data, device.jobs);
+          // A successfully decoded snapshot distinguishes an intentional local
+          // empty library from a browser with no saved catalog at all.
+          result.deviceSnapshotPresent = raw !== null;
+          cached = {
+            raw,
+            jobsKey,
+            bodyText: JSON.stringify(result),
+            imageEntries: [...imagePaths.entries()],
+            youtubeCandidates: data.items.filter(item => !item.trashed && isYouTubePlaceholder(item)),
+            genericCandidates: data.items,
+          };
+          catalogCache.set(storage, cached);
+        } else {
+          imagePaths.clear();
+          for (const [path, value] of cached.imageEntries) imagePaths.set(path, value);
+        }
         deviceQueue.resume();
-        youtubeQueue.enqueue(data.items.filter(item => !item.trashed && isYouTubePlaceholder(item)));
-        genericQueue.enqueue(data.items);
-        return json(result);
+        youtubeQueue.enqueue(cached.youtubeCandidates);
+        genericQueue.enqueue(cached.genericCandidates);
+        return new Response(cached.bodyText, {status: 200, headers: {'Content-Type': 'application/json'}});
       }
       if (method === 'GET' && route === '/api/backup.zip') {
         try {

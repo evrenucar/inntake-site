@@ -67,6 +67,25 @@ export function readValue(store, key) {
   }));
 }
 
+export function readValues(store, keys) {
+  const unique = [...new Set(keys)];
+  if (!unique.length) return Promise.resolve(new Map());
+  return transaction(store, 'readonly', tx => new Promise((resolve, reject) => {
+    const objectStore = tx.objectStore(store);
+    const results = new Map();
+    let remaining = unique.length;
+    for (const key of unique) {
+      const req = objectStore.get(key);
+      req.onsuccess = () => {
+        results.set(key, req.result);
+        if (--remaining === 0) resolve(results);
+      };
+      req.onerror = () => reject(req.error);
+    }
+    tx.onabort = () => reject(tx.error || new Error('Browser storage could not read these values.'));
+  }));
+}
+
 export function writeValues(store, entries, blobs) {
   return transaction(blobs ? [store, 'blobs'] : store, 'readwrite', tx => new Promise((resolve, reject) => {
     if (blobs) for (const [key,value] of blobs) tx.objectStore('blobs').put(value,key);

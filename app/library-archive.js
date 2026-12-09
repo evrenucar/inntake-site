@@ -12,7 +12,11 @@ function allowed(path) {
   }
 }
 export async function gitBlobId(bytes) {
-  const data = await new Blob(['blob ' + bytes.length + '\0', bytes]).arrayBuffer();
+  const body = bytes instanceof Uint8Array ? bytes : typeof bytes === 'string' ? encoder.encode(bytes) : new Uint8Array(bytes);
+  const header = encoder.encode('blob ' + body.byteLength + '\0');
+  const data = new Uint8Array(header.byteLength + body.byteLength);
+  data.set(header, 0);
+  data.set(body, header.byteLength);
   return hex(await crypto.subtle.digest('SHA-1', data));
 }
 function hex(buffer) { return [...new Uint8Array(buffer)].map(byte=>byte.toString(16).padStart(2,'0')).join(''); }

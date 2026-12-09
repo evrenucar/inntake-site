@@ -3,7 +3,7 @@ import {createRestorePreview} from './restore-preview.js';
 import {createFloatingPlayer} from './floating-player.js';
 import {readClipboardHTML,clipboardImage,validateClipboardBlocks} from './entry-clipboard.js';
 import {resolveLocalEntryReference,planEntryLink,entryLinkInfo} from './entry-links.js';
-import {createCollectionSearch,collectionSearchRows} from './collection-search.js';
+import {createCollectionSearch,collectionSearchRows,matchingCollections} from './collection-search.js';
 import {createEntryImageEditor} from './entry-image-editor.js';
 import {entryImages, renderEntryGallery, followEntryImageAspect, imageMarker,imageMarkdown,validateEditorImageBlob} from './entry-images.js';
 import {renderEntryReference,resolveEntryReference} from './entry-reference.js';
@@ -101,11 +101,15 @@ const cards = $('#cards');
 // Size grid spans to each card so sorted items flow across the top, then down.
 // Observe natural card heights to also handle image loads and editor resizing.
 const cardLayoutObserver = new ResizeObserver(entries => {
-  for (const { target } of entries) {
-    if (target.getBoundingClientRect().height === 0) continue;
-    const span = `span ${Math.ceil(target.getBoundingClientRect().height) + 16}`;
-    if (target.style.gridRowEnd !== span) target.style.gridRowEnd = span;
+  const updates = [];
+  for (const entry of entries) {
+    const { target } = entry;
+    const height = entry.borderBoxSize?.[0]?.blockSize ?? target.getBoundingClientRect().height;
+    if (!height) continue;
+    const span = `span ${Math.ceil(height) + 16}`;
+    if (target.style.gridRowEnd !== span) updates.push([target, span]);
   }
+  for (const [target, span] of updates) target.style.gridRowEnd = span;
 });
 const rows = $('#rows');
 const search = $('#search');
@@ -117,7 +121,9 @@ const fields = Object.fromEntries(['category', 'collections', 'body', 'core', 'i
 let sources = [];
 let catalogAvailable = false, catalogError = false, deviceSnapshotPresent = false, finishingRestore = false;
 // Keep references held by card actions current when the catalog returns new objects.
+const searchTextCache = new Map();
 function replaceSources(next) {
+  searchTextCache.clear();
   const previous = new Map(sources.map(source => [source.id, source]));
   sources = next.map(source => {
     const existing = previous.get(source.id);
@@ -160,6 +166,7 @@ let libraryId = null;
 let collectionSelectionLoaded = false;
 let loading = false;
 let draftsLoaded = false;
+let recoveredDraftNoticePending = false;
 let actionStatusTimer;
 const drafts = new Map();
 const pendingArchives = new Set();
@@ -345,6 +352,60 @@ function actionStatus(text, timeout = 0) {
   status.hidden = !text;
   if (text && timeout) actionStatusTimer = setTimeout(() => actionStatus(''), timeout);
 }
+function isDraftEquivalentToSaved(source, draft) {
+  if (!source || !annotations[source.id] || !draft || typeof draft !== 'object' || Array.isArray(draft)) return false;
+  const saved = itemData(source);
+  if (saved.trashed || typeof draft.body !== 'string') return false;
+  const allowed = ['body', 'category', 'collections', 'collection', 'core', 'impact', 'revision'];
+  const keys = Object.keys(draft);
+  if (!keys.length || keys.some(key => !allowed.includes(key))) return false;
+  const a = editorSnapshot(saved);
+  const b = editorSnapshot(draft);
+  return a.body === b.body && a.category === b.category && a.core === b.core && a.impact === b.impact
+    && a.collections.length === b.collections.length && a.collections.every((name, index) => name === b.collections[index]);
+}
+function showRecoveredDrafts() {
+  if (!drafts.size || globalThis.inntakeViewerCapabilities?.readOnly === true) return;
+  let pruned = false;
+  for (const [id, draft] of [...drafts]) {
+    const source = sources.find(item => item.id === id);
+    if (source && isDraftEquivalentToSaved(source, draft)) {
+      drafts.delete(id);
+      pruned = true;
+    }
+  }
+  if (pruned && typeof localStorage?.setItem === 'function') {
+    try { if (typeof persistDrafts === 'function') persistDrafts(); } catch {}
+  }
+  if (!drafts.size) return;
+  const available = sources.filter(source => drafts.has(source.id) && !itemData(source).trashed);
+  const unavailable = drafts.size - available.length;
+  const title = source => source.title || 'Untitled entry';
+  const message = available.length === 1 ? `Recovered an unsaved draft for “${title(available[0])}”.`
+    : available.length ? `Recovered ${available.length} unsaved drafts.` : '';
+  const retained = unavailable ? `${unavailable} ${unavailable === 1 ? 'draft for a missing or deleted entry is' : 'drafts for missing or deleted entries are'} still kept on this device.` : '';
+  actionStatus([message, retained].filter(Boolean).join(' '));
+  const status = $('#action-status');
+  if (available.length) {
+    let choice;
+    if (available.length > 1) {
+      choice = element('select'); choice.setAttribute('aria-label', 'Recovered draft entry');
+      for (const source of available) { const option = element('option', '', title(source)); option.value = source.id; choice.append(option); }
+      status.append(document.createTextNode(' '), choice);
+    }
+    const review = element('button', 'secondary-action', 'Review'); review.type = 'button';
+    review.addEventListener('click', async () => {
+      const id = choice ? choice.value : available[0].id;
+      const source = sources.find(item => item.id === id);
+      if (!source || itemData(source).trashed) { showRecoveredDrafts(); return; }
+      if (await openEditor(source)) actionStatus('');
+    });
+    status.append(document.createTextNode(' '), review);
+  }
+  const dismiss = element('button', 'secondary-action', 'Dismiss'); dismiss.type = 'button';
+  dismiss.addEventListener('click', () => actionStatus(''));
+  status.append(document.createTextNode(' '), dismiss);
+}
 function successStatus(text) { actionStatus(text, 2000); }
 function undoStatus(text,undoAction){actionStatus(text);const status=$('#action-status'),undo=element('button','secondary-action','Undo');const remaining=6500;
   const schedule=()=>{clearTimeout(actionStatusTimer);if(status.contains(undo))actionStatusTimer=setTimeout(()=>actionStatus(''),remaining);};
@@ -509,23 +570,55 @@ function collectionCount(name) {
   return sources.filter(source => matchesArchive(source) && itemCollections(source).some(member => inCollection(member, name))).length;
 }
 function renderCollectionChecks(names) {
-  const box = $('#edit-collections');
+  const box = $('#edit-collections'), list = $('#edit-collection-options') || box;
   const choices = [...new Set([...sortedCollections(), ...names])];
   const key = JSON.stringify([choices.map(name => [name, collectionPath(name), collectionIcons[name], paletteFor(name)]), iconLibraryLoaded]);
   if (box._choicesKey === key) {
-    for (const input of box.querySelectorAll('input')) input.checked = names.includes(input.value);
+    for (const input of list.querySelectorAll('input[type="checkbox"]')) input.checked = names.includes(input.value);
+    filterEditorCollections();
     updateEditorCollections(names);
     return;
   }
   box._choicesKey = key;
-  box.replaceChildren();
+  box._choices = choices;
+  list.replaceChildren();
   for (const name of choices) {
     const label = element('label', 'check');
+    label.dataset.collection = name;
     const check = element('input'); check.type = 'checkbox'; check.value = name; check.checked = names.includes(name);
     check.addEventListener('change', () => updateEditorCollections(checkedCollections()));
-    label.append(check, collectionIconNode(name), document.createTextNode(collectionPath(name).join(' / '))); box.append(label);
+    label.append(check, collectionIconNode(name), document.createTextNode(collectionPath(name).join(' / '))); list.append(label);
   }
+  filterEditorCollections();
   updateEditorCollections(names);
+}
+function filterEditorCollections() {
+  const box = $('#edit-collections'), list = $('#edit-collection-options') || box;
+  const input = $('#edit-collection-search'), empty = $('#edit-collection-empty');
+  const choices = box._choices || [];
+  const query = input?.value?.trim() || '';
+  const rowsByName = new Map();
+  for (const label of list.querySelectorAll('.check[data-collection]')) rowsByName.set(label.dataset.collection, label);
+  if (!query) {
+    for (const name of choices) {
+      const label = rowsByName.get(name);
+      if (!label) continue;
+      label.hidden = false;
+      list.append(label);
+    }
+    if (empty) empty.hidden = true;
+    return;
+  }
+  const matches = matchingCollections(collectionSearchRows(choices, collectionPath), query, Math.max(choices.length, 60));
+  const matchedNames = new Set(matches.map(row => row.name));
+  for (const row of matches) {
+    const label = rowsByName.get(row.name);
+    if (!label) continue;
+    label.hidden = false;
+    list.append(label);
+  }
+  for (const [name, label] of rowsByName) if (!matchedNames.has(name)) label.hidden = true;
+  if (empty) empty.hidden = matches.length > 0;
 }
 function updateEditorCollections(names) {
   const value = $('#edit-collection-value');
@@ -540,7 +633,7 @@ function updateEditorCollections(names) {
   const linked=$('#entry-membership-summary');if(linked){linked.hidden=names.length<2;linked.textContent=names.length>1?'Primary: '+names[0]+' · Also in '+names.slice(1).join(', '):'';}
 }
 function checkedCollections() {
-  const selected = new Set([...$('#edit-collections').querySelectorAll('input:checked')].map(input => input.value));
+  const selected = new Set([...$('#edit-collections').querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value));
   const previous = drafts.get(editing?.id)?.collections || (editing ? itemCollections(editing) : []);
   return [...previous.filter(name => selected.has(name)), ...[...selected].filter(name => !previous.includes(name))];
 }
@@ -594,9 +687,10 @@ const palettes = {
 // and colour choices stay independent of the browser's interface preference.
 const libraryStyles = {
   original: {label: 'Original'},
-  simple: {label: 'Pixelated Simple', palette: ['#1e2c25','#2a382f','#edb27e','#4b5b38','#5c5235','#31493d']},
-  inn: {label: 'Pixelated Inn', palette: ['#231b17','#342924','#efbe76','#66472b','#3f4c33','#50343b']},
-  phosphor: {label: 'Phosphor Terminal', palette: ['#0b1511','#11221b','#98efa4','#204836','#273c26','#17403a']}
+  pixel: {label: 'Pixel inntake', palette: ['#241a16','#33261f','#f6cd8b','#7c5433','#5e462d','#44372d']},
+  minimal: {label: 'Minimal', palette: ['#111214','#181a1e','#d4dbe3','#38414d','#2e3640','#28313a']},
+  pasteinn: {label: 'Party Pixel', palette: ['#15201b','#202c23','#eba46e','#3b5a42','#595130','#2d473d']},
+  apple: {label: 'Apple UI', palette: ['#161618','#222225','#0a84ff','#1b4f8c','#2c3f66','#1f4d57']}
 };
 const styleKey = 'inntake-library-style';
 const stylePicker = $('#library-style');
@@ -653,49 +747,166 @@ function paletteFor(name, appearance = appearanceFor(name)) {
   if (appearance.colors) palette.splice(3, 3, ...appearance.colors);
   return palette;
 }
-// Rasterize the inn light on a small, nearest-neighbour canvas. The view's
-// own glow colours supply both the window light and the softer floor patches.
-function paintInnLight(canvas, colors, time) {
+const soupBayer = [0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5];
+function hexRgb(hex, fallback) {
+  if (typeof hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(hex.trim())) return fallback;
+  const h = hex.trim();
+  return [parseInt(h.slice(1,3),16), parseInt(h.slice(3,5),16), parseInt(h.slice(5,7),16)];
+}
+// Refined organic diagonal pixel-art sunrays and slow drifting fireflies for
+// the Pixel theme. Varied ray widths & asymmetrical distribution, no floor
+// boxes, calm 1/3-speed drift, softly adapting to the active collection palette.
+function paintPixelLight(canvas, colors, time, accentHex = '#f6cd8b') {
   const ctx = canvas.getContext('2d');
-  const width = canvas.width, height = canvas.height;
-  ctx.clearRect(0, 0, width, height);
-  const drift = Math.sin(time*.19)*.055 + Math.sin(time*.09)*.025;
-  const lean = .31 + Math.sin(time*.15)*.085;
-  for (let i = 0; i < 3; i++) {
-    ctx.fillStyle = colors[i];
-    const x = width*(.05 + i*.25 + drift);
-    const spread = width*(.075 + i*.012);
-    // Overlapping stepped wedges make a bright core with softer pixel edges.
-    for (let band = 0; band < 4; band++) {
-      const half = spread*(1-band*.18);
-      ctx.globalAlpha = .055 + .013*band;
+  const w = canvas.width, h = canvas.height;
+  if (w < 1 || h < 1) return;
+  ctx.clearRect(0, 0, w, h);
+  const glowCols = [
+    hexRgb(colors[0], [160, 118, 72]),
+    hexRgb(colors[1], [136, 108, 68]),
+    hexRgb(colors[2], [116, 94, 72]),
+  ];
+  const ac = hexRgb(accentHex, [246, 205, 139]);
+  const rgbCss = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+  const mix = (a, b, f) => [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
+  const sunWarm = mix([255, 234, 180], ac, .36);
+  const t = time / 3;
+  const drift = Math.sin(t * .16) * .038 + Math.sin(t * .07) * .018;
+  const baseLean = .29 + Math.sin(t * .12) * .052;
+  // Asymmetrical, varied-width overlaying sunrays (slender shafts + broader warm beams)
+  const rays = [
+    {pos: .05, spread: .048, flare: .08, lean: -.02, strength: .85, col: 0, warm: .040},
+    {pos: .17, spread: .105, flare: .13, lean:  .01, strength: 1.05, col: 1, warm: .052},
+    {pos: .33, spread: .034, flare: .06, lean:  .03, strength: .75, col: 2, warm: .036},
+    {pos: .52, spread: .082, flare: .11, lean: -.01, strength: .92, col: 0, warm: .046},
+    {pos: .67, spread: .030, flare: .05, lean:  .02, strength: .70, col: 1, warm: .032},
+    {pos: .81, spread: .064, flare: .09, lean: -.02, strength: .80, col: 2, warm: .038},
+  ];
+  for (let i = 0; i < rays.length; i++) {
+    const ray = rays[i];
+    const beamCol = mix(glowCols[ray.col], sunWarm, .44);
+    const shimmer = .88 + .12 * Math.sin(t * (.35 + i * .09) + i * 1.7);
+    const x = w * (ray.pos + drift * (.75 + (i % 3) * .2));
+    const spread = w * ray.spread;
+    const lean = baseLean + ray.lean;
+    for (let band = 0; band < 5; band++) {
+      const half = spread * (1 - band * .18);
+      ctx.fillStyle = rgbCss(beamCol, (.022 + band * .009) * ray.strength * shimmer);
       ctx.beginPath();
-      ctx.moveTo(x-half,0); ctx.lineTo(x+half,0);
-      ctx.lineTo(x+(lean+.10)*width+half*1.5,height);
-      ctx.lineTo(x+lean*width-half*1.5,height);
+      ctx.moveTo(Math.round(x - half), 0);
+      ctx.lineTo(Math.round(x + half), 0);
+      ctx.lineTo(Math.round(x + (lean + ray.flare) * w + half * 1.35), h);
+      ctx.lineTo(Math.round(x + lean * w - half * 1.35), h);
       ctx.fill();
     }
-    // A thin warm shaft and a wider reflection at the foot of each beam.
-    const foot = x + lean*width;
-    ctx.fillStyle = '#ffe6ac';
-    ctx.globalAlpha = .048;
+    // Delicate sunlit inner shaft
+    const foot = x + lean * w;
+    ctx.fillStyle = rgbCss(sunWarm, ray.warm * shimmer);
     ctx.beginPath();
-    ctx.moveTo(x-spread*.23,0); ctx.lineTo(x+spread*.13,0);
-    ctx.lineTo(foot+spread*.32,height); ctx.lineTo(foot-spread*.22,height); ctx.fill();
-    ctx.fillStyle = colors[i];
-    ctx.globalAlpha = .15;
-    ctx.beginPath();
-    ctx.moveTo(foot-width*.04,height*.85); ctx.lineTo(foot+spread,height*.85);
-    ctx.lineTo(foot+spread*2.9,height); ctx.lineTo(foot-spread*.6,height); ctx.fill();
-    for (let n = 0; n < 11; n++) {
-      const y = (n*.618 + i*.29 + time*(.003 + n%4*.001))%1;
-      const offset = Math.sin(n*9.1 + time*.33 + i)*spread*.8;
-      ctx.globalAlpha = .33 + .22*Math.sin(n+time*.6);
-      ctx.fillStyle = n%3 ? colors[i] : '#ffe8a6';
-      ctx.fillRect(Math.floor(x+y*lean*width+offset),Math.floor(y*height),1,1);
+    ctx.moveTo(Math.round(x - spread * .22), 0);
+    ctx.lineTo(Math.round(x + spread * .16), 0);
+    ctx.lineTo(Math.round(foot + spread * .36), h);
+    ctx.lineTo(Math.round(foot - spread * .18), h);
+    ctx.fill();
+  }
+  // Gentle fireflies & dust motes drifting slowly through the sunrays (1/3 speed)
+  for (let i = 0; i < 28; i++) {
+    const ray = rays[i % rays.length];
+    const isFirefly = i % 4 === 0;
+    const speed = isFirefly ? .012 + (i % 5) * .003 : .005 + (i % 4) * .002;
+    const progress = (i * .381966 + t * speed) % 1;
+    const y = isFirefly ? (1 - progress) : progress;
+    const lean = baseLean + ray.lean;
+    const beamBase = w * (ray.pos + drift) + y * lean * w;
+    const sway = Math.sin(t * (isFirefly ? .85 : .42) + i * 2.3) * (isFirefly ? w * .085 : w * .045)
+      + Math.cos(t * .37 + i * 5.1) * (isFirefly ? w * .038 : w * .02);
+    const fx = Math.floor(beamBase + sway + ((i * 37) % 19 - 9) * (w / 140));
+    const fy = Math.floor(y * h + Math.sin(t * 1.4 + i * 3.1) * (isFirefly ? 2.0 : .7));
+    if (fx < 0 || fx >= w || fy < 0 || fy >= h) continue;
+    const pulse = isFirefly
+      ? .34 + .60 * (.5 + .5 * Math.sin(t * (1.7 + (i % 3) * .45) + i * 1.9))
+      : .20 + .28 * (.5 + .5 * Math.sin(t * .9 + i * 2.7));
+    const col = isFirefly ? sunWarm : (i % 3 === 1 ? ac : mix(glowCols[ray.col], sunWarm, .55));
+    if (isFirefly && pulse > .52) {
+      const halo = (pulse - .42) * .40;
+      ctx.fillStyle = rgbCss(col, halo);
+      ctx.fillRect(fx - 1, fy, 3, 1);
+      ctx.fillRect(fx, fy - 1, 1, 3);
+    }
+    ctx.fillStyle = rgbCss(col, pulse);
+    ctx.fillRect(fx, fy, 1, 1);
+  }
+}
+// Animated primordial pixelated-soup field for Party Pixel. Uses the active
+// collection's three glow colours + base surface with ordered Bayer dithering
+// on a crisp fine pixel grid (~6px cells) at a calm slow drift (1/5 speed).
+function paintInnLight(canvas, colors, time, bgHex = '#15201b', accentHex = '#eba46e') {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  if (w < 1 || h < 1) return;
+  const img = ctx.createImageData(w, h), data = img.data;
+  const bg = hexRgb(bgHex, [21, 32, 27]);
+  const c0 = hexRgb(colors[0], [59, 90, 66]);
+  const c1 = hexRgb(colors[1], [89, 81, 48]);
+  const c2 = hexRgb(colors[2], [45, 71, 61]);
+  const ac = hexRgb(accentHex, [235, 164, 110]);
+  const mix = (a, b, f) => [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
+  // Gently dampen vivid/bright custom collection hues so text & cards stay calm
+  const tame = (rgb, baseWeight) => {
+    const lum = (rgb[0] * .299 + rgb[1] * .587 + rgb[2] * .114) / 255;
+    const scale = lum > .36 ? Math.max(.42, 1 - (lum - .36) * 1.15) : 1;
+    return mix(bg, rgb, Math.min(.62, baseWeight * scale));
+  };
+  const deep = mix(bg, [10, 14, 12], .22);
+  const ramp = [
+    deep,
+    bg,
+    tame(c2, .34),
+    tame(c0, .44),
+    tame(c2, .54),
+    tame(c1, .50),
+    mix(tame(c1, .42), tame(ac, .34), .48),
+    tame(ac, .36),
+  ];
+  const t = time * .104;
+  const ax1 = .24 + Math.sin(t * .71) * .24, ay1 = .30 + Math.cos(t * .53) * .25;
+  const ax2 = .76 + Math.cos(t * .61) * .22, ay2 = .68 + Math.sin(t * .47) * .23;
+  const ax3 = .50 + Math.sin(t * .39 + 1.4) * .30, ay3 = .48 + Math.cos(t * .67 + .8) * .28;
+  const ax4 = .35 + Math.cos(t * .83 + 2.3) * .26, ay4 = .72 + Math.sin(t * .59 + 1.1) * .22;
+  const levels = ramp.length - 1;
+  let ptr = 0;
+  for (let y = 0; y < h; y++) {
+    const ny = y / h, rowOff = (y & 3) << 2;
+    for (let x = 0; x < w; x++) {
+      const nx = x / w;
+      // Domain-warped organic plasma + swirling metaball currents
+      const wx = nx + Math.sin(ny * 4.4 + t * .95) * .12 + Math.cos((nx + ny) * 3.3 - t * .65) * .08;
+      const wy = ny + Math.cos(nx * 4.1 - t * .85) * .12 + Math.sin((nx - ny) * 3.5 + t * .75) * .08;
+      const d1 = (wx - ax1) ** 2 + (wy - ay1) ** 2 + .048;
+      const d2 = (wx - ax2) ** 2 + (wy - ay2) ** 2 + .052;
+      const d3 = (wx - ax3) ** 2 + (wy - ay3) ** 2 + .056;
+      const d4 = (wx - ax4) ** 2 + (wy - ay4) ** 2 + .062;
+      const blobs = .054 / d1 + .048 / d2 + .044 / d3 + .038 / d4;
+      const filament = .5 + .25 * Math.sin(wx * 6.2 + Math.cos(wy * 4.8 - t * .9) + t * 1.15)
+        + .18 * Math.cos((wx * 4.9 - wy * 5.4) + t * 1.3);
+      const v = Math.max(0, Math.min(1, blobs * .42 + filament * .50 - .14));
+      const dither = (soupBayer[rowOff + (x & 3)] / 16 - .5) * .14;
+      const idx = Math.max(0, Math.min(levels, Math.round((v + dither) * levels)));
+      const rgb = ramp[idx];
+      data[ptr++] = rgb[0]; data[ptr++] = rgb[1]; data[ptr++] = rgb[2]; data[ptr++] = 255;
     }
   }
-  ctx.globalAlpha = 1;
+  ctx.putImageData(img, 0, 0);
+  // Subtle drifting bioluminescent pixel spores
+  const spAc = tame(ac, .62), spC0 = tame(c0, .62);
+  for (let i = 0; i < 24; i++) {
+    const sx = Math.floor(((Math.sin(i * 12.7 + t * (.24 + (i % 4) * .08)) * .5 + .5) * w));
+    const sy = Math.floor((((i * .618 + (1 - ((t * (.045 + (i % 3) * .02)) % 1))) % 1) * h));
+    const pulse = .28 + .26 * Math.sin(t * 2.2 + i * 1.7);
+    const sp = i % 3 === 0 ? spAc : spC0;
+    ctx.fillStyle = `rgba(${sp[0]},${sp[1]},${sp[2]},${pulse.toFixed(2)})`;
+    ctx.fillRect(sx, sy, 1, 1);
+  }
 }
 const innLightCanvas = $('body > .ambient .inn-rays');
 const innLightPrevious = $('body > .ambient .inn-rays-previous');
@@ -721,16 +932,21 @@ function fadeInnLight() {
   frames[0].finished.then(()=>{if(innLightFade===frames){frames.forEach(animation=>animation.cancel());innLightFade=null;innLightPrevious.width=innLightScratch.width=1;innLightPrevious.height=innLightScratch.height=1;}}).catch(()=>{});
 }
 function updateInnLight() {
-  const active = currentStyle === 'inn' && !document.hidden;
+  const mode = (currentStyle === 'pixel' || currentStyle === 'pasteinn') ? currentStyle : '';
+  const active = Boolean(mode) && !document.hidden;
   const root = document.documentElement.style;
   const colors = ['--glow-a','--glow-b','--glow-c'].map(key => root.getPropertyValue(key));
+  const bgHex = root.getPropertyValue('--background');
+  const accentHex = root.getPropertyValue('--accent');
   const moving = !document.body.classList.contains('still-background') &&
     (!motionPreference.matches || document.body.classList.contains('motion-explicit'));
-  const width = Math.max(1,Math.ceil(innerWidth / Math.max(4,innerWidth/360)));
-  const height = Math.max(1,Math.round(innerHeight*width/Math.max(innerWidth,1)));
-  const key = JSON.stringify([active, moving, colors, width, height]);
+  const width = mode === 'pixel'
+    ? Math.max(140, Math.min(280, Math.round(innerWidth / 5)))
+    : Math.max(112, Math.min(240, Math.round(innerWidth / 6)));
+  const height = Math.max(48, Math.round(innerHeight * width / Math.max(innerWidth, 1)));
+  const key = JSON.stringify([mode, active, moving, colors, bgHex, accentHex, width, height]);
   if (key === innLightKey) return;
-  const nextColors=JSON.stringify(colors),fade=active&&innLightActive&&innLightPrevious&&nextColors!==innLightColors&&
+  const nextColors=JSON.stringify([mode, colors, bgHex, accentHex]),fade=active&&innLightActive&&innLightPrevious&&nextColors!==innLightColors&&
     width===innLightCanvas.width&&height===innLightCanvas.height&&typeof innLightCanvas.animate==='function';
   if(fade)snapshotInnLight();
   else {innLightFade?.forEach(animation=>animation.cancel());innLightFade=null;if(innLightPrevious)innLightPrevious.width=innLightPrevious.height=1;innLightScratch.width=innLightScratch.height=1;}
@@ -739,9 +955,12 @@ function updateInnLight() {
   clearTimeout(innLightTimer);
   if (!active) return;
   innLightCanvas.width = width; innLightCanvas.height = height;
+  const frameDelay = mode === 'pixel' ? 100 : 120;
   function draw() {
-    paintInnLight(innLightCanvas, colors, moving ? performance.now()/1000 : 0);
-    if (moving) innLightTimer = setTimeout(draw,100);
+    const now = moving ? performance.now() / 1000 : 1.7;
+    if (mode === 'pixel') paintPixelLight(innLightCanvas, colors, now, accentHex);
+    else paintInnLight(innLightCanvas, colors, now, bgHex, accentHex);
+    if (moving) innLightTimer = setTimeout(draw, frameDelay);
   }
   draw();
   if(fade)fadeInnLight();
@@ -776,18 +995,21 @@ function applyAppearance() {
   const appearance = appearanceFor(name), palette = paletteFor(name, appearance);
   document.documentElement.toggleAttribute('data-collection-active', Boolean(name));
   if (name) {
-    palette[2] = accentOn(palette[3], '#49443f');
+    palette[2] = accentOn(palette[3], palette[1]);
     document.documentElement.style.setProperty('--paper-accent', accentOn(palette[3], '#d7c4a6'));
   }
   for (const [index, variable] of ['--background', '--card', '--accent', '--glow-a', '--glow-b', '--glow-c'].entries()) document.documentElement.style.setProperty(variable, palette[index]);
   document.documentElement.style.setProperty('--capture-ink', accentOn('#171a18', palette[2]));
-  if (name && (appearance.colors || currentStyle === 'inn')) {
+  if (name && (appearance.colors || currentStyle === 'pixel' || currentStyle === 'pasteinn' || currentStyle === 'apple')) {
     const root = document.documentElement.style;
-    root.setProperty('--background', glowSurface(glowSurface(palette[0], palette[3], 22), palette[4], 9));
-    root.setProperty('--card', glowSurface(palette[1], palette[3], 15));
+    const bgWeight = currentStyle === 'apple' ? 14 : 20;
+    const cardWeight = currentStyle === 'apple' ? 9 : 14;
+    root.setProperty('--background', glowSurface(glowSurface(palette[0], palette[3], bgWeight), palette[4], 7));
+    root.setProperty('--card', glowSurface(palette[1], palette[3], cardWeight));
   }
-  document.body.classList.toggle('still-background', !appearance.motion);
-  document.body.classList.toggle('motion-explicit', Boolean(appearance.motionOverride));
+  const staticStyle = currentStyle === 'minimal' || currentStyle === 'apple';
+  document.body.classList.toggle('still-background', staticStyle || !appearance.motion);
+  document.body.classList.toggle('motion-explicit', !staticStyle && Boolean(appearance.motionOverride));
   updateInnLight();
 }
 
@@ -925,7 +1147,7 @@ function createTouchDragController() {
   }, {capture: true, passive: true});
   document.addEventListener('scroll', () => { if (gesture && !gesture.active) cancel(); }, {capture: true, passive: true});
   for (const type of ['selectstart', 'contextmenu']) document.addEventListener(type, event => {
-    if (gesture?.node.contains(event.target) && gesture.callbacks.canStart(event.target)) event.preventDefault();
+    if (gesture?.active || gesture?.node.contains(event.target) && gesture.callbacks.canStart(event.target)) event.preventDefault();
   }, {capture: true});
   document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
   window.addEventListener('blur', cancel);
@@ -1011,10 +1233,16 @@ function setupCardDrag(card, source) {
     clear();
     if (patch) await changeItem(latest, patch);
   }
-  const canStart = target => !target.closest('a, input, textarea, select, iframe, audio, video, summary, details, [contenteditable], [role="textbox"]')
-    && (!target.closest('button') || target.closest('.drag-handle, .card-title'));
+  const targetElement = target => target?.nodeType === 1 ? target : target?.parentElement || null;
+  const canStart = target => {
+    const node = targetElement(target);
+    return Boolean(node)
+      && !card.classList.contains('floating-video')
+      && !node.closest('.card-media.playing, .viewport-player, a, input, textarea, select, iframe, audio, video, summary, details, [contenteditable], [role="textbox"]')
+      && (!node.closest('button') || Boolean(node.closest('.drag-handle, .card-title, .entry-gallery-item, .media-play')));
+  };
   setupTouchDrag(card, {
-    canStart: target => canStart(target) && !target.closest('.drag-handle'),
+    canStart: target => canStart(target) && !targetElement(target)?.closest('.drag-handle'),
     lift(event) {
       start = {x: event.clientX, y: event.clientY};
       if (lift() === false) { clear(); return false; }
@@ -1022,11 +1250,15 @@ function setupCardDrag(card, source) {
     },
     move, drop, cancel: clear
   });
+  card.addEventListener('click', event => {
+    if (card.dataset.skipClick) { event.preventDefault(); event.stopImmediatePropagation(); }
+  }, true);
   card.addEventListener('dragstart', event => event.preventDefault());
   card.addEventListener('pointerdown', event => {
-    if (!event.isPrimary || event.button !== 0 || !canStart(event.target)) return;
-    if (event.pointerType === 'touch' && !event.target.closest('.drag-handle')) return;
-    const capture = event.target.closest('button') || card;
+    const node = targetElement(event.target);
+    if (!event.isPrimary || event.button !== 0 || !canStart(node)) return;
+    if (event.pointerType === 'touch' && !node.closest('.drag-handle')) return;
+    const capture = node.closest('button') || card;
     start = {x: event.clientX, y: event.clientY, pointerId: event.pointerId, capture};
     cancelCurrentDrag = clear;
     capture.setPointerCapture(event.pointerId);
@@ -1779,8 +2011,10 @@ function refreshThemePreview(resetColors = false) {
   const sample = $('#theme-preview-name');
   sample.textContent = name || 'Collection';
   sample.style.color = accentOn(palette[3], '#49443f');
-  if (currentStyle === 'inn') {
-    paintInnLight(preview.querySelector('.inn-rays'), palette.slice(3), 0);
+  if (currentStyle === 'pixel') {
+    paintPixelLight(preview.querySelector('.inn-rays'), palette.slice(3), 1.7, palette[2]);
+  } else if (currentStyle === 'pasteinn') {
+    paintInnLight(preview.querySelector('.inn-rays'), palette.slice(3), 1.7, palette[0], palette[2]);
   }
   const motion = theme ? $('#collection-motion').value !== 'off' : inherited.motion;
   const explicit = theme ? $('#collection-motion').value === 'on' : inherited.motionOverride;
@@ -2359,11 +2593,20 @@ function entryTableNotes(source) {
 function refreshCardControls(card,source,projected){
   const liveImages=activeEntryImages(source),video=youtubeVideoId(source.url),media=Boolean(video||liveImages.length);
   const meta=card.querySelector(':scope > .source');
-  if(media){card.querySelector(':scope > .card-copy')?.remove();meta?.querySelector('.external-link')?.remove();}
+  if(media){card.querySelector('.card-copy')?.remove();meta?.querySelector('.external-link')?.remove();}
   else {
-    const current=card.querySelector(':scope > .card-copy'),key=JSON.stringify([projected.title,projected.body,source.url]);
-    if(card._textCopyKey!==key){const fresh=contextCopyButton({...source,title:projected.title,fullText:projected.body,images:[]},'card-copy');if(current)current.replaceWith(fresh);else card.append(fresh);card._textCopyKey=key;}
-    if(meta&&!meta.querySelector('.external-link'))meta.append(externalButton({...source,title:projected.title}));
+    let ext=meta?.querySelector('.external-link');
+    if(meta&&!ext){ext=externalButton({...source,title:projected.title});meta.append(ext);}
+    const current=card.querySelector('.card-copy'),key=JSON.stringify([projected.title,projected.body,source.url]);
+    if(card._textCopyKey!==key){
+      const fresh=contextCopyButton({...source,title:projected.title,fullText:projected.body,images:[]},'card-copy');
+      if(current)current.replaceWith(fresh);
+      else if(meta){if(ext)ext.before(fresh);else meta.append(fresh);}
+      else card.append(fresh);
+      card._textCopyKey=key;
+    } else if(current&&meta&&current.parentElement!==meta){
+      if(ext)ext.before(current);else meta.append(current);
+    }
   }
   const sourceLabel=meta?.querySelector('.source-label');if(sourceLabel)sourceLabel.textContent=video?'YouTube':webLink(source.url)?.hostname.replace(/^www\./,'')||(liveImages.length?'Image':'Note');
   const actions=card.querySelector(':scope > .content-actions'),actionKey=JSON.stringify([source.url,liveImages.length,projected.title,projected.body]);
@@ -2457,7 +2700,7 @@ function refreshCardImages(card, source) {
   const media = element('div', 'card-media' + (!images.length && !allowProvider ? ' media-without-image' : ''));
   if (video) {
     if (images.length || allowProvider) {
-      const image = element('img', 'photo video-thumbnail'); image.alt = `YouTube video: ${entryProjection(source).title}`; image.referrerPolicy = 'no-referrer';
+      const image = element('img', 'photo video-thumbnail'); image.alt = `YouTube video: ${entryProjection(source).title}`; image.referrerPolicy = 'no-referrer'; image.draggable = false;
       setSavedImage(image, images[0]?.path || null, {fallback:allowProvider ? `https://i.ytimg.com/vi/${video}/hqdefault.jpg` : null});
       if(images.length)followEntryImageAspect(image,media);
       image.addEventListener('error', () => image.hidden = true, {once:true}); media.append(image);
@@ -2788,6 +3031,16 @@ function updatePublicationBadge() {
   link.addEventListener('click',async()=>{if(await window.__inntakeCopyPublicationLink?.(rootId))successStatus('Shared link copied.');});
   badge.replaceChildren(link);
 }
+function sourceSearchText(source, item = itemData(source)) {
+  const cached = searchTextCache.get(source.id);
+  if (cached && cached.revision === item.revision && cached.title === source.title && cached.url === source.url
+      && cached.fullText === source.fullText && cached.notes === item.notes && cached.collection === item.collection) {
+    return cached.text;
+  }
+  const text = [source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description, source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text), item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || []].join(' ').toLowerCase();
+  searchTextCache.set(source.id, {revision: item.revision, title: source.title, url: source.url, fullText: source.fullText, notes: item.notes, collection: item.collection, text});
+  return text;
+}
 function render() {
   cancelCurrentDrag?.();
   restoreViewPreference();
@@ -2823,7 +3076,7 @@ function render() {
     const item = itemData(source);
     if (coreOnly && !item.core || activeCategory && item.category !== activeCategory || searchedEntryId && source.id !== searchedEntryId) return false;
     if (!words.length) return true;
-    const text = [source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description, source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text), item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || []].join(' ').toLowerCase();
+    const text = sourceSearchText(source, item);
     return words.every(word => text.includes(word));
   }).sort(compareSources);
   if(activeVideo){
@@ -3132,6 +3385,14 @@ function captureDraft() {
   if (!editing) return;
   const data = Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, key === 'core' ? input.checked : key === 'collections' ? checkedCollections() : key === 'impact' ? (input.value === '' ? null : Number(input.value)) : input.value]));
   data.revision = drafts.get(editing.id)?.revision ?? editorRevision;
+  if (!saving && data.revision === itemData(editing).revision && isDraftEquivalentToSaved(editing, data)) {
+    drafts.delete(editing.id);
+    clearTimeout(autosaveTimer);
+    persistDrafts();
+    updateDraftPreview(editing);
+    editorSaveState('Autosave on');
+    return;
+  }
   drafts.set(editing.id, data);
   updateDraftPreview(editing);
   persistDrafts();
@@ -3227,6 +3488,35 @@ for (const [key, , label] of categories) {
 }
 for (const input of Object.values(fields)) input.addEventListener('input', captureDraft);
 const editorCollectionPicker = $('#edit-collection-picker');
+const editorCollectionSearch = $('#edit-collection-search');
+editorCollectionSearch?.addEventListener('input', event => { event.stopPropagation(); filterEditorCollections(); });
+editorCollectionSearch?.addEventListener('change', event => event.stopPropagation());
+editorCollectionSearch?.addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  if (event.key === 'Escape' && editorCollectionSearch.value) {
+    event.preventDefault(); event.stopPropagation();
+    editorCollectionSearch.value = ''; filterEditorCollections();
+    return;
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault(); event.stopPropagation();
+    if (!editorCollectionSearch.value.trim()) return;
+    const first = ($('#edit-collection-options') || $('#edit-collections'))?.querySelector('.check:not([hidden]) input[type="checkbox"]');
+    if (!first) return;
+    first.checked = !first.checked;
+    first.dispatchEvent(new Event('change', {bubbles: true}));
+    first.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+});
+editorCollectionPicker.addEventListener('toggle', () => {
+  if (!editorCollectionSearch) return;
+  if (editorCollectionPicker.open) {
+    editorCollectionSearch.focus({preventScroll: true});
+  } else if (editorCollectionSearch.value) {
+    editorCollectionSearch.value = '';
+    filterEditorCollections();
+  }
+});
 document.addEventListener('pointerdown', event => { if (!editorCollectionPicker.contains(event.target)) editorCollectionPicker.open = false; });
 editorCollectionPicker.addEventListener('keydown', event => {
   if (event.key === 'Escape' && editorCollectionPicker.open) { event.stopPropagation(); editorCollectionPicker.open = false; editorCollectionPicker.querySelector('summary').focus(); }
@@ -4332,7 +4622,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
       try {
         const saved = JSON.parse(localStorage.getItem(`personal-library-drafts-${libraryId}`) || '[]');
         for (const [id, draft] of saved) if (draft && typeof draft === 'object') drafts.set(id, draft);
-        if (drafts.size) actionStatus('Recovered an unsaved draft. Open Notes / edit for the entry to review it.');
+        recoveredDraftNoticePending = drafts.size > 0;
       } catch { actionStatus('A saved browser draft could not be read. Existing library files are unaffected.'); }
     }
     // A save can begin while the fetch is in flight. Let its result win.
@@ -4375,6 +4665,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
     }
     updateFilters();
     render();
+    if (recoveredDraftNoticePending) { recoveredDraftNoticePending = false; showRecoveredDrafts(); }
     if (requestedItem) {
       const source = sources.find(item => item.id === requestedItem);
       requestedItem = null;
@@ -4401,8 +4692,46 @@ videoTitleLanguageSelect.addEventListener('change', event => {
   try { localStorage.setItem('inntake-video-title-language', event.target.value); }
   catch { videoTitleLanguageSelect.value = preferredVideoTitleLanguage(); actionStatus('Could not save the video title language on this device.'); }
 });
-$('#settings-open').addEventListener('click', () => { videoTitleLanguageSelect.value = preferredVideoTitleLanguage(); settingsDialog.showModal(); });
+function activateSettingsSection(section) {
+  const panes = [...(settingsDialog?.querySelectorAll('.settings-pane[data-settings-pane]') || [])];
+  if (!panes.length) return false;
+  const active = panes.find(pane => pane.dataset.settingsPane === section) || panes[0];
+  for (const pane of panes) pane.hidden = pane !== active;
+  for (const button of settingsDialog.querySelectorAll('#settings-nav button[data-settings-section]')) {
+    if (button.dataset.settingsSection === active.dataset.settingsPane) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  return true;
+}
+$('#settings-open').addEventListener('click', () => {
+  videoTitleLanguageSelect.value = preferredVideoTitleLanguage();
+  for (const button of settingsDialog.querySelectorAll('#settings-nav button[data-settings-target]')) {
+    const target = settingsDialog.querySelector(button.dataset.settingsTarget);
+    button.hidden = !target || target.hidden;
+  }
+  activateSettingsSection('appearance');
+  settingsDialog.showModal();
+});
 $('#settings-close').addEventListener('click', () => settingsDialog.close());
+function jumpToSettingsSection(selector) {
+  const target = settingsDialog?.querySelector(selector);
+  if (!target || target.hidden) return false;
+  const pane = target.closest?.('.settings-pane[data-settings-pane]');
+  if (pane) activateSettingsSection(pane.dataset.settingsPane);
+  if (target.tagName === 'DETAILS') target.open = true;
+  else { const panel = target.closest?.('details'); if (panel) panel.open = true; }
+  target.scrollIntoView?.({behavior: globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start'});
+  return true;
+}
+$('#settings-nav')?.addEventListener('click', event => {
+  const button = event.target?.closest?.('button[data-settings-target]');
+  if (!button) return;
+  if (button.dataset.settingsSection) activateSettingsSection(button.dataset.settingsSection);
+  jumpToSettingsSection(button.dataset.settingsTarget);
+});
+settingsDialog?.addEventListener('inntake-settings-section', event => {
+  if (typeof event.detail === 'string') activateSettingsSection(event.detail);
+});
 
 const backupDownload = $('#backup-download');
 const backupRestore = $('#backup-restore');
@@ -4753,6 +5082,7 @@ async function openShareDialog(collectionName) {
       if (panel) {
         panel.hidden = false;
         panel.open = true;
+        activateSettingsSection('sync');
         panel.scrollIntoView?.({block: 'nearest'});
       }
     },

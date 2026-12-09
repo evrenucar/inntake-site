@@ -1,0 +1,200 @@
+/* Minimal: whisper-quiet workspace with smallest crisp icons, minimal borders,
+   compact translucent buttons, and airy light-on-image media controls. */
+
+:root[data-library-style="minimal"] {
+  --ink: #eceff4;
+  --muted: #8b93a0;
+  --line: color-mix(in srgb, var(--ink) 8%, transparent);
+  --surface-tint: color-mix(in srgb, var(--card) 72%, transparent);
+  --surface-hover: color-mix(in srgb, var(--ink) 5%, var(--card));
+  accent-color: var(--accent);
+
+  & body {
+    background: var(--background);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    letter-spacing: -.006em;
+  }
+
+  /* Fully static, calm ambient backdrop for Minimal. */
+  & body > .ambient { opacity: .24; animation: none !important; }
+  & body > .ambient div { filter: blur(115px); animation: none !important; transition: none; }
+
+  & #library-sidebar {
+    background: color-mix(in srgb, var(--background) 92%, var(--card));
+    border-inline-end: 1px solid var(--line);
+  }
+
+  & .library-brand {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -.02em;
+    color: var(--ink);
+  }
+
+  & #view-title {
+    font-size: clamp(20px, 2.2vw, 26px);
+    font-weight: 600;
+    letter-spacing: -.025em;
+  }
+
+  /* Smallest crisp icons across sidebar, cards, editor, and headers. */
+  & .collection-icon,
+  & #view-title .collection-icon,
+  & #edit-collection-value .collection-icon,
+  & #edit-collections .collection-icon {
+    width: 14px;
+    height: 14px;
+    stroke-width: 1.5;
+  }
+  & .card .collection-tag .collection-icon { width: 12px; height: 12px; }
+
+  /* Borderless tonal cards with seamless text notes. */
+  & .card {
+    background: var(--surface-tint);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  & .card:hover {
+    background: var(--surface-hover);
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  }
+
+  & .card .source { font-size: 11px; opacity: .72; }
+  & .card .card-title { font-size: 15px; font-weight: 550; letter-spacing: -.012em; }
+  & .card .summary { font-size: 13px; color: var(--muted); }
+  & .card .note-label { display: none; }
+  & .card .attached-note {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    margin: 6px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  & .card .tag {
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+    border: 0;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  & .card .collection-tag { border: 0; background: transparent; padding-inline: 2px; font-size: 11px; }
+  & .card .card-media { border-radius: 6px; }
+
+  /* Compact, translucent buttons on cards and media (airy white-on-image look). */
+  & .card .card-actions-menu summary,
+  & .card .external-link,
+  & .card .card-copy {
+    border-color: transparent;
+    background: transparent;
+    opacity: .68;
+    transition: opacity 140ms ease, background-color 140ms ease;
+  }
+  & .card :is(.card-actions-menu summary, .external-link, .card-copy):hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+  & .card .card-media > :is(.media-external, .media-copy, .media-play) {
+    background: rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    color: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    opacity: .84;
+  }
+  & .card .card-media > .media-play { min-height: 28px; padding: 3px 9px; font-size: 11px; }
+  & .card .card-media > :is(.media-external, .media-copy) { width: 25px; height: 25px; min-height: 25px; font-size: 14px; }
+  & .card .card-media > :is(.media-external, .media-copy, .media-play):hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  & #search {
+    background: var(--surface-tint);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    font-size: 13.5px;
+    padding-block: 7px;
+  }
+  & #search:focus { border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--card); }
+
+  /* Smaller, quieter, less opaque header & toolbar buttons (single clean ::before face). */
+  & .capture-buttons > button {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    min-height: 36px;
+    padding: 4px 10px;
+    font-size: 12.5px;
+    border-radius: 6px;
+  }
+  & .capture-buttons > button::before { inset: 2px 0; }
+  & #capture-paste {
+    --capture-face: color-mix(in srgb, var(--accent) 72%, transparent);
+    --capture-border: transparent;
+    color: var(--capture-ink, #111214);
+    font-weight: 550;
+  }
+  & #capture-paste:hover:not(:disabled) { --capture-face: color-mix(in srgb, var(--accent) 90%, transparent); }
+  & #capture-open {
+    --capture-face: color-mix(in srgb, var(--ink) 6%, transparent);
+    --capture-border: transparent;
+    color: var(--ink);
+    opacity: .82;
+  }
+  & #capture-open:hover:not(:disabled) { opacity: 1; --capture-face: color-mix(in srgb, var(--ink) 11%, transparent); }
+
+  & .toolbar :is(select, summary),
+  & #settings-open,
+  & #navigation-toggle {
+    border-color: transparent;
+    background-color: transparent;
+    font-size: 12.5px;
+    opacity: .78;
+  }
+  & .toolbar :is(select, summary):hover,
+  & #settings-open:hover {
+    opacity: 1;
+    background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+  }
+  & .view-switch {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+    border-radius: 6px;
+    padding: 2px;
+  }
+  & .view-switch button { border: 0; border-radius: 4px; font-size: 11.5px; padding: 4px 8px; opacity: .75; }
+  & .view-switch button[aria-pressed="true"] {
+    opacity: 1;
+    background: color-mix(in srgb, var(--ink) 10%, var(--card));
+    color: var(--ink);
+  }
+
+  & .collection-row { border: 0; border-radius: 6px; min-height: 32px; }
+  & .collection-row:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+  & #library-sidebar .collection-row.selected {
+    background: color-mix(in srgb, var(--glow-a) 18%, color-mix(in srgb, var(--ink) 6%, transparent));
+  }
+  & .collection-count { font-size: 11px; opacity: .6; }
+
+  & :is(dialog, #editor, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    box-shadow: 0 12px 36px #00000045;
+  }
+  & #editor { border-radius: 0; border-block: 0; border-inline-end: 0; box-shadow: none; }
+  & #edit-collection-picker > summary { border-color: var(--line); background: var(--surface-tint); border-radius: 7px; }
+  & #settings-nav button { border-color: transparent; background: transparent; font-size: 12.5px; min-height: 34px; }
+  & #settings-nav button:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink); }
+  & #settings-nav button[aria-current="page"] { background: color-mix(in srgb, var(--ink) 9%, transparent); border-color: transparent; color: var(--ink); }
+
+  & #table-wrap { border: 0; background: transparent; }
+  & #table-wrap th { border-bottom: 1px solid var(--line); font-weight: 500; }
+  & #table-wrap td { border-bottom: 1px solid var(--line); }
+  & #empty { border: 0; background: var(--surface-tint); border-radius: 10px; }
+}

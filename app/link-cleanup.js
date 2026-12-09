@@ -3,6 +3,7 @@
   const common = ['fbclid', 'gclid', 'msclkid', 'mc_cid', 'mc_eid'];
   const youtube = ['si', 'is', 'feature', 'pp'];
   const instagram = ['igsh', 'igshid', 'ig_rid', 'ig_mid', 'bqrl', 'xtok'];
+  const twitter = ['s', 't'];
   function cleanUrl(value) {
     let url;
     try { url = new URL(value); } catch { return value; }
@@ -12,6 +13,7 @@
     const tracking = new Set(common);
     if (within('youtube.com') || within('youtu.be') || within('youtube-nocookie.com')) youtube.forEach(key => tracking.add(key));
     if (within('instagram.com')) instagram.forEach(key => tracking.add(key));
+    if (within('x.com') || within('twitter.com')) twitter.forEach(key => tracking.add(key));
     // Filter the original query rather than re-encoding timestamps, selectors or signed values.
     const hashAt = value.indexOf('#');
     const fragment = hashAt < 0 ? '' : value.slice(hashAt);

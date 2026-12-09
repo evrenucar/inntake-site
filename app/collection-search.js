@@ -19,7 +19,7 @@ function typoDistance(a,b,max){
   }return previous[b.length];
 }
 export function matchingCollections(rows,query,limit=60){
-  const cap=Math.max(0,Math.min(60,Number.isFinite(limit)?Math.floor(limit):60)),q=folded(query).trim(),words=q.split(/\s+/).filter(Boolean);if(!cap)return [];if(!q)return rows.slice(0,cap);
+  const cap=Math.max(0,Math.min(rows.length,Number.isFinite(limit)?Math.floor(limit):60)),q=folded(query).trim(),words=q.split(/\s+/).filter(Boolean);if(!cap)return [];if(!q)return rows.slice(0,cap);
   const fuzzyWords=q.match(/[\p{L}\p{N}]+/gu)||[],literal=[],pending=[];
   rows.forEach((row,index)=>{if(words.every(word=>row.key.includes(word)))literal.push({row,index,rank:row.nameKey===q?0:row.nameKey.startsWith(q)?1:2});else pending.push({row,index});});
   literal.sort((a,b)=>a.rank-b.rank||a.index-b.index);if(literal.length>=cap||!fuzzyWords.length||fuzzyWords.length>8)return literal.slice(0,cap).map(item=>item.row);

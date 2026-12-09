@@ -226,15 +226,32 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
   return {
     setReport(callback) { report = callback; },
     clearCredential,
-    async pullArchive({ifHeadNot, knownBlobs = {}, limit = 25} = {}) {
+    hasValidToken: () => epoch === broker.credentialEpoch && Boolean(token && token.expires - clock() > 60000),
+    async pullArchive({ifHeadNot, headOnly = false, knownBlobs = {}, limit = 64} = {}) {
+      if (headOnly && ifHeadNot) {
+        const current = await head();
+        if (current === ifHeadNot) return {unchanged: true, head: current, tree: manifest?.head === current ? manifest.tree : null};
+        return {unchanged: false, head: current};
+      }
       if (!manifest) report?.('Checking GitHub…', {phase: 'checking', completed: 0, total: 0});
       const remote = await readManifest();
       if (ifHeadNot && remote.head === ifHeadNot) return {unchanged: true, head: remote.head, tree: remote.tree};
       const missing = Object.entries(remote.blobShas).filter(([path, id]) => knownBlobs[path] !== id);
       // Notes/settings can be previewed only after their complete verified set.
-      // Keep attachment order stable after that set; the full install is unchanged.
+      // Prioritize primary entry images right after metadata; the full install is unchanged.
       const metadata = missing.filter(([path]) => path === 'collections.json' || path.startsWith('entries/'));
-      const selected = (metadata.length ? metadata : missing).slice(0, Math.max(1, Math.min(25, limit)));
+      let ordered;
+      if (metadata.length) {
+        ordered = metadata;
+      } else {
+        const images = [], other = [];
+        for (const entry of missing) {
+          if (/^sources\/[^/]+\/image\.[^/]+$/i.test(entry[0])) images.push(entry);
+          else other.push(entry);
+        }
+        ordered = images.length ? [...images, ...other] : other;
+      }
+      const selected = ordered.slice(0, Math.max(1, Math.min(64, limit)));
       const files = new Array(selected.length);
       const total = Object.keys(remote.blobShas).length;
       let completed = total - missing.length, lastReport = -Infinity;
@@ -244,28 +261,56 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         report?.('Downloading library · ' + completed + '/' + total, {phase: 'downloading', completed, total});
       };
       progress(true);
-      let next = 0, failure;
-      await Promise.all(Array.from({length: Math.min(4, selected.length)}, async () => {
-        while (next < selected.length && !failure) {
-          const index = next++, [path, id] = selected[index];
-          try {
-            let bytes = await store.readValue('blobs', id);
-            if (!bytes) {
-              const blob = await request('/git/blobs/' + id);
-              if (blob.sha !== id || blob.encoding !== 'base64' || typeof blob.content !== 'string' || blob.size > maxFile || blob.content.length > maxFile * 1.5) throw Error('GitHub returned an unreadable or oversized file.');
-              bytes = await decode(blob.content, yieldForInput);
-              if (bytes.length !== blob.size || bytes.length > maxFile || await blobHash(bytes) !== id) throw Error('Git blob verification failed for ' + path);
-              // A failed page must not discard already verified downloads. The
-              // visible library is still committed only after the whole snapshot.
-              await store.writeValues('blobs', [[id, bytes]]);
-            }
-            // This adapter runs in the same browser as its consumer. Keep the
-            // verified bytes instead of encoding and decoding every image again.
-            files[index] = {path, bytes, sha256: await digest(bytes), persisted: true};
-            completed++; progress(false);
-          } catch (error) { failure = error; }
+      const cachedMap = typeof store.readValues === 'function'
+        ? await store.readValues('blobs', selected.map(([, id]) => id))
+        : null;
+      const inflightBlobs = new Map();
+      const pendingWrites = new Map();
+      let flushing = Promise.resolve();
+      const flushWrites = () => {
+        if (!pendingWrites.size) return flushing;
+        const batch = [...pendingWrites];
+        pendingWrites.clear();
+        flushing = flushing.then(() => store.writeValues('blobs', batch));
+        return flushing;
+      };
+      const fetchVerifiedBlob = (path, id) => {
+        let work = inflightBlobs.get(id);
+        if (!work) {
+          work = (async () => {
+            const blob = await request('/git/blobs/' + id);
+            if (blob.sha !== id || blob.encoding !== 'base64' || typeof blob.content !== 'string' || blob.size > maxFile || blob.content.length > maxFile * 1.5) throw Error('GitHub returned an unreadable or oversized file.');
+            const bytes = await decode(blob.content, yieldForInput);
+            if (bytes.length !== blob.size || bytes.length > maxFile || await blobHash(bytes) !== id) throw Error('Git blob verification failed for ' + path);
+            // A failed page must not discard already verified downloads. The
+            // visible library is still committed only after the whole snapshot.
+            pendingWrites.set(id, bytes);
+            if (pendingWrites.size >= 20) await flushWrites();
+            return bytes;
+          })();
+          inflightBlobs.set(id, work);
         }
-      }));
+        return work;
+      };
+      let next = 0, failure;
+      try {
+        await Promise.all(Array.from({length: Math.min(6, selected.length)}, async () => {
+          while (next < selected.length && !failure) {
+            const index = next++, [path, id] = selected[index];
+            try {
+              let bytes = cachedMap ? cachedMap.get(id) : await store.readValue('blobs', id);
+              if (!bytes) bytes = await fetchVerifiedBlob(path, id);
+              // This adapter runs in the same browser as its consumer. Keep the
+              // verified bytes instead of encoding and decoding every image again.
+              files[index] = {path, bytes, gitSha: id, persisted: true};
+              completed++; progress(false);
+            } catch (error) { failure = error; }
+          }
+        }));
+      } finally {
+        if (failure) await flushWrites().catch(() => {});
+        else await flushWrites();
+      }
       if (failure) throw failure;
       progress(true);
       return {...remote, files, partial: missing.length > files.length};
@@ -320,6 +365,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         report?.('Uploading library · ' + staged.size + '/' + records.length, {phase: 'uploading', completed: staged.size, total: records.length});
       };
       progress(true);
+      let uploadedBlobs = 0;
       for (const {path, bytes, id, content} of records) {
         expected.set(path, id);
         const alreadyStored = current.blobShas[path] === id || checkpoint.blobs[id] === true;
@@ -332,6 +378,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         if (!alreadyStored) {
           const result = await write('/git/blobs', 'POST', {encoding: 'base64', content: await base64(bytes, yieldForInput)}, expectedHead);
           if (hash(result.sha) !== id) throw Error('GitHub returned a different file checksum.');
+          uploadedBlobs++;
           checkpoint.blobs[id] = true;
           await store.writeValues('state', [['directUpload', checkpoint]]);
         }
@@ -339,7 +386,7 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
         staged.add(path); progress(false);
       }
       for (const path of deletions) { tree.push({path, mode: '100644', type: 'blob', sha: null}); expected.delete(path); }
-      if (await head() !== expectedHead) throw conflict();
+      if (uploadedBlobs > 0 && await head() !== expectedHead) throw conflict();
       let uploadedTree = current.tree, chunk = [], chunkBytes = 128;
       async function uploadChunk() {
         if (!chunk.length) return;
@@ -362,7 +409,6 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       if (await head() !== expectedHead) throw conflict();
       const commit = await write('/git/commits', 'POST', {message, tree: uploadedTree, parents: current.head ? [current.head] : []}, expectedHead);
       const committed = hash(commit.sha);
-      if (await head() !== expectedHead) throw conflict();
       if (expectedHead) await write(writeRefPath, 'PATCH', {sha: committed, force: false}, expectedHead);
       else await write('/git/refs', 'POST', {ref: 'refs/heads/' + branch, sha: committed}, expectedHead);
       manifest = null;

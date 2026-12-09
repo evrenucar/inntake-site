@@ -1,0 +1,283 @@
+/* Pixel inntake: clean grainy pixel-art workspace inspired by the inntake.app room.
+   Curved 8-bit pixel corners, fine monochrome analog grain, soft organic sunrays
+   with fireflies, pixelated icons, and full support for custom icons & colors. */
+
+@font-face {
+  font-family: 'Inn Pixel';
+  src: url(data:font/woff2;base64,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) format('woff2');
+  font-display: swap;
+}
+
+:root[data-library-style="pixel"] {
+  --ink: #ffecd0;
+  --muted: #c9b296;
+  --line: #614736;
+  --px-b: color-mix(in srgb, var(--line) 82%, var(--glow-a));
+  --px-lo: #120b08;
+  --display: 'Inn Pixel', ui-monospace, monospace;
+  /* True 8-bit curved pixel-rounded corner clip (midpoint arc: 8px -> 4px -> 2px -> 0). */
+  --px-clip-lg: polygon(
+    8px 0, calc(100% - 8px) 0,
+    calc(100% - 8px) 2px, calc(100% - 4px) 2px,
+    calc(100% - 4px) 4px, calc(100% - 2px) 4px,
+    calc(100% - 2px) 8px, 100% 8px,
+    100% calc(100% - 8px), calc(100% - 2px) calc(100% - 8px),
+    calc(100% - 2px) calc(100% - 4px), calc(100% - 4px) calc(100% - 4px),
+    calc(100% - 4px) calc(100% - 2px), calc(100% - 8px) calc(100% - 2px),
+    calc(100% - 8px) 100%, 8px 100%,
+    8px calc(100% - 2px), 4px calc(100% - 2px),
+    4px calc(100% - 4px), 2px calc(100% - 4px),
+    2px calc(100% - 8px), 0 calc(100% - 8px),
+    0 8px, 2px 8px, 2px 4px, 4px 4px, 4px 2px, 8px 2px
+  );
+  --px-clip-sm: polygon(
+    4px 0, calc(100% - 4px) 0,
+    calc(100% - 4px) 2px, calc(100% - 2px) 2px,
+    calc(100% - 2px) 4px, 100% 4px,
+    100% calc(100% - 4px), calc(100% - 2px) calc(100% - 4px),
+    calc(100% - 2px) calc(100% - 2px), calc(100% - 4px) calc(100% - 2px),
+    calc(100% - 4px) 100%, 4px 100%,
+    4px calc(100% - 2px), 2px calc(100% - 2px),
+    2px calc(100% - 4px), 0 calc(100% - 4px),
+    0 4px, 2px 4px, 2px 2px, 4px 2px
+  );
+  /* Exact 2px curved pixel border (4 edges + 8 rounded shoulder pixels, zero double border). */
+  --px-border-img:
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b)),
+    linear-gradient(var(--px-b), var(--px-b));
+  --px-border-size:
+    calc(100% - 16px) 2px,
+    calc(100% - 16px) 2px,
+    2px calc(100% - 16px),
+    2px calc(100% - 16px),
+    4px 2px, 2px 4px,
+    4px 2px, 2px 4px,
+    4px 2px, 2px 4px,
+    4px 2px, 2px 4px;
+  --px-border-pos:
+    8px 0,
+    8px 100%,
+    0 8px,
+    100% 8px,
+    4px 2px, 2px 4px,
+    calc(100% - 4px) 2px, calc(100% - 2px) 4px,
+    4px calc(100% - 2px), 2px calc(100% - 4px),
+    calc(100% - 4px) calc(100% - 2px), calc(100% - 2px) calc(100% - 4px);
+  accent-color: var(--accent);
+
+  & body {
+    background-color: var(--background);
+    background-image:
+      radial-gradient(color-mix(in srgb, var(--ink) 4%, transparent) 1px, transparent 1px);
+    background-size: 16px 16px;
+    color: var(--ink);
+  }
+
+  /* Fine monochrome analog film grain — clean, natural, zero muddy color static. */
+  & body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: .065;
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjAwIDIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48ZmlsdGVyIGlkPSJnIj48ZmVUdXJidWxlbmNlIHR5cGU9ImZyYWN0YWxOb2lzZSIgYmFzZUZyZXF1ZW5jeT0iMS40NSIgbnVtT2N0YXZlcz0iMiIgc3RpdGNoVGlsZXM9InN0aXRjaCIvPjxmZUNvbG9yTWF0cml4IHR5cGU9InNhdHVyYXRlIiB2YWx1ZXM9IjAiLz48L2ZpbHRlcj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWx0ZXI9InVybCgjZykiLz48L3N2Zz4=");
+  }
+
+  /* Animated pixel-art sunbeams & drifting fireflies layered softly over the room. */
+  & body > .ambient { opacity: .92; }
+  & body > .ambient div { opacity: .18; filter: blur(105px); }
+  & .ambient .inn-rays { display: block; position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; opacity: .88; }
+
+  & #library-sidebar {
+    background-color: color-mix(in srgb, var(--background) 84%, var(--card));
+    border-inline-end: 2px solid var(--px-b);
+  }
+
+  & .library-brand {
+    font: 400 30px/1 var(--display);
+    letter-spacing: .02em;
+    color: var(--accent);
+    text-shadow: 2px 2px 0 var(--px-lo);
+  }
+  & .library-brand span { font: 12px/1.4 system-ui, sans-serif; color: var(--muted); text-shadow: none; }
+
+  & #view-title {
+    font: 400 clamp(30px, 3.4vw, 44px)/1.02 var(--display);
+    letter-spacing: .01em;
+    color: var(--ink);
+    text-shadow: 2px 2px 0 var(--px-lo);
+  }
+  &[data-collection-active] #view-title { color: var(--accent); }
+
+  /* Cards with true curved 8-bit pixel corners painted on ::before so .card
+     never clips or traps position:fixed card-action popovers. */
+  & .card {
+    position: relative;
+    isolation: isolate;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 20px;
+    box-shadow: none;
+  }
+  & .card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background-color: color-mix(in srgb, var(--card) 92%, transparent);
+    clip-path: var(--px-clip-lg);
+    background-image: var(--px-border-img);
+    background-size: var(--px-border-size);
+    background-position: var(--px-border-pos);
+    background-repeat: no-repeat;
+    transition: background-color 120ms ease-out;
+  }
+  & .card:hover::before {
+    --px-b: var(--accent);
+    background-color: color-mix(in srgb, var(--card) 96%, var(--accent) 4%);
+  }
+  & .card:has(.card-actions-menu[open]) { z-index: 20; }
+  & .card.floating-video { background-color: var(--card); border: 2px solid var(--px-b); border-radius: 2px; padding: 0; }
+  & .card.floating-video::before { display: none; }
+
+  /* Seamless card notes — natural text on the card, no inner box or "Your notes" label. */
+  & .card .note-label { display: none; }
+  & .card .attached-note {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    margin: 6px 0 0;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+
+  & .card .card-title {
+    font: 400 1.44rem/1.1 var(--display);
+    letter-spacing: .01em;
+    color: var(--ink);
+  }
+  & .card .source {
+    border-bottom: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
+    padding-bottom: 7px;
+  }
+  & .card .card-media:not(.viewport-player) { border-radius: 0; clip-path: var(--px-clip-sm); border: 1px solid #00000040; }
+
+  & :is(.filter-panel, .collection-menu-options, .card-actions-menu > div, #table-wrap, #edit-collections, #action-status, #drag-feedback) {
+    background-color: var(--card);
+    border: 0;
+    border-radius: 0;
+    clip-path: var(--px-clip-lg);
+    background-image: var(--px-border-img);
+    background-size: var(--px-border-size);
+    background-position: var(--px-border-pos);
+    background-repeat: no-repeat;
+    box-shadow: none;
+  }
+  & :is(.collection-menu-options, .card-actions-menu > div) { padding: 8px; }
+  & dialog {
+    background-color: var(--card);
+    border: 2px solid var(--px-b);
+    border-radius: 4px;
+    box-shadow: none;
+  }
+  & #editor {
+    background: var(--card);
+    border-inline-start: 2px solid var(--px-b);
+    border-radius: 0;
+  }
+
+  /* Keep .collection-row free of clip-path/transform so its 3-dot .collection-menu-options popover opens unclipped. */
+  & .collection-row {
+    border: 1px solid transparent;
+    border-radius: 3px;
+    transition: background-color 100ms ease-out;
+  }
+  & .collection-row:hover {
+    background: color-mix(in srgb, var(--card) 72%, transparent);
+  }
+  & #library-sidebar .collection-row.selected {
+    background: color-mix(in srgb, var(--glow-a) 26%, var(--card));
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+  }
+
+  & #search, & .toolbar :is(select, summary), & .view-switch {
+    border: 2px solid var(--px-b);
+    border-radius: 0;
+    clip-path: var(--px-clip-sm);
+    background-color: color-mix(in srgb, var(--background) 45%, var(--card));
+  }
+  & .toolbar > .browse-controls > select { padding-left: 10px; }
+
+  /* Single clean pixel face via --capture-* tokens (no double borders). */
+  & .capture-buttons > button { border: 0; background: transparent; box-shadow: none; border-radius: 0; }
+  & .capture-buttons > button::before { clip-path: var(--px-clip-sm); border-width: 2px; }
+  & #capture-paste {
+    --capture-face: var(--accent);
+    --capture-border: color-mix(in srgb, var(--accent) 72%, #000);
+    --capture-shadow: inset 0 2px 0 #ffffff42, inset 0 -2px 0 #00000033;
+    color: var(--capture-ink, #1c1410);
+  }
+  & #capture-open {
+    --capture-face: color-mix(in srgb, var(--background) 45%, var(--card));
+    --capture-border: var(--px-b);
+    --capture-shadow: none;
+  }
+
+  & .view-switch button { border-radius: 0; clip-path: var(--px-clip-sm); }
+  & .view-switch button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--accent) 22%, var(--card));
+    color: var(--accent);
+  }
+
+  /* Pixelated icons across collections, sidebar, headers, Settings nav, and controls. */
+  & svg.collection-icon,
+  & #library-sidebar svg,
+  & #settings-nav svg,
+  & #navigation-toggle svg,
+  & #settings-close svg {
+    filter: url(#pixelate-icon);
+    shape-rendering: crispEdges;
+    stroke-linecap: square;
+    stroke-linejoin: miter;
+    stroke-width: 1.9;
+  }
+
+  & :is(h2, h3, #editor-title, #settings-title) {
+    font-family: var(--display);
+    font-weight: 400;
+    letter-spacing: .01em;
+  }
+
+  & #table-wrap th {
+    font: 400 16px/1.1 var(--display);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--background) 60%, var(--card));
+    border-bottom: 2px solid var(--line);
+  }
+  & #table-wrap tbody tr:nth-child(even) { background: color-mix(in srgb, var(--ink) 3%, transparent); }
+  & #settings-nav button { border-radius: 0; clip-path: var(--px-clip-sm); }
+  & #settings-nav button[aria-current="page"] { background: color-mix(in srgb, var(--accent) 20%, var(--card)); border-color: var(--accent); color: var(--ink); }
+  & .settings-group, & #settings-dialog #github-sync-panel { border-radius: 0; border-width: 2px; border-color: var(--px-b); }
+  & #empty { border: 2px dashed var(--line); border-radius: 0; clip-path: var(--px-clip-lg); background: color-mix(in srgb, var(--card) 55%, transparent); }
+  & #image-viewer { background: var(--background); }
+  & ::selection { background: var(--accent); color: var(--px-lo); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-library-style="pixel"] .card::before { transition: none; }
+}

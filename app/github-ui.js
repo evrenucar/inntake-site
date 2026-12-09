@@ -2,7 +2,7 @@ import {mounted, notifyConnectionChange, notifySyncOptions, readValue, writeValu
 import {workspaceAccount, invalidateWorkspaceConnection} from './workspace-owner.js';
 import {syncWorkspace, syncWorkspaceViaService} from './github-sync.js';
 import {autoSync} from './github-schedule.js';
-import {createServiceClient, mountGitHubConnect} from './github-connect.js';
+import {getSharedServiceClient, mountGitHubConnect} from './github-connect.js';
 import {createConnectionUpgrade} from './github-upgrade.js';
 import {renderSyncConflict} from './sync-conflicts.js';
 
@@ -209,7 +209,7 @@ window.addEventListener('inntake-other-tab-synced', async () => {
 });
 window.addEventListener('online', () => { if (issue === 'offline') issue = ''; renderSyncState(); scheduler.schedule(); });
 window.addEventListener('offline', () => { scheduler.stop(); renderSyncState(); if (connected) report('Offline · changes saved on this device'); });
-document.addEventListener('visibilitychange', () => scheduler.schedule());
+document.addEventListener('visibilitychange', () => { if (document.hidden) scheduler.stop(); else scheduler.schedule(); });
 window.addEventListener('pageshow', () => scheduler.schedule());
 automatic.addEventListener('change', async () => { await options(); renderSyncState(); notifySyncOptions(); scheduler.schedule(); });
 window.addEventListener('inntake-sync-options', async () => {
@@ -273,7 +273,7 @@ confirmUpgrade.addEventListener('click', async () => {
     await serviceController.manualSync();
   } catch (error) { report(error.message || 'Could not connect this device.'); }
 });
-const serviceClient = createServiceClient({workspaceAccount, invalidateWorkspaceConnection});
+const serviceClient = getSharedServiceClient({workspaceAccount, invalidateWorkspaceConnection});
 if (connectRoot) {
   serviceController = mountGitHubConnect(connectRoot, {
     client: serviceClient,
@@ -315,7 +315,11 @@ if (connectRoot) {
     },
     onServiceAvailability: (available, health) => {
       serviceAvailable = available;
-      window.dispatchEvent(new CustomEvent('inntake-service-capabilities', {detail: {collectionSharing: available && health?.collectionSharing !== false}}));
+      window.dispatchEvent(new CustomEvent('inntake-service-capabilities', {detail: {
+        collectionSharing: available && health?.collectionSharing !== false,
+        linkPreviews: available && health?.linkPreviews === true,
+        publicPlaylistRelay: available && health?.publicPlaylistRelay === true,
+      }}));
       serviceModeActive = (available || serviceModeActive) && (upgrading || (!connected && !bound));
       renderUpgrade();
     },

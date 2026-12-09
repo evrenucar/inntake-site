@@ -118,7 +118,7 @@
     .media-play { position: absolute; bottom: 10px; left: 10px; background: #191919ed; color: white; border-color: #ffffff55; font-size: 12px; min-height: 34px; }
     .context-copy { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border-radius: 6px; font-size: 18px; }
     .media-copy { position: absolute; bottom: 10px; right: 10px; color: white; background: #191919ed; border-color: #ffffff55; }
-    .card-copy { float: right; margin: 2px 0 10px 10px; color: var(--muted); }
+    .card-copy { flex: none; float: none; width: 28px; height: 28px; margin: 0 0 0 auto; font-size: 16px; color: var(--muted); }
     .player-stop, .player-fullscreen { position: absolute; top: 9px; background: #191919ed; color: white; width: 28px; height: 28px; padding: 0; border-radius: 6px; font-size: 18px; }
     .player-stop { left: 9px; }
     .player-fullscreen { right: 44px; }
@@ -139,8 +139,9 @@
     .viewport-player :is(.player-fullscreen, .media-external) { position: static; margin: 4px; min-width: 44px; min-height: 44px; }
     .viewport-player .media-external { grid-area: 1 / 1; justify-self: start; }
     .viewport-player .player-fullscreen { grid-area: 1 / 2; width: auto; padding: 0 12px; font-size: 14px; }
-    .source { align-items: center; }
+    .source { align-items: center; gap: 6px; }
     .source .external-link { flex: none; margin-left: auto; }
+    .source .card-copy + .external-link { margin-left: 0; }
     .compact-note { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; max-height: 100px; }
     .summary { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
     .collection-tag { color: #dfdcd0; }

@@ -118,6 +118,42 @@ export function createArchivePush(request, {pause = ms => new Promise(resolve =>
   };
 }
 
+let sharedCsrfToken = null;
+export function getSharedCsrfToken() { return sharedCsrfToken; }
+export function setSharedCsrfToken(token) {
+  sharedCsrfToken = typeof token === 'string' && token ? token : null;
+}
+
+let sharedServiceClient = null;
+let sharedServiceOptions = null;
+export function getSharedServiceClient(options = {}) {
+  const {network, origin, getCsrfToken, setCsrfToken, workspaceAccount, invalidateWorkspaceConnection} = options;
+  const isDefault = network === undefined && origin === undefined && getCsrfToken === undefined && setCsrfToken === undefined;
+  if (!isDefault) return createServiceClient(options);
+  if (sharedServiceClient && (!workspaceAccount || !sharedServiceOptions.workspaceAccount || sharedServiceOptions.workspaceAccount === workspaceAccount)) {
+    if (workspaceAccount && !sharedServiceOptions.workspaceAccount) {
+      sharedServiceOptions = {workspaceAccount, invalidateWorkspaceConnection: invalidateWorkspaceConnection || sharedServiceOptions.invalidateWorkspaceConnection};
+      sharedServiceClient = createServiceClient({
+        workspaceAccount: sharedServiceOptions.workspaceAccount,
+        invalidateWorkspaceConnection: () => sharedServiceOptions.invalidateWorkspaceConnection?.(),
+        getCsrfToken: getSharedCsrfToken,
+        setCsrfToken: setSharedCsrfToken,
+      });
+    } else if (invalidateWorkspaceConnection && !sharedServiceOptions.invalidateWorkspaceConnection) {
+      sharedServiceOptions.invalidateWorkspaceConnection = invalidateWorkspaceConnection;
+    }
+    return sharedServiceClient;
+  }
+  sharedServiceOptions = {workspaceAccount, invalidateWorkspaceConnection};
+  sharedServiceClient = createServiceClient({
+    workspaceAccount: sharedServiceOptions.workspaceAccount,
+    invalidateWorkspaceConnection: () => sharedServiceOptions.invalidateWorkspaceConnection?.(),
+    getCsrfToken: getSharedCsrfToken,
+    setCsrfToken: setSharedCsrfToken,
+  });
+  return sharedServiceClient;
+}
+
 export function createServiceClient({
   network = globalThis.fetch?.bind(globalThis),
   origin = resolveServiceOrigin(),
@@ -128,15 +164,24 @@ export function createServiceClient({
   if (typeof network !== 'function') throw new Error('Network fetch implementation is required.');
   let csrfToken = getCsrfToken?.() || null;
   let transport = null;
+  let cachedHealth = null;
+  let probingHealth = null;
+  let cachedStatus = null;
+  let statusInFlight = null;
   let credentialEpoch = 0;
   const credentialListeners = new Set();
   function clearSyncCredentials() {
     credentialEpoch++;
     transport = null;
+    cachedStatus = null;
+    statusInFlight = null;
     for (const clear of credentialListeners) clear();
   }
   globalThis.window?.addEventListener?.('inntake-connection-changed', clearSyncCredentials);
 
+  function readCsrf() {
+    return csrfToken || getCsrfToken?.() || null;
+  }
   function updateCsrf(token) {
     if (typeof token === 'string' && token) {
       csrfToken = token;
@@ -187,42 +232,57 @@ export function createServiceClient({
     } finally { clearTimeout(timer); }
   }
 
-  async function probeHealth() {
-    transport = null;
-    try {
-      const {response, data} = await serviceResponse('/api/health', {
-        method: 'GET',
-        cache: 'no-store',
-        credentials: credentialsMode(),
-        redirect: 'error',
-        referrerPolicy: 'no-referrer',
-      });
-      if (!response.ok) return {available: false, status: response.status, app: null};
-      if (!data || data.app !== 'inntake-library-access') {
-        return {available: false, status: response.status, app: data?.app || null};
-      }
-      const declaredTransport = data.capabilities?.transport;
-      const nonLiveArchive = data.providerMode === 'simulation' || data.simulated === true || (data.providerMode === 'live' && data.liveConfigured === false);
-      transport = declaredTransport === 'github-direct' ? 'github-direct' :
-        nonLiveArchive && (declaredTransport === undefined || declaredTransport === 'archive') ? 'archive' : null;
-      return {
-        available: true,
-        app: data.app,
-        version: data.version,
-        libraryId: data.libraryId || null,
-        providerMode: data.providerMode || 'live',
-        simulated: data.simulated === true,
-        liveConfigured: data.liveConfigured === true,
-        collectionSharing: data.capabilities?.collectionSharing !== false,
-        transport,
-      };
-    } catch (error) {
-      return {available: false, status: 0, app: null, error: error?.message || 'Service unreachable.', code: error.code, stage: error.stage};
+  async function probeHealth(force = false) {
+    if (!force && cachedHealth?.available) {
+      transport = cachedHealth.transport;
+      return cachedHealth;
     }
+    if (!force && probingHealth) return probingHealth;
+    const work = (async () => {
+      transport = null;
+      cachedHealth = null;
+      try {
+        const {response, data} = await serviceResponse('/api/health', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: credentialsMode(),
+          redirect: 'error',
+          referrerPolicy: 'no-referrer',
+        });
+        if (!response.ok) return {available: false, status: response.status, app: null};
+        if (!data || data.app !== 'inntake-library-access') {
+          return {available: false, status: response.status, app: data?.app || null};
+        }
+        const declaredTransport = data.capabilities?.transport;
+        const nonLiveArchive = data.providerMode === 'simulation' || data.simulated === true || (data.providerMode === 'live' && data.liveConfigured === false);
+        transport = declaredTransport === 'github-direct' ? 'github-direct' :
+          nonLiveArchive && (declaredTransport === undefined || declaredTransport === 'archive') ? 'archive' : null;
+        cachedHealth = {
+          available: true,
+          app: data.app,
+          version: data.version,
+          libraryId: data.libraryId || null,
+          providerMode: data.providerMode || 'live',
+          simulated: data.simulated === true,
+          liveConfigured: data.liveConfigured === true,
+          collectionSharing: data.capabilities?.collectionSharing !== false,
+          linkPreviews: data.capabilities?.linkPreviews === true,
+          publicPlaylistRelay: data.capabilities?.publicPlaylistRelay === true,
+          transport,
+        };
+        return cachedHealth;
+      } catch (error) {
+        return {available: false, status: 0, app: null, error: error?.message || 'Service unreachable.', code: error.code, stage: error.stage};
+      }
+    })();
+    probingHealth = work;
+    try { return await work; } finally { if (probingHealth === work) probingHealth = null; }
   }
 
   async function ensureSession(force = false) {
-    if (csrfToken && !force) return {csrfToken};
+    if (force) { csrfToken = null; setCsrfToken?.(null); }
+    const existing = !force ? readCsrf() : null;
+    if (existing) { csrfToken = existing; return {csrfToken: existing}; }
     const {response, data} = await serviceResponse('/api/auth/session', {
       method: 'GET',
       cache: 'no-store',
@@ -245,11 +305,16 @@ export function createServiceClient({
   async function request(path, {method = 'GET', body, retriedCsrf = false, timeoutMs = 30000} = {}) {
     const upper = method.toUpperCase();
     const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(upper);
-    if (mutating && !csrfToken) await ensureSession();
+    if (mutating) {
+      cachedStatus = null;
+      statusInFlight = null;
+      if (!readCsrf()) await ensureSession();
+    }
     const headers = {Accept: 'application/json'};
+    const activeCsrf = readCsrf();
     if (mutating) {
       headers['Content-Type'] = 'application/json';
-      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      if (activeCsrf) headers['X-CSRF-Token'] = activeCsrf;
     }
     const init = {
       method: upper,
@@ -263,6 +328,7 @@ export function createServiceClient({
 
     const {response, data} = await serviceResponse(path, init, timeoutMs);
     updateCsrf(data?.csrfToken);
+    if (mutating) { cachedStatus = null; statusInFlight = null; }
 
     if (!response.ok) {
       if (mutating && response.status === 403 && data?.code === 'csrf_failed' && !retriedCsrf) {
@@ -325,12 +391,31 @@ export function createServiceClient({
     getPublicationToken: binding => request('/api/github/publication/token', {method: 'POST', body: binding}),
     ensureSession,
     request,
-    getStatus: async () => {
-      const status = await request('/api/github/status');
-      if (!status || typeof status !== 'object' || typeof status.connected !== 'boolean')
-        throw Object.assign(new Error('The sign-in service returned an invalid account response. Changes are saved on this device.'), {code: 'service_payload', stage: 'service_status'});
-      await workspaceAccount?.observeSession?.(status);
-      return status;
+    getStatus: async ({force = false} = {}) => {
+      const now = Date.now();
+      const epoch = credentialEpoch;
+      const gen = workspaceAccount?.generation?.();
+      if (!force && cachedStatus && now - cachedStatus.at < 2500 &&
+          cachedStatus.epoch === epoch && cachedStatus.generation === gen) {
+        return cachedStatus.value;
+      }
+      if (!force && statusInFlight && statusInFlight.epoch === epoch && statusInFlight.generation === gen) {
+        return statusInFlight.promise;
+      }
+      const pending = {epoch, generation: gen, promise: null};
+      pending.promise = (async () => {
+        const status = await request('/api/github/status');
+        if (!status || typeof status !== 'object' || typeof status.connected !== 'boolean')
+          throw Object.assign(new Error('The sign-in service returned an invalid account response. Changes are saved on this device.'), {code: 'service_payload', stage: 'service_status'});
+        await workspaceAccount?.observeSession?.(status);
+        const postGen = workspaceAccount?.generation?.();
+        if (credentialEpoch === epoch) {
+          cachedStatus = {value: status, at: Date.now(), epoch: credentialEpoch, generation: postGen};
+        }
+        return status;
+      })();
+      statusInFlight = pending;
+      try { return await pending.promise; } finally { if (statusInFlight === pending) statusInFlight = null; }
     },
     getOnboarding: () => request('/api/github/onboarding'),
     updateOnboarding: patch => request('/api/github/onboarding', {method: 'PATCH', body: patch}),
@@ -344,7 +429,12 @@ export function createServiceClient({
     createPrivateLibrary: payload => setupRequest('/api/github/repo/create', payload, true),
     bindExistingRepository: payload => setupRequest('/api/github/repo/bind', payload, true),
     unbindRepository: async () => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/github/repo/unbind', {method: 'POST', body: {}}); },
-    logout: async () => { invalidateWorkspaceConnection?.(); clearSyncCredentials(); return request('/api/auth/logout', {method: 'POST', body: {}}); },
+    logout: async () => {
+      invalidateWorkspaceConnection?.(); clearSyncCredentials();
+      const res = await request('/api/auth/logout', {method: 'POST', body: {}});
+      csrfToken = null; setCsrfToken?.(null);
+      return res;
+    },
     syncState: jobId => request('/api/github/sync/state' + (jobId ? '?job=' + encodeURIComponent(jobId) : ''), {timeoutMs: 6000}),
     syncCanonical: payload => request('/api/github/sync', {method: 'POST', body: payload || {}, timeoutMs: payload?.background ? 10000 : 60000}),
     pullArchive: payload => request('/api/github/sync/pull', {method: 'POST', body: payload || {}, timeoutMs: 60000}),
@@ -488,6 +578,31 @@ export function mountGitHubConnect(container, {
   const canBindRepository = installation => installation.eligible && installation.permissions?.contents === 'write';
   const canCreateRepository = installation => canBindRepository(installation) && installation.eligibleForCreate;
 
+  async function loadRepositoriesForSelected() {
+    const previousRepo = selectedRepoFullName;
+    repositories = [];
+    selectedRepoFullName = '';
+    const create = serviceStatus?.onboarding?.intent?.mode === 'create' && !serviceStatus?.onboarding?.fallback;
+    if (!serviceStatus?.connected || create || !selectedInstId) return;
+    try {
+      const result = await client.listInstallationRepositories(selectedInstId);
+      repositories = (result.repositories || []).filter(r => r.eligible);
+      const wanted = serviceStatus.onboarding?.intent?.selectedRepo || previousRepo;
+      const match = repositories.find(r => r.fullName.toLowerCase() === wanted.toLowerCase());
+      selectedRepoFullName = match?.fullName || (!wanted && repositories.length === 1 ? repositories[0].fullName : '');
+    } catch (err) {
+      repositories = []; selectedRepoFullName = '';
+      if (err.authRequired) {
+        serviceStatus.connected = false;
+        issue = 'auth';
+        setAttention('Reconnect GitHub in Settings');
+        setStatusMessage(err.message || 'GitHub session expired. Reconnect GitHub.', true);
+      } else {
+        setStatusMessage(err.message || 'Could not inspect GitHub repositories.', true);
+      }
+    }
+  }
+
   async function loadInstallationsAndRepos() {
     if (!serviceStatus?.connected) {
       installations = [];
@@ -501,14 +616,7 @@ export function mountGitHubConnect(container, {
       const candidates = installations.filter(create ? canCreateRepository : canBindRepository);
       const preferred = candidates.find(i => i.id === selectedInstId) || (candidates.length === 1 ? candidates[0] : null);
       selectedInstId = preferred?.id || null;
-      repositories = [];
-      if (!create && selectedInstId) {
-        const result = await client.listInstallationRepositories(selectedInstId);
-        repositories = (result.repositories || []).filter(r => r.eligible);
-        const wanted = serviceStatus.onboarding?.intent?.selectedRepo || selectedRepoFullName;
-        const match = repositories.find(r => r.fullName.toLowerCase() === wanted.toLowerCase());
-        selectedRepoFullName = match?.fullName || (!wanted && repositories.length === 1 ? repositories[0].fullName : '');
-      }
+      await loadRepositoriesForSelected();
     } catch (err) {
       installations = []; repositories = []; selectedInstId = null; selectedRepoFullName = '';
       if (err.authRequired) {
@@ -1045,7 +1153,7 @@ export function mountGitHubConnect(container, {
       const retry = el('button', 'secondary-action', 'Retry connection');
       retry.type = 'button';
       retry.disabled = busy;
-      retry.addEventListener('click', refresh);
+      retry.addEventListener('click', () => refresh(true));
       container.append(statusEl, retry);
       if (issue === 'auth') {
         const reconnect = el('button', 'secondary-action', 'Reconnect GitHub');
@@ -1187,7 +1295,7 @@ export function mountGitHubConnect(container, {
         select.value = selectedInstId ? String(selectedInstId) : '';
         select.addEventListener('change', async () => {
           selectedInstId = Number(select.value) || null;
-          await loadInstallationsAndRepos(); render();
+          await loadRepositoriesForSelected(); render();
         });
         field.append(select); container.append(field);
       }
@@ -1229,7 +1337,7 @@ export function mountGitHubConnect(container, {
           } else if (isSafeGitHubWebUrl(setup?.installAppUrl)) {
             button('Choose repository on GitHub', () => openManualRepositorySetup(setup.installAppUrl), true);
           }
-          button('Check access', () => refresh(), true);
+          button('Check access', () => refresh(true), true);
         }
       }
       button('Change setup', () => { editingSetup = true; render(); }, true);
@@ -1316,14 +1424,14 @@ export function mountGitHubConnect(container, {
     container.append(statusEl);
   }
 
-  async function refresh() {
+  async function refresh(force = false) {
     let health;
     try {
-      health = await client.probeHealth();
+      health = await client.probeHealth(force === true);
       if (!health.available) throw new Error(health.error || 'The sign-in service is temporarily unavailable. Changes are saved on this device; try again.');
       autoEnabled = await readAutoOption?.() ?? true;
       dirty = Boolean(await readSyncDirty?.());
-      serviceStatus = await client.getStatus();
+      serviceStatus = await client.getStatus({force: force === true});
       if (connectionProblem && lastErrorText === connectionProblem) lastErrorText = '';
       connectionProblem = '';
       if (issue === 'waiting' || issue === 'auth') issue = '';
@@ -1432,7 +1540,10 @@ export function mountGitHubConnect(container, {
     }
     dispatchSyncState();
   });
-  document.addEventListener('visibilitychange', () => scheduler.schedule());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) scheduler.stop();
+    else scheduler.schedule();
+  });
   window.addEventListener('pageshow', () => scheduler.schedule());
 
   return {
