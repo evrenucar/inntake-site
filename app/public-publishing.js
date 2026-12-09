@@ -223,18 +223,26 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       await syncPrivate();
     }),
     ensureRoot: async name => {
+      const started = broker.workspaceGeneration?.();
+      const assertCurrent = () => {
+        if (broker.workspaceGeneration?.() !== started) throw Object.assign(Error('The GitHub connection changed. Open Settings and try again.'), {code:'workspace_owner'});
+      };
       // Opening existing sharing settings is a local read, not a GitHub write.
       // Only a missing collection ID needs the guarded migration below.
       const current = await readLibrary();
+      assertCurrent();
       if (!current.collections.includes(name)) throw Error('This collection no longer exists.');
       if (current.collections.every(collection => uuid.test(current.settings.collectionIds?.[collection] || ''))) return current.settings.collectionIds[name];
       return serial(async () => {
+      assertCurrent();
       let rootId;
       const existing = await readLibrary();
+      assertCurrent();
       if (!existing.collections.includes(name)) throw Error('This collection no longer exists.');
       if (existing.collections.every(collection => uuid.test(existing.settings.collectionIds?.[collection] || ''))) return existing.settings.collectionIds[name];
       await updateLibrary(async library => {
         await checkWorkspaceLease();
+        assertCurrent();
         if (!library.collections.includes(name)) throw Error('This collection no longer exists.');
         library.settings.collectionIds ??= {};
         for (const collection of library.collections) library.settings.collectionIds[collection] ??= crypto.randomUUID();

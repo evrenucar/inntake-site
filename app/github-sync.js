@@ -565,12 +565,13 @@ function buildKnownBlobs(cached, limit = 48000) {
   return known;
 }
 
-export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, allowAdoption = false, store = defaultStore} = {}) {
+export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, allowAdoption = false, onMetadataPreview, store = defaultStore} = {}) {
   if ((store === defaultStore || client?.requiresWorkspaceLease) && !client?.workspaceLease)
     throw Error('Could not verify the owner of this device library.');
   const accountCheck = await client?.workspaceLease?.({ownerId: binding?.ownerId, allowAdoption});
   if (accountCheck && await client.getTransport() !== 'github-direct') throw Error('Verified direct GitHub sync is required for this device library.');
   const direct = await client?.getTransport?.() === 'github-direct';
+  const previewCredentialClient = client;
   function requirePublicationDirect(library) {
     if (!direct && library.settings?.publications !== undefined) {
       throw Object.assign(Error('Sharing settings are saved on this device. Direct GitHub sync must be available before they can sync.'), {code: 'publication_direct_required', retryable: true});
@@ -607,7 +608,24 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
   const bindingKey = repo + '#' + branch;
   const withLock = store.syncLock || (fn => (globalThis.navigator?.locks ? globalThis.navigator.locks.request('inntake-github:' + namespace, fn) : fn()));
 
-  return withLock(async () => {
+  let previewActive = false, previewInvalidated = false;
+  const previewGeneration = typeof previewCredentialClient.workspaceGeneration === 'function' ? previewCredentialClient.workspaceGeneration() : undefined;
+  const bindingIdentity = () => JSON.stringify([binding?.ownerId, binding?.bindingId, binding?.repoId, String(binding?.repoFullName || '').toLowerCase(), binding?.branch]);
+  const previewBindingIdentity = bindingIdentity();
+  const previewScopeCurrent = () => {
+    if (typeof globalThis.location?.href !== 'string') return true;
+    const mount = new URL(globalThis.location.href).searchParams.get('library');
+    return (mount === null ? 'personal' : 'mount:' + mount.toLowerCase()) === namespace;
+  };
+  const previewCurrent = () => !previewInvalidated && typeof previewCredentialClient.workspaceGeneration === 'function' && previewCredentialClient.workspaceGeneration() === previewGeneration && bindingIdentity() === previewBindingIdentity && previewScopeCurrent();
+  const previewEvent = async event => {
+    if (typeof onMetadataPreview !== 'function') return;
+    try { if (event.type === 'ready' && !previewCurrent()) return; await onMetadataPreview({...event, scope: namespace, binding: bindingKey, generation: previewGeneration}); } catch {}
+  };
+  const forgetPreview = () => { previewActive = false; return previewEvent({type: 'clear'}); };
+  const unsubscribePreview = typeof onMetadataPreview === 'function' ? previewCredentialClient.onCredentialsChanged?.(() => { previewInvalidated = true; return forgetPreview(); }) : null;
+  try {
+  const result = await withLock(async () => {
     await accountCheck?.();
     const prior = await store.readValue('state', 'sync');
     if (prior && prior.binding !== bindingKey) {
@@ -616,6 +634,9 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     if (prior?.repoId && binding?.repoId && prior.repoId !== binding.repoId) {
       throw new Error('Bound repository identity changed. Disconnect before binding a different repository.');
     }
+    let previewEligible = direct && !prior && typeof onMetadataPreview === 'function' && typeof previewCredentialClient.workspaceGeneration === 'function' &&
+      await store.exclusive(async () => (await store.libraryView()).getItem() === null);
+    if (previewEligible) await forgetPreview();
     const dirty = await store.readValue('state', 'syncDirty');
     const cached = await store.readValue('state', 'assets');
     if (automatic && cached?.files && prior && dirty === false && Date.now() - (prior.checked || 0) < 12000) {
@@ -645,7 +666,40 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     // Keep the staged snapshot across pages. Every returned manifest is still
     // validated, but cache discovery/checkpoint work runs once per path+hash,
     // rather than rescanning all cached/missing files after every 25 blobs.
-    let stagedPaths = new Map(), stagedFiles = new Map();
+    let stagedPaths = new Map(), stagedFiles = new Map(), previewRevision = null;
+    const publishMetadataPreview = async payload => {
+      if (!previewEligible || previewInvalidated) return;
+      const metadataPaths = [...stagedPaths].filter(([path]) => path === 'collections.json' || path.startsWith('entries/'));
+      const revision = JSON.stringify([payload.head, payload.tree, metadataPaths]);
+      if (previewRevision === revision) return;
+      if (previewActive) await forgetPreview();
+      previewRevision = null;
+      if (!metadataPaths.length || metadataPaths.some(([path]) => !stagedFiles.has(path))) return;
+      // Decode only the complete, verified metadata set. No source bytes or
+      // derived URLs enter this ephemeral, read-only view or the saved catalog.
+      const metadata = new Map(metadataPaths.map(([path]) => [path, stagedFiles.get(path)]));
+      const library = normalizeLibrary(await decodeWorkspaceAsync(metadata, {checkpoint}));
+      const deleted = new Set(collectionTrashRecords(library.settings).flatMap(row => [row.name, ...row.children]));
+      const notes = library.items.filter(item => !item.trashed && !item.archived).map(item => ({
+        id: item.id, title: item.title, body: item.body,
+        collections: item.collections.filter(name => !deleted.has(name)), attachments: item.sourcePaths.length,
+      }));
+      await store.exclusive(async () => {
+        if ((await store.libraryView()).getItem() !== null) {
+          previewEligible = false; await forgetPreview(); return;
+        }
+        // Keep capture/restore writes outside this final ownership boundary.
+        // The lease is the last awaited read; original generation, namespace
+        // and binding are checked synchronously again at the actual dispatch.
+        await accountCheck?.();
+        if (!previewCurrent()) return;
+        previewActive = true;
+        previewRevision = revision;
+        await previewEvent({type: 'ready', head: payload.head, notes,
+          collections: library.collections.filter(name => !deleted.has(name)),
+          completed: stagedFiles.size, total: stagedPaths.size});
+      });
+    };
     const hydrateRemote = async pullPayload => {
       const paths = new Map();
       for (const [path, blobSha] of Object.entries(pullPayload.blobShas || {})) {
@@ -684,6 +738,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     };
 
     let hydrated = await hydrateRemote(pulled);
+    await publishMetadataPreview(pulled);
     let rounds = 0, headChanges = 0, fullRetry = false;
     while (!hydrated) {
       if (!pulled.partial && fullRetry) throw new Error('Could not read all library files from sync service.');
@@ -700,8 +755,10 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       if (next.partial && next.head === pulled.head && !(next.files || []).length) {
         throw new Error('Sync download stopped before all files arrived. Try again.');
       }
+      if (next.head !== pulled.head && previewActive) await forgetPreview();
       pulled = next;
       hydrated = await hydrateRemote(pulled);
+      await publishMetadataPreview(pulled);
     }
 
     const remoteFiles = hydrated.files;
@@ -787,4 +844,16 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
       decodedRemote: changes.size || deletions.length ? null : decodedRemote, checkpoint, imageCache,
     });
   });
+  if (previewActive) await previewEvent({type: result?.retry || result?.conflicts ? 'clear' : 'complete'});
+  return result;
+  } catch (error) {
+    const recoverable = error.code === 'github_network' || error.code === 'background_pause' || error.retryAfter || globalThis.navigator?.onLine === false;
+    let ownerStillCurrent = false;
+    if (previewActive && recoverable) {
+      try { await accountCheck?.(); ownerStillCurrent = true; } catch {}
+    }
+    if (ownerStillCurrent) await previewEvent({type: 'paused'});
+    else await forgetPreview();
+    throw error;
+  } finally { if (typeof unsubscribePreview === 'function') unsubscribePreview(); }
 }

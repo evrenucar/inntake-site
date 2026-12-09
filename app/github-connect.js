@@ -301,6 +301,7 @@ export function createServiceClient({
     origin,
     requiresWorkspaceLease: Boolean(workspaceAccount) || globalThis.location?.pathname?.startsWith('/app/') === true,
     workspaceLease: currentWorkspace,
+    workspaceGeneration: workspaceAccount?.generation,
     probeHealth,
     getTransport: async () => {
       const health = transport === null ? await probeHealth() : null;
@@ -684,6 +685,7 @@ export function mountGitHubConnect(container, {
         resolutions,
         automatic: !manual, allowAdoption: manual,
         report: reportProgress,
+        onMetadataPreview: detail => window.dispatchEvent(new CustomEvent('inntake-restore-preview', {detail})),
       });
       if (result?.conflicts) {
         conflicts = result.conflicts;

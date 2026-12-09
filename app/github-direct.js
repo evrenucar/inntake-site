@@ -231,7 +231,10 @@ export function createDirectArchiveClient({broker, binding, store, network = glo
       const remote = await readManifest();
       if (ifHeadNot && remote.head === ifHeadNot) return {unchanged: true, head: remote.head, tree: remote.tree};
       const missing = Object.entries(remote.blobShas).filter(([path, id]) => knownBlobs[path] !== id);
-      const selected = missing.slice(0, Math.max(1, Math.min(25, limit)));
+      // Notes/settings can be previewed only after their complete verified set.
+      // Keep attachment order stable after that set; the full install is unchanged.
+      const metadata = missing.filter(([path]) => path === 'collections.json' || path.startsWith('entries/'));
+      const selected = (metadata.length ? metadata : missing).slice(0, Math.max(1, Math.min(25, limit)));
       const files = new Array(selected.length);
       const total = Object.keys(remote.blobShas).length;
       let completed = total - missing.length, lastReport = -Infinity;

@@ -26,7 +26,7 @@ async function observeSession(status) {
 }
 
 export function createWorkspaceAccount({generation, locked, read, write, occupied, confirmAdoption}) {
-  return async function lease(identity, {ownerId, allowAdoption = false} = {}) {
+  const lease = async function lease(identity, {ownerId, allowAdoption = false} = {}) {
     const started = generation();
     const status = await identity();
     const uid = status?.githubUser?.id, login = status?.githubUser?.login;
@@ -78,6 +78,9 @@ export function createWorkspaceAccount({generation, locked, read, write, occupie
     };
     return check;
   };
+  // Synchronous context capture does not authenticate or adopt a workspace.
+  lease.generation = generation;
+  return lease;
 }
 
 export function checkTokenAccount(uid) {

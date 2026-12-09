@@ -346,3 +346,6 @@ export async function encodeWorkspaceAsync(library, files, {original, checkpoint
   }
   return next.value;
 }
+
+// Shared parser contract used by the source Worker collection adapter.
+export {parse as parseEntryBytes, serialize as serializeEntryBytes};

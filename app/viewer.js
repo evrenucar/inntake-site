@@ -1,3 +1,5 @@
+import {captureBatchLinks} from './capture-batch.js';
+import {createRestorePreview} from './restore-preview.js';
 import {createFloatingPlayer} from './floating-player.js';
 import {readClipboardHTML,clipboardImage,validateClipboardBlocks} from './entry-clipboard.js';
 import {resolveLocalEntryReference,planEntryLink,entryLinkInfo} from './entry-links.js';
@@ -109,6 +111,7 @@ const rows = $('#rows');
 const search = $('#search');
 const count = $('#count');
 const empty = $('#empty');
+const restorePreview = createRestorePreview({anchor: empty, enabled: browserLocalViewer && !readOnlyViewer});
 const editor = $('#editor');
 const fields = Object.fromEntries(['category', 'collections', 'body', 'core', 'impact'].map(key => [key, $(`#edit-${key}`)]));
 let sources = [];
@@ -552,7 +555,7 @@ let pinnedCollections = [];
 let organizing = false;
 let draggingItem = null;
 let movingSource = null;
-let treeRevision = null;
+let treeRevision = null, treeSnapshot = null;
 let collectionAppearance = {};
 let collectionOrder = [];
 let linkedPlaylists = [];
@@ -1292,20 +1295,22 @@ async function maybeConfirmServiceReparent(name, oldParent, newParent) {
 async function moveCollection(name, target, position, restore = null) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (organizing || name === target || (target && inCollection(target, name))) return;
-  const before = {parent: collectionParents[name] || null, order: flattenedCollections()};
-  const placement = restore || placedOrder(name, target, position);
-  const reparentCheck = await maybeConfirmServiceReparent(name, before.parent, placement.parent);
-  if (!reparentCheck.proceed) return;
-  organizing = true; actionStatus('Moving collection…');
+  organizing = true;
   try {
+    const before = {parent: collectionParents[name] || null, order: flattenedCollections()};
+    const placement = restore || placedOrder(name, target, position);
+    const revision = collectionIconRevision;
+    const reparentCheck = await maybeConfirmServiceReparent(name, before.parent, placement.parent);
+    if (!reparentCheck.proceed) return;
+    actionStatus('Moving collection…');
     if (reparentCheck.handled && !browserLocalViewer) {
-      await loadCatalog(true);
+      await loadCatalog(true, {allowCollectionSave: true});
       successStatus(restore ? 'Collection move undone.' : 'Collection moved.');
       return;
     }
-    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name, parent: placement.parent, order: placement.order, pinned: pinnedCollections.includes(name), create: false, revision: collectionIconRevision})});
+    const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name, parent: placement.parent, order: placement.order, pinned: pinnedCollections.includes(name), create: false, revision})});
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'Could not move this collection.');
+    if (!response.ok) throw Object.assign(new Error(result.error || 'Could not move this collection.'), {status: response.status});
     if (target && position === 'inside') { collapsedCollections.delete(target); persistCollapsedCollections(); }
     applyCollectionSettings(result);
     if (reparentCheck.handled && browserLocalViewer) {
@@ -1313,7 +1318,12 @@ async function moveCollection(name, target, position, restore = null) {
     }
     if(restore)successStatus('Collection move undone.');
     else undoStatus('Collection moved.',()=>moveCollection(name,null,'inside',before));
-  } catch (error) { actionStatus(error.message); }
+  } catch (error) {
+    if (error.status === 409) {
+      await loadCatalog(true, {allowCollectionSave: true});
+      actionStatus(error.message + ' Collections refreshed. Try the move again.');
+    } else actionStatus(error.message);
+  }
   finally { organizing = false; }
 }
 function setupCollectionDrag(row, name) {
@@ -1706,6 +1716,11 @@ $('#move-save').addEventListener('click', async () => {
   else $('#move-status').textContent = $('#action-status').textContent;
 });
 $('#move-dialog').addEventListener('cancel', event => { if (organizing) event.preventDefault(); });
+function collectionSettingsState() {
+  const entries = value => Object.entries(value || {}).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([entries(collectionParents), [...pinnedCollections].sort(), entries(collectionAppearance),
+    collectionOrder, entries(collectionIcons), entries(collectionIds), deletedCollections]);
+}
 function openCollectionDialog(create = false, parent = null, selectedName = null) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const select = $('#organize-collection'); select.replaceChildren();
@@ -1713,6 +1728,7 @@ function openCollectionDialog(create = false, parent = null, selectedName = null
   for (const name of sortedCollections()) { const option = element('option', '', collectionPath(name).join(' / ')); option.value = name; select.append(option); }
   select.value = create ? '' : selectedName || $('#collection-filter').value || '';
   treeRevision = collectionIconRevision;
+  treeSnapshot = collectionSettingsState();
   $('#new-collection-name').value = ''; $('#collection-save-status').textContent = '';
   $('#collection-dialog-title').textContent = create ? (parent ? 'New subcollection' : 'New collection') : 'Edit collection';
   loadCollectionForm(parent);
@@ -1831,14 +1847,14 @@ $('#collection-save').addEventListener('click', async () => {
     }
     const appearance = $('#collection-theme').value ? {theme: $('#collection-theme').value, motion: $('#collection-motion').value !== 'off', motionOverride: $('#collection-motion').value === 'on', colors: [0, 1, 2].map(i => $('#theme-color-' + i).value)} : null;
     if (reparentHandled && !browserLocalViewer) {
-      await loadCatalog(true);
+      await loadCatalog(true, {allowCollectionSave: true});
       updateFilters(); $('#collection-filter').value = name; render(); $('#collection-dialog').close();
       successStatus('Collection saved.');
       return;
     }
     const response = await libraryFetch('/api/collections', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, ...(selected && name !== selected ? {previousName: selected} : {}), parent: nextParent, pinned: $('#collection-pinned').checked, appearance, icon: pickerIcon, create: !selected, revision: treeRevision })});
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || 'Could not save this collection.');
+    if (!response.ok) throw Object.assign(new Error(result.error || 'Could not save this collection.'), {status: response.status});
     collectionParents = result.settings.parents; pinnedCollections = result.settings.pinned;
     collectionAppearance = result.settings.appearance || {};
     collectionOrder = result.settings.order || [];
@@ -1855,7 +1871,15 @@ $('#collection-save').addEventListener('click', async () => {
     }
     updateFilters(); $('#collection-filter').value = name; render(); $('#collection-dialog').close();
     successStatus('Collection saved.');
-  } catch (error) { $('#collection-save-status').textContent = error.message; }
+  } catch (error) {
+    if (error.status === 409) {
+      const refreshed = await loadCatalog(true, {allowCollectionSave: true});
+      if (refreshed !== false && !catalogError && treeSnapshot === collectionSettingsState()) {
+        treeRevision = collectionIconRevision;
+        $('#collection-save-status').textContent = error.message + ' Collections refreshed. Your details are kept; press Save to retry.';
+      } else $('#collection-save-status').textContent = error.message + ' Your details are kept. Close and reopen the collection to review the saved settings.';
+    } else $('#collection-save-status').textContent = error.message;
+  }
   finally { organizing = false; $('#collection-save').disabled = false; }
 });
 
@@ -3751,6 +3775,7 @@ const captureCollection = $('#capture-collection');
 const captureCollectionButton = $('#capture-collection-button');
 const captureCollectionOptions = $('#capture-collection-options');
 let pendingCapture = null;
+let pendingBatchCapture = null;
 let captureSaving = false;
 let captureReading = false;
 let captureDestinationChanged = false;
@@ -3783,8 +3808,36 @@ function sizeCaptureDialog() {
 }
 window.visualViewport?.addEventListener('resize', sizeCaptureDialog);
 
+function savePendingBatch(batch) {
+  pendingBatchCapture=batch;
+  try {const key=`personal-library-capture-batch-${libraryId}`;if(batch)sessionStorage.setItem(key,JSON.stringify(batch));else sessionStorage.removeItem(key);}catch{}
+}
+function pastedBatch(field, text) {
+  const urls=captureBatchLinks(text,captureLink);if(!urls)return false;
+  if(field.name==='url')field.type='text';
+  field.value=text.replace(/\r?\n/g,' ');field._captureBatch={value:field.value,urls};return true;
+}
+function batchFor(field) {return field._captureBatch?.value===field.value ? field._captureBatch.urls : captureBatchLinks(field.value,captureLink);}
+async function saveBatchCapture(urls, collection, {quick=true,searchValue=null,fields={}}={}) {
+  if(globalThis.inntakeViewerCapabilities?.readOnly===true||captureSaving)return;
+  if(pendingBatchCapture&&pendingBatchCapture.libraryId!==libraryId)pendingBatchCapture=null;
+  const batch=pendingBatchCapture||{libraryId,entries:urls.map(url=>({id:crypto.randomUUID(),...fields,url,collection})),next:0,quick,searchValue};
+  savePendingBatch(batch);
+  while(batch.next<batch.entries.length){
+    if(!await saveItemCapture(batch.entries[batch.next],{quick:true,batch:true})){
+      const message=`${batch.next} of ${batch.entries.length} links saved. Input kept; retry to save the remaining links.`;actionStatus(message);if(!batch.quick)captureStatus.textContent=message;return;
+    }
+    batch.next++;savePendingBatch(batch);
+  }
+  savePendingBatch(null);
+  if(!batch.quick)closeSavedCapture();
+  if(search.value===batch.searchValue)search.value='';
+  render();successStatus(`${batch.entries.length} links saved.`);
+}
 function restorePendingCapture() {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
+  if(pendingBatchCapture&&pendingBatchCapture.libraryId!==libraryId)pendingBatchCapture=null;
+  if(!pendingBatchCapture){try{const saved=JSON.parse(sessionStorage.getItem(`personal-library-capture-batch-${libraryId}`));if(saved?.libraryId===libraryId&&Array.isArray(saved.entries)&&saved.entries.length<=100&&Number.isInteger(saved.next)&&saved.next>=0&&saved.next<=saved.entries.length)pendingBatchCapture=saved;}catch{}}
   if (!pendingCapture) {
     try { pendingCapture = JSON.parse(sessionStorage.getItem(`personal-library-capture-${libraryId}`)); } catch {}
   }
@@ -3810,6 +3863,7 @@ search.addEventListener('paste', event => {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (search.selectionStart !== 0 || search.selectionEnd !== search.value.length) return;
   const text = event.clipboardData?.getData('text/plain') || event.clipboardData?.getData('text/uri-list') || '';
+  try{if(pastedBatch(search,text)){event.preventDefault();render();return;}}catch(error){event.preventDefault();actionStatus(error.message);return;}
   const url = clipboardLink(text);
   if (!url) return;
   event.preventDefault();
@@ -3944,6 +3998,10 @@ async function quickCaptureText(value, collection, searchValue = null) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   const note = value.trim();
   if (!note) return;
+  restorePendingCapture();
+  let urls;try{urls=search.value===value?batchFor(search):captureBatchLinks(value,captureLink);}catch(error){actionStatus(error.message);return;}
+  if(pendingCapture&&!pendingBatchCapture){openCapture();return;}
+  if(pendingBatchCapture||urls)return saveBatchCapture(urls,collection,{searchValue});
   const url = clipboardLink(note);
   if (url) return quickCapture(url, collection, searchValue);
   if (!/\s/.test(note) && /^<?(?:https?:|www\.|[a-z][a-z\d+.-]*:\/\/)/i.test(note)) {
@@ -3957,14 +4015,17 @@ $('#capture-open').addEventListener('click', () => {
   if (captureSaving || captureReading) return;
   restorePendingCapture();
   const searchValue = search.value;
+  if(pendingBatchCapture){saveBatchCapture(null,null);return;}
   if (pendingCapture || !searchValue.trim()) { openCapture(); return; }
   quickCaptureText(searchValue, $('#collection-filter').value, searchValue);
 });
-captureForm.elements.url.addEventListener('input', showCaptureRetry);
+captureForm.elements.url.addEventListener('input',()=>{captureForm.elements.url.type=captureForm.elements.url._captureBatch?.value===captureForm.elements.url.value?'text':'url';showCaptureRetry();});
 captureForm.elements.url.addEventListener('paste', event => {
   const field = captureForm.elements.url;
   if (field.selectionStart !== 0 || field.selectionEnd !== field.value.length) return;
-  const url = clipboardLink(event.clipboardData?.getData('text/plain') || '');
+  const text=event.clipboardData?.getData('text/plain')||'';
+  try{if(pastedBatch(field,text)){event.preventDefault();showCaptureRetry();return;}}catch(error){event.preventDefault();captureStatus.textContent=error.message;return;}
+  const url = clipboardLink(text);
   if (!url) return;
   event.preventDefault();
   field.value = url;
@@ -4002,6 +4063,7 @@ function endCapture() {
 
 function closeSavedCapture() {
   captureForm.reset();
+  captureForm.elements.url.type='url';delete captureForm.elements.url._captureBatch;
   captureDestinationChanged = false;
   captureCollection.value = '';
   $('#capture-details').open = false;
@@ -4026,7 +4088,7 @@ async function savePlaylistCapture(url, collection, {quick = false, searchValue 
   }
 }
 
-async function saveItemCapture(payload, {quick = false, searchValue = null} = {}) {
+async function saveItemCapture(payload, {quick = false, searchValue = null, batch = false} = {}) {
   if ((globalThis.inntakeViewerCapabilities?.readOnly === true)) return;
   if (captureSaving) return;
   if (payload.url) payload = {...payload, url: captureLink(payload.url) || payload.url, ...(browserLocalViewer ? {titleLanguage: preferredVideoTitleLanguage()} : {})};
@@ -4048,23 +4110,29 @@ async function saveItemCapture(payload, {quick = false, searchValue = null} = {}
     updateFilters();
     render();
     if (result.warning) actionStatus(result.warning);
-    else successStatus(payload.collection ? `${kind} saved in ${payload.collection}.` : `${kind} saved.`);
+    else if(!batch)successStatus(payload.collection ? `${kind} saved in ${payload.collection}.` : `${kind} saved.`);
     const open = element('button', 'secondary-action', 'Open item');
     open.addEventListener('click', () => { actionStatus(''); openEditor(result.source); });
-    $('#action-status').append(document.createTextNode(' '), open);
+    if(!batch)$('#action-status').append(document.createTextNode(' '), open);
+    return true;
   } catch (error) {
     const message = pendingCapture ? 'Couldn’t confirm the save. Retry to finish.' : error.message;
+    if(batch){actionStatus(message);return false;}
     if (quick && !pendingCapture && !payload.url) actionStatus(message);
     else if (quick) {
       actionStatus('');
       openCapture({message, url: payload.url, collection: payload.collection});
     } else captureStatus.textContent = message;
+    return false;
   } finally { endCapture(); }
 }
 
 captureForm.addEventListener('submit', event => {
   event.preventDefault();
   if (captureSaving) return;
+  if(pendingBatchCapture){saveBatchCapture(null,null);return;}
+  let urls;try{urls=batchFor(captureForm.elements.url);}catch(error){captureStatus.textContent=error.message;return;}
+  if(urls){const fields=Object.fromEntries(new FormData(captureForm));delete fields.url;saveBatchCapture(urls,fields.collection,{quick:false,fields});return;}
   if (pendingCapture) {
     const value = pendingCapture.url || pendingCapture.note;
     saveItemCapture(pendingCapture, {searchValue: search.value.trim() === value ? search.value : null});
@@ -4160,6 +4228,7 @@ document.addEventListener('drop', event => {
 $('#capture-paste').addEventListener('click', async () => {
   if (captureSaving || captureReading) return;
   restorePendingCapture();
+  if(pendingBatchCapture){await saveBatchCapture(null,null);return;}
   if (pendingCapture) { openCapture(); return; }
   const collection = $('#collection-filter').value;
   const searchValue = search.value;
@@ -4198,7 +4267,7 @@ $('#capture-paste').addEventListener('click', async () => {
 
 let collectionSearchKey=[],collectionSearchIndex=[];
 const collectionFinder=createCollectionSearch({dialog:$('#collection-search-dialog'),input:$('#collection-search-input'),results:$('#collection-search-results'),inlineWrap:$('#collection-inline-search'),inlineInput:$('#collection-inline-input'),inlineTree:$('#collection-tree'),inlineButton:$('#collection-search-open'),
-  getRows(){const key=[sources,collectionParents,collectionOrder,collectionIcons];if(key.some((value,index)=>value!==collectionSearchKey[index])){collectionSearchKey=key;collectionSearchIndex=collectionSearchRows(sortedCollections(),collectionPath);}return collectionSearchIndex;},icon:name=>collectionIconNode(name),choose:chooseCollection,onInlineToggle:setInlineCollectionSearch,onInlineQuery:filterInlineCollections,getInlineButtons:()=>[...$('#collection-tree').querySelectorAll('.collection-chip')].filter(button=>button.dataset.searchMatch==='true')});
+  getRows(){const key=[sources,collectionParents,collectionOrder,collectionIcons];if(key.some((value,index)=>value!==collectionSearchKey[index])){collectionSearchKey=key;collectionSearchIndex=collectionSearchRows(sortedCollections(),collectionPath);}return collectionSearchIndex;},icon:name=>collectionIconNode(name),choose:chooseCollection,create:readOnlyViewer?null:(name)=>{openCollectionDialog(true);$('#new-collection-name').value=name;$('#new-collection-name').dispatchEvent(new Event('input',{bubbles:true}));$('#new-collection-name').focus();},onInlineToggle:setInlineCollectionSearch,onInlineQuery:filterInlineCollections,getInlineButtons:()=>[...$('#collection-tree').querySelectorAll('.collection-chip')].filter(button=>button.dataset.searchMatch==='true')});
 document.addEventListener('keydown',event=>{if(event.defaultPrevented||event.isComposing||event.repeat||event.ctrlKey||event.metaKey||event.altKey||event.key.toLowerCase()!=='s'||event.target.closest('input,textarea,select,[contenteditable=true],[contenteditable=""],[role=textbox]')||document.querySelector('dialog[open]'))return;event.preventDefault();collectionFinder.open();});
 
 const requestedReference = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
@@ -4244,7 +4313,7 @@ window.addEventListener('inntake-sync-progress', event => {
 async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
   if (loading || saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') || pendingArchives.size || pendingImpacts.size) return false;
   loading = true;
-  const sourceSnapshot = sources, annotationSnapshot = annotations;
+  const sourceSnapshot = sources, annotationSnapshot = annotations, collectionSnapshot = collectionIconRevision;
   try {
     const response = await libraryFetch('/api/catalog', { cache: 'no-store' });
     if (!response.ok) throw new Error(browserLocalViewer
@@ -4253,7 +4322,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
     const catalog = await response.json();
     // A completed mutation also wins: saving may already be false when an old
     // catalog response arrives. Source replacement creates a new array.
-    if (sources !== sourceSnapshot || annotations !== annotationSnapshot) return false;
+    if (sources !== sourceSnapshot || annotations !== annotationSnapshot || collectionIconRevision !== collectionSnapshot) return false;
     if (!browserLocalViewer && catalog.syncStatus !== undefined) showSyncState(catalog.syncStatus);
     collectionRenameAvailable = catalog.capabilities?.collectionRename === true;
     libraryId = catalog.libraryId;
@@ -4273,6 +4342,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
     catalogError = false;
     deviceSnapshotPresent = catalog.deviceSnapshotPresent === true;
     finishingRestore = false;
+    restorePreview.catalogAccepted(catalog);
     if (catalogVersion === catalog.version && !manual) { if (restoreStateChanged) render(); return; }
     catalogVersion = catalog.version;
     deletedCollections = catalog.deletedCollections || [];
