@@ -1,4 +1,5 @@
 import {captureBatchLinks} from './capture-batch.js';
+import {savedLinkRequest} from './save-route.js';
 import {createRestorePreview} from './restore-preview.js';
 import {createFloatingPlayer} from './floating-player.js';
 import {readClipboardHTML,clipboardImage,validateClipboardBlocks} from './entry-clipboard.js';
@@ -4562,6 +4563,10 @@ document.addEventListener('keydown',event=>{if(event.defaultPrevented||event.isC
 
 const requestedReference = browserLocalViewer ? new URLSearchParams(location.search).get('item') : null;
 let requestedItem = requestedReference ? resolveEntryReference(requestedReference) || requestedReference : null;
+// Save-by-address: take the link out of the address at once so a reload cannot save it twice.
+let requestedSave = browserLocalViewer && !readOnlyViewer ? savedLinkRequest(location.hash) : null;
+let rejectedSave = browserLocalViewer && !readOnlyViewer && !requestedSave && location.hash.startsWith('#save=');
+if (requestedSave || rejectedSave) history.replaceState(history.state, '', location.pathname + location.search);
 let visibleSyncState = '', visibleSyncProgress = null;
 function restoreProgressText() {
   if (finishingRestore) return 'Opening the downloaded library…';
@@ -4671,6 +4676,12 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
       requestedItem = null;
       if (source) await openEditor(source);
       else actionStatus('This item is unavailable in this browser.');
+    }
+    if (requestedSave || rejectedSave) {
+      const url = requestedSave ? captureLink(requestedSave) : null;
+      requestedSave = null; rejectedSave = false;
+      if (url) await quickCapture(url, '');
+      else actionStatus('The link in the address could not be saved. Enter a valid HTTP or HTTPS link.');
     }
   } catch (error) {
     catalogError = true;
