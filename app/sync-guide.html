@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#141b18">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-  <title>Private GitHub sync · Inntake.app</title>
+  <title>Sync guide · Inntake</title>
   <style>
     :root { color-scheme: dark; --background: #141b18; --card: #202723; --ink: #edf2ed; --muted: #b3bcb4; --line: #39463d; --accent: #b9cfaa; }
     * { box-sizing: border-box; }
@@ -18,6 +18,8 @@
     p { margin: 0 0 12px; }
     a { color: var(--accent); text-underline-offset: .22em; }
     a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    nav { display: flex; gap: 8px 20px; flex-wrap: wrap; font-size: 15px; }
+    ol { padding-inline-start: 1.25rem; }
     .brand { font-size: 14px; font-weight: 700; }
     .intro, figcaption { color: var(--muted); }
     section { padding-block: 24px; border-top: 1px solid var(--line); }
@@ -42,14 +44,56 @@
   <main>
     <header>
       <a class="brand" href="./index.html">Inntake.app</a>
-      <h1>Private GitHub sync</h1>
-      <p class="intro">Connect your library to a private repository to sync all its items across your devices.</p>
+      <h1>Sync your library</h1>
+      <p class="intro">Inntake saves your items in this browser. You can use it without an account. Before connecting a second device, save a copy via <strong>Settings → Backup → Download ZIP backup</strong>.</p>
+      <nav aria-label="Choose a sync option">
+        <a href="#folder">Local folder</a>
+        <a href="#drive">Google Drive</a>
+        <a href="#mobile">Phones and tablets</a>
+        <a href="#github">Private GitHub</a>
+      </nav>
     </header>
 
-    <section>
-      <h2>Connect with GitHub</h2>
+    <section id="folder">
+      <h2>Local folder and iCloud Drive</h2>
+      <p>Use a desktop browser with folder access, such as Chrome or Edge on Windows, macOS or Linux. No Inntake sign-in is required.</p>
       <ol>
-        <li>Open <strong>Settings → Private GitHub sync</strong>.</li>
+        <li>Open <strong>Settings → Sync → Local folder → Choose folder</strong>. Select a dedicated, private folder and allow read and write access.</li>
+        <li>To sync across computers, put that folder inside a service you already use, such as iCloud Drive on Mac, OneDrive, Dropbox, Google Drive for desktop, Syncthing or Nextcloud. Keep the files available locally.</li>
+        <li>Wait until Inntake finishes, then let the desktop service finish copying the files. On the second computer choose the same folder.</li>
+      </ol>
+      <p>With <strong>Sync automatically</strong> on, Inntake checks the folder about every 15 seconds while this tab is visible, and soon after you edit an item or return to the tab. Use <strong>Sync now</strong> for an immediate check.</p>
+      <details>
+        <summary>What if I edit or remove a file?</summary>
+        <p>You can edit an entry’s Markdown body. Keep its file name and the information between the first two <code>---</code> lines intact. Inntake reads its own library files and ignores unrelated documents. If edits overlap, review both versions and choose what to keep.</p>
+        <p>If a previously synced entry, referenced attachment or collection settings file disappears, sync pauses. Your browser keeps its copy. Wait for your cloud service to finish or put the files back, then choose <strong>Check again</strong>. To recreate missing files from this browser, choose <strong>Restore missing files</strong>. For intentional deletions, use Trash in Inntake.</p>
+        <p>If you replace an attachment outside Inntake, keep a separate copy of the replacement. Restore the original and sync again, then add the new file in Inntake.</p>
+      </details>
+      <details>
+        <summary>What if the entire folder is missing?</summary>
+        <p>Keep this browser’s data and download a ZIP backup. Restore the folder and retry, or use <strong>Change folder</strong> to save your library to a new empty folder. Choose <strong>Reconnect folder</strong> if access expired. <strong>Disconnect</strong> stops syncing and keeps the remaining files and browser library.</p>
+      </details>
+    </section>
+
+    <section id="drive">
+      <h2>Google Drive</h2>
+      <p>When available, choose <strong>Settings → Sync → Google Drive → Sign in with Google</strong>. Approve access to the files Inntake uses. Keep the new <strong>Inntake Library</strong> folder private. It contains readable notes and attachments.</p>
+      <p>Use the same Google account and folder name on other devices. Reconnect if the session expires. If the sign-in button is missing, this host has no Google sign-in configured. You can still use the local folder option with Google Drive for desktop.</p>
+      <p>On hosts with Drive sharing enabled, open a collection’s menu and choose <strong>Share → Publish on Google Drive</strong>. Anyone with the full link can open an encrypted copy of active entries and images, including subcollections. PDF files are excluded. Use <strong>Settings → Sharing</strong> in the publishing browser to update or stop the link. Copies people have saved stay with them.</p>
+    </section>
+
+    <section id="mobile">
+      <h2>Phones and tablets</h2>
+      <p>If <strong>Choose folder</strong> is unavailable on iPhone, iPad or Android, use Google Drive or private GitHub on a host that supports sign-in. You can also move a ZIP via <strong>Settings → Backup → Import backup</strong>. Import adds missing items and stops on conflicting versions.</p>
+      <p>Each browser has its own library. Leave Inntake open and online to finish cloud sync before switching devices.</p>
+    </section>
+
+    <section id="github">
+      <h2>Private GitHub sync</h2>
+      <p>Good for links, notes and images. Inntake allows up to 16 MiB per file on GitHub. Choose a folder or Google Drive for larger PDFs. The browser accepts individual PDF uploads up to 24 MiB.</p>
+      <p>GitHub sign-in needs the Inntake connection service on the live host. A static local preview only offers the advanced token option below.</p>
+      <ol>
+        <li>Open <strong>Settings → Sync → GitHub</strong>.</li>
         <li>Choose <strong>Create private library</strong>, keep or change the repository name, then tap <strong>Connect GitHub</strong>. To use an existing library, choose <strong>Use existing private repository</strong>.</li>
         <li>Sign in on GitHub and approve Inntake. You do not need to register your own GitHub App.</li>
         <li>Follow the browser steps to create or choose your private repository. At GitHub’s access screen, choose <strong>Only select repositories</strong> and select that library repository.</li>
@@ -59,8 +103,8 @@
     </section>
 
     <section>
-      <h2>Your other devices</h2>
-      <p>On your iPhone or another browser, open the same Inntake website, tap <strong>Connect GitHub</strong> and sign in with the same GitHub account. Connect to your existing library rather than creating another repository.</p>
+      <h2>Connect another device to GitHub</h2>
+      <p>On your iPhone or another browser, open the same Inntake website, tap <strong>Connect GitHub</strong> and sign in with the same GitHub account. Choose the existing library repository.</p>
       <p>On iPhone, use Safari’s <strong>Share → Add to Home Screen</strong> for an app shortcut. Each browser keeps its own local storage and sign-in.</p>
       <p>Edits sync while Inntake is open and online. Offline changes stay on the device and sync when you return. iPhone does not guarantee background syncing after the app is closed.</p>
     </section>
@@ -72,12 +116,12 @@
     </section>
 
     <details>
-      <summary>Advanced: connect with a personal access token</summary>
+      <summary>Connect with a personal access token (advanced)</summary>
     <section>
       <h2>1. Get your repository and branch</h2>
       <p>Use the repository and data branch shown in Inntake on your connected device. If you are starting from scratch, <a href="https://github.com/new?visibility=private" target="_blank" rel="noopener noreferrer">create a private repository</a> with <strong>Add README</strong> enabled, and use its default branch, usually <code>main</code>.</p>
       <figure>
-        <img src="./sync-guide-mac.jpg" width="422" height="187" alt="Example sync settings showing example-user/my-inntake and the inntake-library branch.">
+        <img src="./assets/sync-guide-mac.jpg" width="422" height="187" alt="Example sync settings showing example-user/my-inntake and the inntake-library branch.">
         <figcaption>An example repository and data branch.</figcaption>
       </figure>
     </section>
@@ -95,7 +139,7 @@
 
     <section>
       <h2>3. Connect the browser library</h2>
-      <p>Open <strong>Settings → Private GitHub sync → Personal access token</strong>.</p>
+      <p>Open <strong>Settings → Sync → GitHub → Advanced</strong>.</p>
       <ul>
         <li>Enter your repository as <code>owner/repository</code>, the data branch, and the access token.</li>
         <li>On a personal device, check <strong>Remember token on this device</strong> to stay connected after closing Inntake.</li>
@@ -103,7 +147,7 @@
       </ul>
       <p>Offline edits stay on the device and sync when Inntake is open and online again. Repeat this step for each browser or device.</p>
       <figure>
-        <img src="./sync-guide-inntake.jpg" width="422" height="488" alt="The Private GitHub sync settings with example-user/my-inntake and inntake-library entered, both checkboxes selected, and the Sync now button below them.">
+        <img src="./assets/sync-guide-inntake.jpg" width="422" height="488" alt="The Private GitHub sync settings with example-user/my-inntake and inntake-library entered, both checkboxes selected, and the Sync now button below them.">
         <figcaption>Inntake browser settings with an example repository.</figcaption>
       </figure>
     </section>

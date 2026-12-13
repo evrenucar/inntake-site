@@ -2,7 +2,7 @@
 
 [![The Inntake inn, with a sunlit cabinet of books and bottles and a wooden mallet on the floor](readme/inn.jpg)](https://inntake.app/)
 
-A local-first personal library for links, notes, images, and playlists. Save straight to your browser, export a full ZIP backup, or sync privately through your own GitHub repository.
+A local-first personal library for links, notes, images, PDFs, and playlists. Save in your browser, export a ZIP backup, or sync to a dedicated desktop folder or your own private GitHub repository. Google Drive sign-in is optional on configured hosts.
 
 **[Open your library](https://inntake.app/app/)** · **[Wander around the inn](https://inntake.app/)** · **[Sync guide](https://inntake.app/app/sync-guide.html)**
 
@@ -12,10 +12,10 @@ A local-first personal library for links, notes, images, and playlists. Save str
 
 ## Highlights
 
-- **Fast, local-first capture** — Paste text, images, playlists, or a list of links at once; tracking parameters on X and Instagram links are cleaned automatically.
+- **Fast, local-first capture** — Paste text, images, playlists, or a list of links at once. Tracking parameters on X and Instagram links are cleaned automatically.
 - **Flexible views & organization** — Switch between **Cards**, **Table**, and **Content** views, drag cards onto collections, search collections directly in the editor, and share individual collections via unlisted links.
 - **Five themes with full customization** — **Original**, **Pixel inntake**, **Minimal**, **Party Pixel**, and **Apple UI**—every theme adapts to each collection's custom icons and color palette.
-- **Clean Settings & private sync** — Left-sidebar Settings (**Appearance**, **Library**, **Backup**, **Sync**, **About**) with direct-to-GitHub sync, instant restore previews, and full ZIP import/export.
+- **Backup and sync** — Use Settings to download a ZIP, import missing items, connect a sync provider, or manage shared links.
 
 ## Themes
 

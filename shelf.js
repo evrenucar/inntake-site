@@ -10,7 +10,7 @@ const reduceMotion = () => reduced.matches && !fullMotionPreview;
 const names = {
   field: ['Field notes', 'shelf'], guides: ['Field guides', 'book'], potion: ['Take with you', 'vial'],
   found: ['Found items', 'box'], references: ['References', 'page'], notes: ['Notes', 'note'],
-  plant: ['Toughts_While_Outside', 'leaf'], workshop: ['Workshop', 'shelf'], mortar: ['Mixing recipes', 'bowl'],
+  plant: ['Thoughts while outside', 'leaf'], workshop: ['Workshop', 'shelf'], mortar: ['Mixing recipes', 'bowl'],
   flowers: ['Material studies', 'leaf'], parts: ['Spare parts', 'box'], sketchbooks: ['Sketchbooks', 'book'],
   experiments: ['Experiments', 'vial'], finishes: ['Finishes', 'vial'], all: ['All items', 'drawer'],
   collections: ['Collections', 'shelf'], unfiled: ['Unfiled', 'page']
@@ -482,7 +482,7 @@ async function mount() {
   ];
   async function localInventory() {
     try {
-      const {libraryView}=await import('./app/browser-store.js');
+      const {libraryView}=await import('./app/storage/browser-store.js');
       const data=JSON.parse((await libraryView()).raw);
       if(data?.version!==1 || !Array.isArray(data.items)) return [];
       return data.items.filter(item=>typeof item?.id==='string'&&item.id&&!item.trashed&&!item.archived).map(item=>({

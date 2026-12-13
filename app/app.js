@@ -1,13 +1,16 @@
 // Browser-only entry point. The adapter is evaluated before the shared viewer.
-import {workspaceAccount, invalidateWorkspaceConnection} from './workspace-owner.js';
-import './viewer-storage.js';
-import './viewer.js';
-import './github-ui.js';
-import './github-mounts.js';
-import './publication-ui.js';
-import {readValue} from './browser-store.js';
-import {getSharedServiceClient} from './github-connect.js';
-import {syncWorkspaceViaService} from './github-sync.js';
+import {workspaceAccount, invalidateWorkspaceConnection} from './storage/workspace-owner.js';
+import './storage/viewer-storage.js';
+import './viewer/viewer.js';
+import './github/github-ui.js';
+import './github/github-mounts.js';
+import {configureDrivePublishing} from './sharing/publication-ui.js';
+import {initSyncProvidersUI} from './storage/sync-providers-ui.js';
+const syncProviders = initSyncProvidersUI();
+configureDrivePublishing(syncProviders?.googleDrive);
+import {readValue} from './storage/browser-store.js';
+import {getSharedServiceClient} from './github/github-service-client.js';
+import {syncWorkspaceViaService} from './github/github-sync.js';
 
 const boundServiceClient = getSharedServiceClient({workspaceAccount, invalidateWorkspaceConnection});
 window.__inntakeSyncBoundWorkspace = async () => {

@@ -43,6 +43,15 @@ canvas, .scene-art { image-rendering: pixelated; }
 .picture h1 { font-weight: normal; }
 .wall-painting, .shelf-scene, .scene-art { display: block; width: 100%; height: auto; }
 .wall-painting { filter: drop-shadow(3px 5px 0 #1b131280); }
+.room-subtitle {
+  margin: .55rem auto 0;
+  max-width: 30ch;
+  color: #f3d7a7;
+  font: 500 clamp(.8rem, 1.25vw, .96rem)/1.38 system-ui, -apple-system, sans-serif;
+  text-align: center;
+  text-wrap: balance;
+  text-shadow: 0 1px 2px #1b1310, 0 0 10px #1b1310cc;
+}
 .cabinet-space { grid-area: cabinet; align-items: end; margin: 0 clamp(10px, 2.8vw, 85px) 0 clamp(6px, 1.6vw, 33px); }
 .cabinet {
   position: relative;
@@ -130,6 +139,7 @@ canvas, .scene-art { image-rendering: pixelated; }
   .room { grid-template: "picture" minmax(0,.82fr) "cabinet" minmax(0,1.18fr) "bench" 23% / 1fr; }
   .picture-space { margin: max(env(safe-area-inset-top), 7px) 0 0; align-items: end; }
   .picture { width: min(64cqw, 127cqh, 22rem); }
+  .room-subtitle { margin-top: .35rem; font-size: clamp(.75rem, 3vw, .88rem); max-width: 36ch; }
   .cabinet-space { margin: 0 clamp(5px, 2vw, 25px); }
   .bench { padding-bottom: max(env(safe-area-inset-bottom), 1vh); }
   .tag { font-size: clamp(1rem, 3.25vw, 1.27rem); }

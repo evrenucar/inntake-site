@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#251c18">
-  <meta name="description" content="A library for all your thoughts">
+  <meta name="description" content="A local-first personal library for links, notes, images, PDFs, and playlists.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'">
   <title>Inntake</title>
-  <link rel="stylesheet" href="./app/navigation.css">
-  <script src="./app/navigation.js"></script>
+  <link rel="stylesheet" href="./app/styles/navigation.css">
+  <script src="./app/viewer/navigation.js"></script>
   <script src="./app/release.js" defer></script>
   <link rel="preload" as="image" href="./assets/mallet.png">
   <link rel="icon" href="./assets/icon-192.png">
@@ -38,6 +38,7 @@
       <figure class="picture">
         <h1>A library for all your thoughts</h1>
         <canvas class="wall-painting" width="160" height="112" aria-hidden="true"></canvas>
+        <figcaption class="room-subtitle">Save links, notes, images, PDFs &amp; playlists — free on your device, with optional sync.</figcaption>
       </figure>
     </div>
     <div class="cabinet-space">
@@ -56,7 +57,7 @@
       <button class="floor-object guide-opener" type="button" aria-haspopup="dialog" aria-controls="guidebook">
         <canvas class="grimoire" width="80" height="48" aria-hidden="true"></canvas><span>Guidebook</span>
       </button>
-      <a class="floor-object library-entry" href="./app/" aria-haspopup="dialog" aria-label="Start your own Library">
+      <a class="floor-object library-entry" href="./app/" aria-label="Start your own Library">
         <canvas class="mallet" width="80" height="48" aria-hidden="true"></canvas>
         <span>Start your own Library</span>
       </a>
@@ -73,8 +74,8 @@
       <section class="book-page">
         <h2 id="guide-title" tabindex="-1">Guidebook</h2>
         <div data-spread="0">
-          <h3>Save a link</h3>
-          <p>Pick up the mallet and choose <strong>Start your own Library</strong>. Paste a link into your library to keep it on this device.</p>
+          <h3>Save anything</h3>
+          <p>Choose <strong>Start your own Library</strong>, then paste or drop links, notes, images, PDFs, or YouTube playlists to keep them privately on this device.</p>
         </div>
         <div data-spread="1" hidden>
           <h3>Explore the room</h3>
@@ -83,8 +84,8 @@
       </section>
       <section class="book-page">
         <div data-spread="0">
-          <h3>Find it again</h3>
-          <p>Every saved link lives in <strong>All items</strong>. Use collections to keep related links together.</p>
+          <h3>Find &amp; back up</h3>
+          <p>Every saved item lives in <strong>All items</strong>. Organize with collections, download a ZIP backup, or sync to a folder or private GitHub repository.</p>
         </div>
         <div data-spread="1" hidden>
           <h3>Arrange a shelf</h3>

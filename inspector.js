@@ -1,7 +1,7 @@
 (() => {
   const room = document.querySelector('.room');
   const veil = room.querySelector('.room-veil');
-  if (['localhost','127.0.0.1','[::1]'].includes(location.hostname)) {
+  if (['localhost','127.0.0.1','[::1]'].includes(location.hostname) && location.port === '4310') {
     const port = new URLSearchParams(location.search).get('library') === '4201' ? 4201 : 4295;
     room.querySelector('.library-entry').href = 'http://127.0.0.1:' + port + '/';
   }
@@ -30,7 +30,7 @@
   // Notes belong to the illustrated demonstration collection, so each object
   // can be explored without fetching or exposing a visitor's saved library.
   const objects = {
-    guides: ['book','Open field guide','Turn page','Three clothbound field guides, worn smooth at the corners.',[
+    guides: ['book','Open field guide','Turn page','Four clothbound field guides, worn smooth at the corners.',[
       'A pressed leaf and its ink study. Drag the edge to lift the page.',
       'Ridge walk · The tallest peak sits just beyond the saddle.',
       'Night bearings · Match the brightest stars to the compass rose.']],
@@ -127,14 +127,17 @@
   }
   window.revealInnRoom = () => {
     const cover = document.querySelector('.room-intro');
-    if (!allowMotion() || getComputedStyle(cover).visibility === 'hidden') {
-      cover.remove();
+    let seen = false;
+    try { seen = sessionStorage.getItem('inntake-room-seen') === '1'; } catch {}
+    if (!cover || !allowMotion() || seen || getComputedStyle(cover).visibility === 'hidden') {
+      cover?.remove();
       return;
     }
+    try { sessionStorage.setItem('inntake-room-seen', '1'); } catch {}
     measureRoom();
     const start = performance.now();
-    const durationMs = 2000;
-    const levels = 32;
+    const durationMs = 420;
+    const levels = 12;
     let previous = -1;
     const fade = cover.animate([
       {filter:'brightness(0)', opacity:1},
@@ -361,20 +364,16 @@
   });
   tuck.addEventListener('click', () => dismiss(current?.putAway));
 
-  for (const [selector,id] of [['.library-entry','mallet'],['.repo-entry','map']]) {
-    const anchor = room.querySelector(selector);
-    anchor.addEventListener('click',event=>{
-      if (anchor.tagName === 'A' && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
-      event.preventDefault();
-      const source = anchor.querySelector('canvas');
-      const mallet = id === 'mallet';
-      open({id, floor:true, name:mallet?'Joiner’s mallet':'Find Source', source, crop:[0,0,source.width,source.height], origin:source,
-        intro:mallet?'A battered wooden head on a long, hand-worn handle.':'A route marked in ink across the folds.',
-        first:mallet?'Inspect the head':'Unfold map', nextAction:'', href:mallet ? anchor.href : anchor.dataset.repository,
-        linkText:mallet?'Start your own Library':'Open GitHub repo',
-        notes:[mallet?'A deep chip beside the socket exposes the grain. The striking face has rounded off with use.':'The map leads to the Inntake project repository.']});
-    });
-  }
+  const repoAnchor = room.querySelector('.repo-entry');
+  repoAnchor.addEventListener('click', event => {
+    event.preventDefault();
+    const source = repoAnchor.querySelector('canvas');
+    open({id:'map', floor:true, name:'Find Source', source, crop:[0,0,source.width,source.height], origin:source,
+      intro:'A route marked in ink across the folds.',
+      first:'Unfold map', nextAction:'', href:repoAnchor.dataset.repository,
+      linkText:'Open GitHub repo',
+      notes:['The map leads to the Inntake project repository.']});
+  });
 
   window.inspectShelfObject = function({id,name,origin,source,crop,putAway}) {
     const [kind,first,nextAction,intro,notes] = objects[id];
