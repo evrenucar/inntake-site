@@ -59,10 +59,15 @@
       <p>Use a desktop browser with folder access, such as Chrome or Edge on Windows, macOS or Linux. No Inntake sign-in is required.</p>
       <ol>
         <li>Open <strong>Settings → Sync → Local folder → Choose folder</strong>. Select a dedicated, private folder and allow read and write access.</li>
+        <li>On a trusted device, choose <strong>Allow on every visit</strong> if offered. Chrome may show this choice only after you reopen Inntake and select <strong>Reconnect folder</strong>. The browser decides how long access lasts.</li>
         <li>To sync across computers, put that folder inside a service you already use, such as iCloud Drive on Mac, OneDrive, Dropbox, Google Drive for desktop, Syncthing or Nextcloud. Keep the files available locally.</li>
         <li>Wait until Inntake finishes, then let the desktop service finish copying the files. On the second computer choose the same folder.</li>
       </ol>
       <p>With <strong>Sync automatically</strong> on, Inntake checks the folder about every 15 seconds while this tab is visible, and soon after you edit an item or return to the tab. Use <strong>Sync now</strong> for an immediate check.</p>
+      <details>
+        <summary>Why does Inntake ask for access again?</summary>
+        <p>Inntake remembers the folder in this browser profile. A one-time permission can expire even if the name is still visible. Select <strong>Reconnect folder</strong> to grant access to that same folder. If access is blocked, review file editing in your browser’s site settings, then return to Inntake.</p>
+      </details>
       <details>
         <summary>What if I edit or remove a file?</summary>
         <p>You can edit an entry’s Markdown body. Keep its file name and the information between the first two <code>---</code> lines intact. Inntake reads its own library files and ignores unrelated documents. If edits overlap, review both versions and choose what to keep.</p>
@@ -80,6 +85,7 @@
       <p>When available, choose <strong>Settings → Sync → Google Drive → Sign in with Google</strong>. Approve access to the files Inntake uses. Keep the new <strong>Inntake Library</strong> folder private. It contains readable notes and attachments.</p>
       <p>Use the same Google account and folder name on other devices. Reconnect if the session expires. If the sign-in button is missing, this host has no Google sign-in configured. You can still use the local folder option with Google Drive for desktop.</p>
       <p>On hosts with Drive sharing enabled, open a collection’s menu and choose <strong>Share → Publish on Google Drive</strong>. Anyone with the full link can open an encrypted copy of active entries and images, including subcollections. PDF files are excluded. Use <strong>Settings → Sharing</strong> in the publishing browser to update or stop the link. Copies people have saved stay with them.</p>
+      <p>If a shared video is missing its picture, open <strong>Share → Update</strong> in the publishing browser. Inntake checks YouTube for missing thumbnails and puts available pictures inside the encrypted copy. Guests can keep using the original link.</p>
     </section>
 
     <section id="mobile">
@@ -100,6 +106,11 @@
         <li>Return to Inntake and finish connecting. Leave <strong>Sync automatically</strong> on.</li>
       </ol>
       <p>Keep the repository name somewhere safe. GitHub sign-in does not ask you to copy a token into Inntake.</p>
+      <details>
+        <summary>How can I invite someone to edit a collection?</summary>
+        <p>On hosts with collaboration enabled, open <strong>⋯ → Share → Editors &amp; activity</strong>. Enter a GitHub username and choose <strong>Invite editor</strong>. Use <strong>Copy invitation link</strong> to send the link yourself. Each invited person signs in with their own GitHub account.</p>
+        <p>Editors can add, edit and remove items in the collection and its subcollections. Review recent activity here and choose <strong>Remove</strong> to end direct access. Access inherited from another collection must be removed there. Read-only links and published copies are managed separately.</p>
+      </details>
     </section>
 
     <section>

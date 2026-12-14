@@ -1,4 +1,5 @@
 import {makeArchive, parseArchive} from './library-archive.js';
+import {exportCollection} from './collection-export.js';
 import {exclusive} from './browser-store.js';
 import {isYouTubePlaceholder} from '../links/link-metadata.js';
 import {
@@ -6,7 +7,7 @@ import {
   libraryId, libraryKey, load, normalizeLibrary, object, parseLibraryRaw, save, writeLibrary, youtubeId,
 } from './library-schema.js';
 import {
-  addEntryImage, capture, catalog, edit, refreshVideoTitle, renameCollectionData, restore, saveCollection,
+  addEntryImage, capture, catalog, edit, refreshVideoTitle, renameCollectionData, restore, saveAddressSettings, saveCollection,
 } from './library-mutations.js';
 import {localLinkPreviewQueue, localPlaylistQueue, localYouTubeQueue} from './library-queues.js';
 import {initBrowserLocalAssets} from './library-local-assets.js';
@@ -64,7 +65,7 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
         genericQueue.enqueue(cached.genericCandidates);
         return new Response(cached.bodyText, {status: 200, headers: {'Content-Type': 'application/json'}});
       }
-      if (method === 'GET' && route === '/api/backup.zip') {
+      if ((method === 'GET' && route === '/api/backup.zip') || (method === 'POST' && route === '/api/export')) {
         try {
           // Freeze only the record and blob references. Compression runs after
           // releasing the capture lock; referenced blobs are immutable.
@@ -73,6 +74,11 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
             return {data: load(storage), index: await storage.archiveIndex?.() || {}};
           };
           const {data, index} = storage.refresh ? await exclusive(snapshot) : await snapshot();
+          if (route === '/api/export') {
+            const options = JSON.parse(init.body ?? await input.text());
+            const blob = await exportCollection(data, storage, index, options);
+            return new Response(blob, {headers:{'Cache-Control':'no-store','Content-Disposition':'attachment'}});
+          }
           const blob = await makeArchive(data, storage, index);
           return new Response(blob, {headers: {'Content-Disposition': 'attachment; filename="inntake-library.zip"'}});
         } catch (err) { throw new LocalError(err.message); }
@@ -97,6 +103,9 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
       }
       const data = JSON.parse(raw);
       if (!object(data)) throw new LocalError('Expected a JSON object.');
+      if (route === '/api/settings/address-capture') {
+        return json(await writeLibrary(storage, () => saveAddressSettings(storage, data)));
+      }
       if (route === '/api/youtube-playlist') {
         try { return json(await deviceQueue.enqueue(data)); }
         catch (error) { throw new LocalError(error.message); }

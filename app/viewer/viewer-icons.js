@@ -58,18 +58,16 @@ export function createIconController({
   setPickerIcon,
   isReadOnly,
   browserLocalViewer,
-  isBusy,
-  hasSources,
-  render,
   onLibraryLoaded,
   document: doc = globalThis.document,
   fetch: fetchImpl = globalThis.fetch?.bind(globalThis),
 } = {}) {
   const query = $ || (selector => doc.querySelector(selector));
   let lucideIcons = {}, lucideTags = {};
-  let iconLibraryLoaded = false;
+  let loadState = 'idle';
   let iconResultLimit = 80;
-  let refreshTimer = 0;
+  const picker = query('.icon-editor');
+  let choices;
   let disposed = false;
   const cleanups = [];
   const listen = (target, type, fn, opts) => {
@@ -81,7 +79,9 @@ export function createIconController({
   function collectionIconNode(name, override = undefined) {
     const collectionIcons = getCollectionIcons() || {};
     const value = override === undefined ? collectionIcons[name] || suggestedIcon(name) : override || suggestedIcon(name);
-    const lucide = value.startsWith('lucide:') ? lucideIcons[value.slice(7)] : null;
+    const custom = value.startsWith('lucide:');
+    if (custom && loadState === 'idle') loadIconLibrary();
+    const lucide = custom && Object.hasOwn(lucideIcons,value.slice(7)) ? lucideIcons[value.slice(7)] : null;
     const spec = value.startsWith('icon:') ? iconPaths[value.slice(5)] : value.startsWith('lucide:') && !lucide ? iconPaths.folder : null;
     if (!spec && !lucide) {
       const node = element('span', 'collection-icon', value);
@@ -99,7 +99,12 @@ export function createIconController({
     svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('class', 'collection-icon');
     svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7');
     svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round'); svg.setAttribute('aria-hidden', 'true');
-    const nodes = lucide || [['path', {d: spec[1]}]];
+    drawIcon(svg, lucide || [['path', {d: spec[1]}]]);
+    return svg;
+  }
+
+  function drawIcon(svg, nodes) {
+    svg.replaceChildren();
     for (const [tag, attributes] of nodes) {
       if (!allowedSvgTags.includes(tag)) continue;
       const node = doc.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -108,7 +113,6 @@ export function createIconController({
       }
       svg.append(node);
     }
-    return svg;
   }
 
   function refreshIconPreview() {
@@ -120,13 +124,19 @@ export function createIconController({
     }
   }
 
-  function renderIconPicker(resetLimit = false) {
-    if (resetLimit) iconResultLimit = 80;
-    const words = query('#icon-search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  function iconChoices() {
     const legacy = Object.entries(iconPaths).map(([name, [label]]) => ({value: 'icon:' + name, label, search: `${name} ${label}`.toLowerCase()}));
     const names = [...new Set([...popularIconNames.filter(name => lucideIcons[name]), ...Object.keys(lucideIcons).sort()])];
-    const all = [...legacy, ...names.map(name => ({value: 'lucide:' + name, label: name.replace(/-/g, ' '), search: `${name.replace(/-/g, ' ')} ${(lucideTags[name] || []).join(' ')}`}))];
-    const matches = all.filter(icon => words.every(word => icon.search.includes(word)));
+    return [...legacy, ...names.map(name => ({value: 'lucide:' + name, label: name.replace(/-/g, ' '), search: `${name.replace(/-/g, ' ')} ${(lucideTags[name] || []).join(' ')}`}))];
+  }
+
+  function renderIconPicker(resetLimit = false) {
+    if (resetLimit) iconResultLimit = 80;
+    if (!picker?.open) return;
+    if (loadState === 'idle' || resetLimit && loadState === 'failed') loadIconLibrary();
+    const words = query('#icon-search').value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    choices ??= iconChoices();
+    const matches = choices.filter(icon => words.every(word => icon.search.includes(word)));
     if (words.length) matches.sort((a, b) => Number(b.label.toLowerCase() === words.join(' ')) - Number(a.label.toLowerCase() === words.join(' ')));
     const box = query('#icon-options'), scroll = box.scrollTop; box.replaceChildren();
     for (const item of matches.slice(0, iconResultLimit)) {
@@ -136,30 +146,39 @@ export function createIconController({
     }
     box.scrollTop = scroll;
     query('#icon-more').hidden = matches.length <= iconResultLimit;
-    query('#icon-results').textContent = iconLibraryLoaded ? `${matches.length.toLocaleString()} ${words.length ? 'matching icons' : 'icons'}${matches.length > iconResultLimit ? ` · showing ${iconResultLimit}` : ''}` : 'Built-in icons · loading Lucide…';
+    query('#icon-results').textContent = loadState === 'ready' ? `${matches.length.toLocaleString()} ${words.length ? 'matching icons' : 'icons'}${matches.length > iconResultLimit ? ` · showing ${iconResultLimit}` : ''}` :
+      loadState === 'failed' ? 'Built-in icons available. Reopen this picker to retry loading Lucide.' : 'Built-in icons · loading Lucide…';
     refreshIconPreview();
   }
 
   async function loadIconLibrary() {
+    if (loadState === 'ready' || loadState === 'loading' || disposed) return;
+    loadState = 'loading';
     try {
       const response = await fetchImpl(isReadOnly() ? '/app/assets/lucide-icons.json' : browserLocalViewer ? './assets/lucide-icons.json' : '/assets/lucide-icons.json');
       if (!response.ok) throw new Error('Icon library unavailable');
       const data = await response.json();
       if (disposed) return;
-      lucideIcons = data.icons; lucideTags = data.tags || {}; iconLibraryLoaded = true;
+      lucideIcons = data.icons; lucideTags = data.tags || {}; loadState = 'ready';
+      choices = null;
+      // Patch only fallback paths. Rebuilding the library here would also
+      // replace unrelated cards and interrupt editing or drag gestures.
+      for (const svg of doc.querySelectorAll('svg.collection-icon[data-icon^="lucide:"]')) {
+        const nodes = lucideIcons[svg.dataset.icon.slice(7)];
+        if (Array.isArray(nodes)) drawIcon(svg, nodes);
+      }
       onLibraryLoaded?.();
-      renderIconPicker();
-      const refresh = () => {
-        if (disposed) return;
-        if (isBusy()) { refreshTimer = setTimeout(refresh, 150); return; }
-        if (hasSources()) render();
-      };
-      refresh();
+      if (picker?.open) renderIconPicker();
     } catch {
-      if (!disposed) query('#icon-results').textContent = 'Built-in icons available. Reload this page to retry loading Lucide.';
+      loadState = 'failed';
+      if (!disposed && picker?.open) renderIconPicker();
     }
   }
 
+  listen(picker, 'toggle', () => {
+    if (picker.open) renderIconPicker(true);
+    else query('#icon-options').replaceChildren();
+  });
   listen(query('#icon-search'), 'input', () => { iconResultLimit = 80; query('#icon-options').scrollTop = 0; renderIconPicker(); });
   listen(query('#icon-more'), 'click', () => { iconResultLimit += 80; renderIconPicker(); });
   listen(query('#icon-custom'), 'input', () => { setPickerIcon(query('#icon-custom').value.trim() || null); refreshIconPreview(); });
@@ -167,8 +186,6 @@ export function createIconController({
 
   function dispose() {
     disposed = true;
-    clearTimeout(refreshTimer);
-    refreshTimer = 0;
     for (const off of cleanups) off();
     cleanups.length = 0;
   }

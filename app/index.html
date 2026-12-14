@@ -18,6 +18,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./styles/viewer-base.css">
   <link rel="stylesheet" href="./styles/layout-views.css">
+  <link rel="stylesheet" href="./styles/collection-player.css">
   <link rel="stylesheet" href="./themes/theme-pixel.css">
   <link rel="stylesheet" href="./themes/theme-minimal.css">
   <link rel="stylesheet" href="./themes/theme-pasteinn.css">
@@ -27,11 +28,7 @@
   <svg class="pixel-svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
     <defs>
       <filter id="pixelate-icon" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
-        <feFlood x="0" y="0" width="1" height="1"/>
-        <feComposite width="1.5" height="1.5"/>
-        <feTile result="grid"/>
-        <feComposite in="SourceGraphic" in2="grid" operator="in"/>
-        <feMorphology operator="dilate" radius="0.3"/>
+        <!-- Threshold the original alpha. A subpixel tile mask can erase small icons in WebKit. -->
         <feComponentTransfer><feFuncA type="discrete" tableValues="0 1"/></feComponentTransfer>
       </filter>
     </defs>
@@ -42,10 +39,6 @@
     <svg class="navigation-menu-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M3 4.5h12M3 9h12M3 13.5h12"/></svg>
     <svg class="navigation-close-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m4 4 10 10m0-10L4 14"/></svg>
   </button>
-  <div id="navigation-pull-hint">
-    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v7M3 6.5 6 9.5 9 6.5"/></svg>
-    Pull down for menu
-  </div>
   <div id="navigation-slot">
   <aside id="library-sidebar" aria-label="Library navigation" inert>
     <div id="navigation-divider" role="separator" aria-label="Resize collections sidebar" aria-orientation="vertical" tabindex="0"></div>
@@ -59,13 +52,32 @@
     <div class="sidebar-footer"><button id="settings-open" type="button"><svg class="settings-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 5h14 M3 10h14 M3 15h14 M7 3v4 M13 8v4 M8 13v4"/></svg>Settings</button></div>
   </aside>
   </div>
+  <div id="navigation-pull-hint" role="status" aria-live="polite" aria-atomic="true">
+    <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path class="pull-arrow" d="M6 2v7M3 6.5 6 9.5 9 6.5"/>
+      <path class="pull-menu" d="M2 3h8M2 6h8M2 9h8"/>
+      <path class="pull-spinner" d="M10.5 6A4.5 4.5 0 1 1 6 1.5"/>
+      <path class="pull-check" d="m1.8 6.1 2.8 2.8 5.6-5.8"/>
+    </svg>
+    <span>Pull to open menu</span>
+  </div>
   <main>
     <header class="library-header">
       <div class="page-heading"><nav id="collection-breadcrumbs" aria-label="Collection path"></nav><h1 id="view-title">All items</h1><p id="count-line"><span id="count" role="status">Loading…</span><button id="sync-indicator" type="button" hidden title="Open backup and sync settings"></button><span id="publication-status" hidden></span></p></div>
+      <button id="mobile-collection-search" type="button" title="Find a collection (S)" aria-label="Find a collection" aria-haspopup="dialog" aria-controls="collection-search-dialog">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+      </button>
       <div class="capture-desk">
       <div class="header-actions"><input id="search" type="search" placeholder="Search or add text or a link…" aria-label="Search references, or enter text or a link to save" autocomplete="off"><div id="current-collection-menu"></div></div>
         <label class="desk-destination">Collection <select id="collection-filter" aria-label="Browse and save to collection"><option value="">All items</option></select></label>
-      <div class="capture-actions"><div class="capture-buttons" role="group" aria-label="Save items"><button id="trash-back" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m7 7-7-7 7-7"/></svg>Back</button><button id="capture-paste" title="Save entered text, or text, a link or an image from your clipboard" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 6h3V3h6v3h3v12H4z M8 6h4 M8 11h5 M8 14h4"/></svg>Paste &amp; save</button><button id="capture-open" title="Open form to add a link, note, photo, or file" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 10h14 M10 3v14"/></svg>Add</button></div><ul id="linked-playlists" aria-label="Linked playlists" hidden></ul></div>
+      <div class="capture-actions"><div class="capture-buttons" role="group" aria-label="Save items"><button id="trash-back" type="button" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m7 7-7-7 7-7"/></svg>Back</button><button id="capture-paste" title="Save entered text, or text, a link or an image from your clipboard" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M4 6h3V3h6v3h3v12H4z M8 6h4 M8 11h5 M8 14h4"/></svg>Paste &amp; save</button><button id="capture-open" title="Open form to add a link, note, photo, or file" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 10h14 M10 3v14"/></svg>Add</button></div></div>
+      <div class="collection-media-actions">
+        <button id="play-collection" type="button" aria-haspopup="dialog" aria-controls="collection-player" hidden>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2.5a.8.8 0 0 1 1.2-.7l8.4 5.5a.8.8 0 0 1 0 1.4l-8.4 5.5a.8.8 0 0 1-1.2-.7z"/></svg>
+          Play collection <span aria-hidden="true"></span>
+        </button>
+        <ul id="linked-playlists" aria-label="Linked playlists" hidden></ul>
+      </div>
 
       </div>
     </header>
@@ -84,7 +96,9 @@
           <button id="clear-filters" class="secondary-action">Reset filters</button>
         </div></details>
       </div>
-      <div class="view-controls"><div class="view-switch" aria-label="View">
+      <div class="view-controls">
+        <select id="mobile-view" aria-label="View"><option value="cards">Cards</option><option value="table">Table</option><option value="content">Content</option></select>
+        <div class="view-switch" aria-label="View">
         <button id="cards-view" aria-pressed="true">Cards</button>
         <button id="table-view" aria-pressed="false">Table</button>
         <button id="content-view" aria-pressed="false" aria-label="Content only" title="Content only">Content</button>
@@ -118,9 +132,19 @@
     <button class="close" id="close-editor" aria-label="Close item">×</button>
     <h2 id="editor-title" class="sr-only"></h2>
     <a id="entry-link" target="_blank" rel="noopener noreferrer" hidden>Open Markdown entry ↗</a>
-    <div id="editor-media-actions" class="editor-media-actions" hidden><button id="editor-fullscreen-image" class="secondary-action" type="button">⛶ Fullscreen image</button></div>
-    <div id="entry-media" hidden></div>
     <form id="edit-form">
+      <div class="field entry-writing">
+        <div class="entry-writing-header">
+          <span id="entry-body-label">Full entry</span>
+          <span id="editor-media-actions" hidden><button id="editor-fullscreen-image" class="secondary-action" type="button" aria-label="Fullscreen image">⛶ Fullscreen</button></span>
+          <div id="entry-media" hidden></div>
+        </div>
+        <textarea id="edit-body" maxlength="100000" hidden></textarea>
+        <div id="entry-rich" role="group" aria-labelledby="entry-body-label"></div>
+        <button id="entry-undo-crop" type="button" hidden>Undo crop</button>
+        <button id="entry-add-image" type="button">Add image</button>
+        <input id="entry-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+      </div>
       <label class="field">Category<select id="edit-category"><option value="">No category</option></select></label>
       <div class="field"><span id="edit-collections-label">Collections</span>
         <details id="edit-collection-picker">
@@ -135,7 +159,6 @@
       </div>
       <label class="field">Impact<select id="edit-impact"><option value="">NA</option><option value="0">0</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option></select></label>
       <label class="check field"><input id="edit-core" type="checkbox">Core idea or essential reference</label>
-      <div class="field"><span id="entry-body-label">Full entry</span><textarea id="edit-body" maxlength="100000" hidden></textarea><div id="entry-rich" role="group" aria-labelledby="entry-body-label"></div><button id="entry-add-image" type="button">Add image</button><input id="entry-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden></div>
       <div class="editor-footer">
         <p id="save-status" class="hint" role="status">Autosave on</p>
         <button id="close-editor-bottom" type="button" aria-label="Close item">×</button>
@@ -154,12 +177,13 @@
     <h2 id="capture-title">Add item</h2>
     <form id="capture-form" novalidate>
       <fieldset id="capture-fields">
-        <label class="field">Link (optional)<input name="url" type="url" placeholder="https://" maxlength="8192" autocapitalize="none" spellcheck="false" autofocus></label>
-        <label class="field">Note<textarea name="note" rows="3" placeholder="Write a thought or paste text…" maxlength="20000"></textarea></label>
+        <label class="field"><span>Link<span class="capture-optional"> (optional)</span></span><input name="url" type="url" placeholder="https://" maxlength="8192" autocapitalize="none" spellcheck="false" autofocus></label>
+        <label class="field" id="capture-note-field">Note<textarea name="note" rows="3" placeholder="Write a thought or paste text…" maxlength="20000"></textarea></label>
         <div class="field" id="capture-collection-picker">
           <span id="capture-collection-label">Collection</span>
+          <span id="capture-collection-hint" class="hint" role="status"></span>
           <input id="capture-collection" name="collection" type="hidden">
-          <button id="capture-collection-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="capture-collection-options" aria-labelledby="capture-collection-label capture-collection-value">
+          <button id="capture-collection-button" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="capture-collection-options" aria-labelledby="capture-collection-label capture-collection-value" aria-describedby="capture-collection-hint">
             <span id="capture-collection-value"></span>
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
           </button>
@@ -183,14 +207,44 @@
     </form>
   </dialog>
   <dialog id="image-viewer" aria-label="Image viewer">
-    <div class="viewer-toolbar"><button id="viewer-zoom-out" aria-label="Zoom out">−</button><button id="viewer-zoom-in" aria-label="Zoom in">＋</button><span id="viewer-scale" aria-live="polite">100%</span><button id="viewer-fit">Fit</button><button id="viewer-actual">100%</button><button id="viewer-previous" aria-label="Previous image" hidden>Previous</button><button id="viewer-next" aria-label="Next image" hidden>Next</button><span id="viewer-copy-slot"></span><a id="viewer-original" target="_blank" rel="noopener noreferrer">Open original ↗</a><span id="viewer-help">Scroll to zoom · drag to pan · click outside to close</span></div>
+    <div class="viewer-toolbar">
+      <div class="viewer-controls">
+        <button type="button" id="viewer-zoom-out" aria-label="Zoom out">−</button>
+        <span id="viewer-scale">100%</span>
+        <button type="button" id="viewer-zoom-in" aria-label="Zoom in">＋</button>
+        <button type="button" id="viewer-fit" title="Fit all images (F)">Fit</button>
+        <button type="button" id="viewer-actual" title="Actual size of selected image">100%</button>
+      </div>
+      <div class="viewer-controls" id="viewer-navigation" hidden>
+        <button type="button" id="viewer-previous" aria-label="Previous image">‹</button>
+        <span id="viewer-count" aria-live="polite"></span>
+        <button type="button" id="viewer-next" aria-label="Next image">›</button>
+      </div>
+      <div class="viewer-controls" id="viewer-actions">
+        <button type="button" id="viewer-copy"><span>Copy<span class="viewer-long-label"> image</span></span></button>
+        <button type="button" id="viewer-crop" hidden>Crop</button>
+        <a id="viewer-original" target="_blank" rel="noopener noreferrer" aria-label="Open original image in a new tab"><span><span class="viewer-long-label">Original </span>↗</span></a>
+      </div>
+      <div class="viewer-controls" id="viewer-crop-actions" hidden>
+        <button type="button" id="viewer-cancel-crop">Cancel</button>
+        <button type="button" id="viewer-save-crop" disabled>Save crop</button>
+      </div>
+      <span id="viewer-help">Scroll to zoom · drag to pan · click outside to close</span>
+    </div>
     <button id="viewer-close" type="button" aria-label="Close image viewer">×</button>
-    <div id="image-stage" tabindex="0" aria-label="Image. Scroll to zoom, drag or use arrow keys to pan."><img id="viewer-image" alt="" draggable="false"></div>
+    <div id="image-stage" tabindex="0" aria-label="Images. Zoom with plus and minus, pan with arrow keys, press F to fit.">
+      <div id="viewer-board"></div>
+      <div id="viewer-crop-frame" hidden>
+        <div id="viewer-selection" class="entry-crop-selection" tabindex="0" role="group" aria-label="Move the crop area with arrow keys"></div>
+      </div>
+    </div>
     <div id="viewer-caption"></div>
+    <div id="viewer-status" role="status" hidden></div>
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title" closedby="any">
     <div class="settings-heading">
       <h2 id="settings-title" tabindex="-1" autofocus>Settings <small class="app-version" data-app-version></small></h2>
+      <input id="settings-search" hidden type="search" aria-label="Search settings" aria-controls="settings-matches" autocomplete="off" placeholder="Search" maxlength="96">
       <button id="settings-close" type="button" aria-label="Close settings">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>
       </button>
@@ -207,7 +261,7 @@
         </button>
         <button type="button" data-settings-section="backup" data-settings-target="#backup-download">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-          <span>Backup</span>
+          <span>Backup &amp; export</span>
         </button>
         <button type="button" data-settings-section="sync" data-settings-target="#github-sync-panel">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
@@ -223,10 +277,46 @@
         </button>
       </nav>
       <div class="settings-panes">
+        <section class="settings-pane" data-settings-pane="search" hidden>
+          <p class="hint" id="settings-search-status" role="status"></p>
+          <div id="settings-matches"></div>
+        </section>
         <section class="settings-pane" data-settings-pane="appearance">
           <fieldset class="style-picker"><legend>Library style</legend><div id="library-style"></div></fieldset>
         </section>
         <section class="settings-pane" data-settings-pane="library" hidden>
+          <div class="settings-group" id="address-capture-settings" hidden>
+            <h3>Save from the address bar</h3>
+            <p class="hint">Put <code>inntake.app/#</code> before a link, or use <code>inntake.app/#Watch/</code> to save it in Watch.</p>
+            <div class="address-setting-pair">
+              <label class="field">Library default
+                <select id="address-capture-mode" aria-describedby="address-capture-scope">
+                  <option value="ask">Ask every time</option>
+                  <option value="instant">Save immediately</option>
+                </select>
+              </label>
+              <label class="field">Default collection
+                <select id="address-capture-collection" aria-describedby="address-capture-scope"></select>
+              </label>
+            </div>
+            <p class="hint" id="address-capture-scope">These defaults sync with this library. A name in the shortcut takes priority.</p>
+            <details id="address-device-settings">
+              <summary>This device <span class="hint" id="address-device-summary"></span></summary>
+              <div class="address-setting-pair">
+                <label class="field">Save behavior on this device
+                  <select id="address-capture-device" aria-describedby="address-capture-status">
+                    <option value="inherit">Use library default</option>
+                    <option value="ask">Ask every time</option>
+                    <option value="instant">Save immediately</option>
+                  </select>
+                </label>
+                <label class="field">Collection on this device
+                  <select id="address-capture-device-collection" aria-describedby="address-capture-status"></select>
+                </label>
+              </div>
+            </details>
+            <p class="hint" id="address-capture-status" role="status"></p>
+          </div>
           <div class="settings-group">
             <label class="field" for="video-title-language">Video title language<select id="video-title-language" aria-describedby="video-title-language-hint"><option value="en">English</option><option value="tr">Türkçe</option><option value="es">Español</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="ja">日本語</option></select></label>
             <p id="video-title-language-hint" class="hint">Preferred when available. Existing titles stay unchanged.</p>
@@ -243,10 +333,22 @@
         </section>
         <section class="settings-pane" data-settings-pane="backup" hidden>
           <div class="settings-group">
-            <h3>Backup your library</h3>
+            <h3>Back up your library</h3>
             <p class="hint">Export a full ZIP archive of your collections, notes, and saved images.</p>
             <a id="backup-download" href="/api/backup.zip" download>Download ZIP backup</a>
             <p id="backup-status" class="hint" role="status"></p>
+          </div>
+          <div class="settings-group" id="markdown-library" hidden>
+            <h3>Readable library copy</h3>
+            <p class="hint">All active items, including unfiled notes and saved files, in an unencrypted ZIP. Unzip and open Index.md or open the folder in Obsidian.</p>
+            <button type="button" id="markdown-download">Download Markdown ZIP</button>
+            <p class="hint export-status" role="status"></p>
+          </div>
+          <div class="settings-group" id="collection-export" hidden>
+            <h3>Export collections</h3>
+            <p class="hint">Selecting a collection also selects its subcollections. Uncheck any you want to leave out.</p>
+            <div class="export-choices" role="group" aria-label="Collections to export"></div>
+            <div class="export-controls"></div>
           </div>
           <div class="settings-group">
             <details id="backup-import" open>
@@ -268,6 +370,7 @@
                 <span class="sync-provider-badge" data-role="folder-badge" hidden></span>
               </summary>
               <p class="hint" data-role="folder-help">Choose a dedicated folder for Markdown, images and PDFs. A folder in iCloud Drive, OneDrive or Dropbox also syncs across computers.</p>
+              <p class="hint" id="folder-access-hint" hidden>For automatic sync after reopening, choose <strong>Allow on every visit</strong> if your browser offers it. You may first see this option when you reconnect.</p>
               <p class="hint sync-provider-identity" data-role="folder-identity" hidden></p>
               <p class="hint" data-role="folder-unsupported" hidden>This browser can’t choose a folder. Use Google Drive here or download a ZIP in Backup.</p>
               <p class="hint github-sync-status" data-role="folder-status" role="status" aria-live="polite"></p>
@@ -275,9 +378,9 @@
               <label class="check" hidden><input name="folderAutomatic" type="checkbox" checked><span>Sync automatically</span></label>
               <div class="github-sync-actions">
                 <button type="button" id="folder-sync-restore" hidden>Restore missing files</button>
-                <button type="button" id="folder-sync-reconnect" hidden>Reconnect folder</button>
+                <button type="button" id="folder-sync-reconnect" aria-describedby="folder-access-hint" hidden>Reconnect folder</button>
                 <button type="button" id="folder-sync-now" hidden>Sync now</button>
-                <button type="button" id="folder-sync-choose">Choose folder</button>
+                <button type="button" id="folder-sync-choose" aria-describedby="folder-access-hint">Choose folder</button>
                 <button type="button" id="icloud-sync-connect" hidden>Connect iCloud Drive</button>
                 <button type="button" class="secondary-action" id="folder-sync-disconnect" hidden>Disconnect</button>
               </div>
@@ -399,7 +502,27 @@
     <h2 id="share-dialog-title">Share collection</h2>
     <div id="share-dialog-body"></div>
     <p id="share-dialog-status" class="hint" role="status" aria-live="polite"></p>
+    <details id="share-export" hidden>
+      <summary>Export a copy</summary>
+      <div class="export-controls"></div>
+    </details>
   </dialog>
+  <template id="export-fields">
+    <p class="hint export-count" aria-live="polite"></p>
+    <div class="export-actions">
+      <label class="field">Format<select>
+        <option value="zip">Inntake ZIP</option>
+        <option value="markdown">Markdown for Obsidian (ZIP)</option>
+        <option value="html">Offline page (HTML)</option>
+        <option value="print">Print or save as PDF</option>
+        <option value="png">Image overview (PNG)</option>
+      </select></label>
+      <button type="button">Download</button>
+    </div>
+    <p class="hint export-help"></p>
+    <p class="hint">Unencrypted copy. Check your notes and attachments before passing it on.</p>
+    <p class="hint export-status" role="status"></p>
+  </template>
   <dialog id="reparent-confirm-dialog" aria-labelledby="reparent-confirm-title">
     <button id="reparent-confirm-close" class="close" aria-label="Close reparent confirmation">×</button>
     <h2 id="reparent-confirm-title">Confirm collection move</h2>
@@ -412,6 +535,35 @@
   </dialog>
   <script src="release.js" defer></script>
   <script type="module" src="./app.js"></script>
+<dialog id="collection-player" aria-labelledby="queue-collection">
+  <header class="queue-header">
+    <div><p>Play collection</p><h2 id="queue-collection"></h2></div>
+    <button id="queue-close" type="button" aria-label="Close player" title="Close player" autofocus>
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m5 5 10 10M5 15 15 5"/></svg>
+    </button>
+  </header>
+  <div class="queue-body">
+    <div class="queue-main">
+      <div id="queue-screen"></div>
+      <div class="queue-track">
+        <div aria-live="polite" aria-atomic="true"><p id="queue-position"></p><h3 id="queue-title"></h3></div>
+        <a id="queue-original" href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer" aria-label="Open on YouTube" title="Open on YouTube">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H4v12h12v-4M10 10l7-7m-6 0h6v6"/></svg>
+        </a>
+      </div>
+      <div class="queue-controls">
+        <button id="queue-previous" type="button"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M1 1h2v12H1zM13 1 4 7l9 6z"/></svg>Previous</button>
+        <button id="queue-next" type="button" title="Skip to the next included video">Next<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M11 1h2v12h-2zM1 1l9 6-9 6z"/></svg></button>
+      </div>
+      <p id="queue-notice" role="status" hidden></p>
+    </div>
+    <section class="queue-panel" aria-label="Playback queue">
+      <div class="queue-heading"><h3>Queue</h3><span id="queue-count"></span><button type="button" id="queue-include-all" hidden>Include all</button></div>
+      <ol id="queue-list" aria-label="Videos in playback order"></ol>
+      <p class="queue-help">Reorder or uncheck videos for this session only.</p>
+    </section>
+  </div>
+</dialog>
 <dialog id="collection-search-dialog" class="collection-search-dialog" aria-label="Find a collection" closedby="any"><input id="collection-search-input" type="search" placeholder="Find a collection…" aria-label="Find a collection" autocomplete="off"><div id="collection-search-results" class="collection-search-results" role="listbox" aria-label="Matching collections"></div></dialog>
 </body>
 </html>

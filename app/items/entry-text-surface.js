@@ -12,6 +12,86 @@ export function surfaceText(root,{images=false}={}) {
   }
   return read(root).replace(/\r\n?/g,'\n');
 }
+// A catalog refresh can arrive between two keystrokes, after autosave has
+// cleared the draft. Keep native text nodes and selection in the editing host.
+export function refreshEntrySurface(container, rows, makeLine) {
+  const doc = container.ownerDocument;
+  const selection = doc.activeElement === container ? doc.defaultView.getSelection() : null;
+  const old = [...container.childNodes];
+  const text = old.map(el => el.matches?.('.entry-image-figure') ? '\uFFFC' : surfaceText(el).replace(/\n$/, ''));
+  const desired = rows.map(row => row.figure ? '\uFFFC' : row.text);
+  const available = new Map();
+  // Match repeated lines in document order. Keep the title distinct from body lines.
+  for (let i = old.length - 1; i >= 0; i--) {
+    if (!old[i].matches?.('.entry-text-line')) continue;
+    const key = (i ? 'body:' : 'title:') + text[i];
+    if (!available.has(key)) available.set(key, []);
+    available.get(key).push(old[i]);
+  }
+  const next = rows.map((row,i) => row.figure ||
+    available.get((i ? 'body:' : 'title:') + row.text)?.pop() || makeLine(row.text, i === 0));
+  if (next.length === old.length && next.every((el,i) => el === old[i])) return;
+
+  const keep = new Set(next);
+  const before = text.join('\n'), after = desired.join('\n');
+  function remember(node, offset) {
+    const selectedRange = selection.getRangeAt(0);
+    const followInsertion = !selectedRange.collapsed &&
+      selectedRange.startContainer === node && selectedRange.startOffset === offset;
+    if (node === container) {
+      const start = offset === old.length ? before.length : text.slice(0,offset).reduce((n,s) => n+s.length+1, 0);
+      return {start,followInsertion};
+    }
+    let line = node;
+    while (line.parentNode && line.parentNode !== container) line = line.parentNode;
+    if (keep.has(line)) return {node,offset};
+    const range = doc.createRange();
+    range.selectNodeContents(line);
+    range.setEnd(node,offset);
+    const start = text.slice(0,old.indexOf(line)).reduce((n,s) => n+s.length+1, 0);
+    return {start:start+range.toString().length,followInsertion};
+  }
+  function restore(point) {
+    if (point.node) return [point.node,point.offset];
+    let pos = globalThis.inntakeEntryText.mapSelection(before,after,point.start,point.followInsertion);
+    for (const [i,line] of next.entries()) {
+      if (pos <= desired[i].length) {
+        if (rows[i].figure) return [container,i+pos];
+        if (!pos && !desired[i]) return [line,0];
+        const walker = doc.createTreeWalker(line, 4); // SHOW_TEXT
+        for (let child = walker.nextNode(); child; child = walker.nextNode()) {
+          if (pos <= child.length) return [child,pos];
+          pos -= child.length;
+        }
+        return [line,line.childNodes.length];
+      }
+      pos -= desired[i].length+1;
+    }
+    return [container,next.length];
+  }
+  const selected = selection?.rangeCount && container.contains(selection.anchorNode) && container.contains(selection.focusNode);
+  const anchor = selected && remember(selection.anchorNode,selection.anchorOffset);
+  const focus = selected && remember(selection.focusNode,selection.focusOffset);
+  const scroller = selected && container.closest('#editor');
+  const rect = scroller && selection.getRangeAt(0).getBoundingClientRect();
+  for (const child of old) if (!keep.has(child)) child.remove();
+  let cursor = container.firstChild;
+  for (const el of next) {
+    if (el !== cursor) container.insertBefore(el,cursor);
+    else cursor = cursor.nextSibling;
+  }
+  if (selected) {
+    const [a,ai] = restore(anchor), [f,fi] = restore(focus);
+    if (a !== selection.anchorNode || ai !== selection.anchorOffset || f !== selection.focusNode || fi !== selection.focusOffset) {
+      selection.setBaseAndExtent(a,ai,f,fi);
+    }
+    if (rect?.height && selection.rangeCount) {
+      const current = selection.getRangeAt(0).getBoundingClientRect();
+      if (current.height) scroller.scrollTop += current.top - rect.top;
+    }
+  }
+}
+
 export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHistory,onImageFiles,onImageDrag,onClipboardCopy,onClipboardPaste,onClipboardError}) {
   const doc=container.ownerDocument||document;
   container.setAttribute('role','textbox');container.setAttribute('aria-multiline','true');container.tabIndex=0;
@@ -35,9 +115,43 @@ export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHi
   }
   function plainParts({images=false}={}){const text=surfaceText(container,{images}),lines=text.split('\n'),first=lines.shift()||'',title=first.slice(0,200),overflow=first.slice(200),body=(overflow?overflow+'\n':'')+lines.join('\n');return {title,body:body.replace(/^\n/,'').trimEnd()};}
   function selectedText(){const range=currentRange();return range?surfaceText(range.cloneContents(),{images:true}):'';}
+  function line(value, title=false) {
+    const element = doc.createElement('div');
+    element.className = 'entry-text-line ' + (title ? 'entry-title-segment' : 'entry-body-segment');
+    element.textContent = value;
+    if (!value) element.append(doc.createElement('br'));
+    return element;
+  }
+  // Browsers otherwise clone the title div (or put a <br> inside it).
+  // Make a real body line before the first character is entered.
+  function splitTitle(range, text) {
+    const title = container.firstElementChild;
+    if (!range || !title?.classList.contains('entry-title-segment') ||
+        !title.contains(range.startContainer) || !title.contains(range.endContainer)) return false;
+    const leading = doc.createRange(), trailing = doc.createRange();
+    leading.selectNodeContents(title);
+    leading.setEnd(range.startContainer, range.startOffset);
+    trailing.selectNodeContents(title);
+    trailing.setStart(range.endContainer, range.endOffset);
+    const values = text.split('\n');
+    const head = surfaceText(leading.cloneContents()).replace(/\n$/, '') + values.shift();
+    const tail = surfaceText(trailing.cloneContents()).replace(/\n$/, '');
+    const caret = values.at(-1).length;
+    values[values.length-1] += tail;
+    title.textContent = head;
+    if (!head) title.append(doc.createElement('br'));
+    const body = values.map(value => line(value));
+    title.after(...body);
+    const last = body.at(-1);
+    selection().collapse(last.firstChild.nodeType === 3 ? last.firstChild : last, caret);
+    onEdit();
+    return true;
+  }
   function replaceText(text){
     if(readOnly())return;const range=currentRange();if(!range){focusEnd();return replaceText(text);}
     if(fullSelection()){onReplace(text);return;}
+    text = text.replace(/\r\n?/g, '\n');
+    if (text.includes('\n') && splitTitle(range,text)) return;
     range.deleteContents();const inserted=doc.createTextNode(text);range.insertNode(inserted);range.setStartAfter(inserted);range.collapse(true);const selected=selection();selected.removeAllRanges();selected.addRange(range);onEdit();
   }
   // Cmd/Ctrl+A, arrows, Home/End and Shift selections belong to the browser.
@@ -91,19 +205,27 @@ export function createEntryTextSurface({container,readOnly,onEdit,onReplace,onHi
   container.addEventListener('beforeinput',event=>{
     if(readOnly()){event.preventDefault();return;}
     if(event.inputType==='historyUndo'||event.inputType==='historyRedo'){event.preventDefault();onHistory(event.inputType==='historyRedo');return;}
+    if (!composing && !event.isComposing && event.cancelable &&
+        ['insertParagraph','insertLineBreak'].includes(event.inputType) && splitTitle(currentRange(),'\n')) {
+      event.preventDefault();
+      return;
+    }
     if(!composing&&!event.isComposing&&fullSelection()&&event.inputType?.startsWith('delete')){event.preventDefault();onReplace('');}
     // Paste/drop are handled above as plaintext; block formatting/HTML insertion.
     if(event.inputType?.startsWith('format')||event.inputType==='insertFromYank')event.preventDefault();
   });
   return {plainParts,selectedText,fullSelection,focusEnd,caretAfterImage,
-    render(title,body,figures,{force=false,layout}={}){
-      container.contentEditable=readOnly()?'false':'true';container.setAttribute('aria-readonly',String(readOnly()));
+    get composing(){return composing;},
+    render(title,body,figures,{force=false,layout,refresh=false}={}){
+      const editable = readOnly()?'false':'true';
+      if (container.contentEditable !== editable) container.contentEditable = editable;
+      if (container.getAttribute('aria-readonly') !== String(readOnly())) container.setAttribute('aria-readonly',String(readOnly()));
       const rows=layout||[{text:body},...figures.map(figure=>({figure}))],desiredText=[title,...rows.filter(row=>!row.figure).map(row=>row.text)],existingText=[...container.children].filter(node=>!node.matches('.entry-image-figure'));
+      if(refresh) return refreshEntrySurface(container,[{text:title},...rows],line);
       if(!force&&existingText.length===desiredText.length&&existingText.every((node,index)=>surfaceText(node).replace(/\n$/,'')===desiredText[index])){
         for(const figure of container.querySelectorAll('.entry-image-figure'))figure.remove();
         let at=1;for(const row of rows){if(row.figure)container.insertBefore(row.figure,existingText[at]||null);else at++;}return;
       }
-      const line=(value,title=false)=>{const element=doc.createElement('div');element.className='entry-text-line '+(title?'entry-title-segment':'entry-body-segment');element.textContent=value;if(!value)element.append(doc.createElement('br'));return element;};
       container.replaceChildren(line(title,true),...rows.map(row=>row.figure||line(row.text)));
     },reset(){container.replaceChildren();}
   };

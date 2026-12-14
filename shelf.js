@@ -106,7 +106,7 @@ function loadOrder() {
 
 async function mount() {
   const [back,atlas,spec] = await Promise.all([
-    imageAt('shelf-empty.png'), imageAt('shelf-objects.png'),
+    imageAt('shelf-empty.webp'), imageAt('shelf-objects.webp'),
     fetch('./assets/shelf-objects.json').then(r=>r.json())
   ]);
   const {width:W,height:artHeight} = spec;
@@ -741,6 +741,6 @@ mount().then(async () => {
   document.querySelector('.room-intro')?.remove();
   console.error('Could not load the shelf scene.',error);
   const picture = new Image();
-  picture.className = 'scene-art'; picture.alt = 'The Inntake shelf'; picture.src = './assets/shelf.png';
+  picture.className = 'scene-art'; picture.alt = 'The Inntake shelf'; picture.src = './assets/shelf.webp';
   cabinet.prepend(picture);
 });

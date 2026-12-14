@@ -185,7 +185,7 @@
   & svg.collection-icon { stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
   /* Frosted sheets, popovers, and inspector panel. */
-  & :is(dialog, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
+  & :is(dialog:not(:where(#image-viewer)), .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
     background: color-mix(in srgb, var(--card) 92%, #1c1c1e);
     backdrop-filter: saturate(180%) blur(24px);
     -webkit-backdrop-filter: saturate(180%) blur(24px);

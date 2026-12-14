@@ -14,25 +14,59 @@ export function formatWhen(iso) {
   return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
 }
 
-export function describeActivity(ev) {
-  const who = ev?.actor?.display_label || ev?.actor?.principal_id || 'Unknown';
+// The direct service records a method and route. The local service already
+// supplies action names. Both describe the same operations.
+function activityAction(action) {
+  const match = /^(POST|PATCH|DELETE) \/api\/share\/(?:(?:editor|agent)\/)?(?:collections\/[^/]+\/)?(public-links|editors|agents|items|reparent)(?:\/[^/]+)?(?:\/(attachments|membership))?$/.exec(action);
+  if (!match) return action;
+  const [, method, resource, child] = match;
+  return ({
+    'POST public-links': 'create_public_link', 'DELETE public-links': 'revoke_public_link',
+    'POST editors': 'invite_editor', 'DELETE editors': 'remove_editor',
+    'POST agents': 'register_agent', 'DELETE agents': 'revoke_agent',
+    'POST items': 'create_item', 'PATCH items': 'update_item',
+    'POST attachments': 'add_attachment', 'DELETE membership': 'remove_item_from_collection',
+    'POST reparent': 'reparent_collection',
+  })[method + ' ' + (child || resource)];
+}
+
+function activityActor(actor, access, ownerId) {
+  const label = actor?.display_label || actor?.principal_id || '';
+  const account = /^github:(\d+)$/.exec(label)?.[1];
+  if (account) {
+    if (account === String(ownerId)) return 'You';
+    const editor = [...(access.direct?.editors || []), ...(access.inherited?.editors || [])]
+      .find(row => String(row.github_user_id) === account);
+    return editor?.display_label ? '@' + editor.display_label.replace(/^@/, '') : 'GitHub user #' + account;
+  }
+  if (label.startsWith('agent:')) {
+    const agent = [...(access.direct?.agents || []), ...(access.inherited?.agents || [])]
+      .find(row => row.agent_id === label.slice(6));
+    return agent?.label ? 'Agent ' + agent.label : 'An agent';
+  }
+  return label || 'A collaborator';
+}
+
+export function describeActivity(ev, access = {}, ownerId = null) {
+  const who = activityActor(ev?.actor, access, ownerId);
   const actionMap = {
-    create_public_link: 'created a read link',
-    revoke_public_link: 'revoked a read link',
-    invite_editor: 'invited editor',
-    remove_editor: 'removed editor',
-    create_item: 'added item',
-    update_item: 'edited item',
-    add_attachment: 'added attachment',
-    remove_item_from_collection: 'removed item from collection',
-    reparent_collection: 'moved collection',
-    rename_collection: 'renamed collection',
-    register_agent: 'registered agent',
-    revoke_agent: 'revoked agent',
+    create_public_link: 'created a read-only link',
+    revoke_public_link: 'revoked a read-only link',
+    invite_editor: 'invited an editor',
+    remove_editor: 'removed an editor',
+    create_item: 'added an item',
+    update_item: 'edited an item',
+    add_attachment: 'added an attachment',
+    remove_item_from_collection: 'removed an item from the collection',
+    reparent_collection: 'moved the collection',
+    rename_collection: 'renamed the collection',
+    register_agent: 'added an agent',
+    revoke_agent: 'removed an agent',
   };
-  const what = actionMap[ev?.action] || ev?.action || 'updated';
+  const action = activityAction(ev?.action);
+  const what = Object.hasOwn(actionMap, action) ? actionMap[action] : 'updated the collection';
   const detail = ev?.details?.title || ev?.details?.login || ev?.details?.label || '';
-  return {who, what: detail ? `${what} (${detail})` : what, when: formatWhen(ev?.timestamp)};
+  return {who, what: detail ? what + ' (' + detail + ')' : what, when: formatWhen(ev?.timestamp || ev?.created_at)};
 }
 
 export function defaultShareBaseUrl() {
@@ -52,33 +86,33 @@ export async function openShareModal({
 } = {}) {
   const dialog = document.querySelector('#share-dialog');
   const titleEl = document.querySelector('#share-dialog-title');
-  const bodyEl = document.querySelector('#share-dialog-body');
-  const statusEl = document.querySelector('#share-dialog-status');
-  if (!dialog || !bodyEl) return;
+  const container = document.querySelector('#share-dialog-body');
+  if (!dialog || !container) return;
 
-  titleEl.textContent = `Share · ${collectionName}`;
-  statusEl.textContent = isBrowserLocal ? 'Syncing bound workspace…' : 'Checking sharing access…';
-  bodyEl.replaceChildren();
+  // An older request finishing after a different collection was opened must
+  // only update the detached view it belongs to.
+  const bodyEl = el('div', 'share-access'), statusEl = el('span');
+  container.replaceChildren(bodyEl);
+  document.querySelector('#share-dialog-status').replaceChildren(statusEl);
+  dialog.dispatchEvent(new CustomEvent('inntake-share-collection', {detail: collectionName}));
+  titleEl.textContent = `Editors & activity · ${collectionName}`;
+  statusEl.textContent = isBrowserLocal ? 'Syncing your library…' : 'Checking sharing access…';
   if (!dialog.open) dialog.showModal();
 
   let activeCollectionId = collectionId;
+  let ownerId, linksExpanded = false;
   let lastCreatedLinkUrl = '';
   let copyInvitationButton;
 
   function renderAccessView(access) {
     bodyEl.replaceChildren();
-    activeCollectionId = access.collection_id;
+    if (access.collection_id !== activeCollectionId) throw Error('This collection changed. Reopen sharing to continue.');
     copyInvitationButton = null;
     statusEl.textContent = '';
 
-    const restricted = el('p', 'hint',
-      access.restricted_by_default && !(access.effective?.length)
-        ? 'Restricted by default · only you can see this collection until you share a link or invite an editor.'
-        : `Restricted access · ${access.effective?.length || 0} active grant${access.effective?.length === 1 ? '' : 's'}`
-    );
-    bodyEl.append(restricted);
-
-    const linksHeading = el('h3', '', 'Read-only links');
+    const links = el('details', 'share-live-links');
+    const linksHeading = el('summary', '', 'Live read-only links');
+    links.append(linksHeading, el('p', 'hint', 'Anyone with a live link can read this collection and its subcollections as they change. Manage published copies separately in Share.'));
     const linkRow = el('div', 'share-row');
     const labelInput = el('input');
     labelInput.type = 'text';
@@ -88,7 +122,7 @@ export async function openShareModal({
     const createLinkBtn = el('button', '', 'Create read link');
     createLinkBtn.type = 'button';
     linkRow.append(labelInput, createLinkBtn);
-    bodyEl.append(linksHeading, linkRow);
+    links.append(linkRow);
 
     const createdBox = el('div', 'share-created-link');
     createdBox.hidden = !lastCreatedLinkUrl;
@@ -112,7 +146,7 @@ export async function openShareModal({
       });
       createdBox.append(hint, urlInput, copyBtn);
     }
-    bodyEl.append(createdBox);
+    links.append(createdBox);
 
     const linkList = el('ul', 'share-list');
     for (const link of access.direct?.public_links || []) {
@@ -144,7 +178,9 @@ export async function openShareModal({
     if (!linkList.childElementCount) {
       linkList.append(el('li', 'hint', 'No active read-only links.'));
     }
-    bodyEl.append(linkList);
+    links.append(linkList);
+    links.open = Boolean(lastCreatedLinkUrl) || linksExpanded;
+    links.addEventListener('toggle', () => { if (links.isConnected) linksExpanded = links.open; });
 
     createLinkBtn.addEventListener('click', async () => {
       createLinkBtn.disabled = true;
@@ -155,7 +191,7 @@ export async function openShareModal({
           operation_id: crypto.randomUUID(),
         });
         if (res?.token) {
-          lastCreatedLinkUrl = buildShareFragmentUrl(shareBaseUrl, activeCollectionId, res.token);
+          lastCreatedLinkUrl = buildShareFragmentUrl(shareBaseUrl, activeCollectionId, res.token, access.source_library_id);
         }
         await refreshAccess();
         statusEl.textContent = 'Read-only link created.';
@@ -174,7 +210,7 @@ export async function openShareModal({
     const inviteForm = el('form', 'share-row');
     const loginInput = el('input');
     loginInput.type = 'text';
-    loginInput.placeholder = 'GitHub username (e.g. octocat)';
+    loginInput.placeholder = 'GitHub username';
     loginInput.autocapitalize = 'none';
     loginInput.spellcheck = false;
     loginInput.autocomplete = 'off';
@@ -183,7 +219,7 @@ export async function openShareModal({
     const inviteBtn = el('button', '', 'Invite editor');
     inviteBtn.type = 'submit';
     inviteForm.append(loginInput, inviteBtn);
-    bodyEl.append(editorsHeading, inviteForm);
+    bodyEl.append(editorsHeading, el('p', 'hint', 'Editors can add, edit and remove items here and in subcollections. Only invited GitHub accounts can use the link.'), inviteForm);
 
     const editorList = el('ul', 'share-list');
     for (const ed of access.direct?.editors || []) {
@@ -217,10 +253,7 @@ export async function openShareModal({
     }
     bodyEl.append(editorList);
     if (hasEditors) {
-      const inviteUrl = buildInvitationUrl(
-        shareClient.origin ? new URL('/shared.html', shareClient.origin) : shareBaseUrl,
-        activeCollectionId,
-      );
+      const inviteUrl = buildInvitationUrl(shareBaseUrl, activeCollectionId, access.source_library_id);
       copyInvitationButton = el('button', 'secondary-action', 'Copy invitation link');
       copyInvitationButton.type = 'button';
       const copyRow = el('div', 'share-row');
@@ -281,6 +314,7 @@ export async function openShareModal({
       }
     });
 
+    bodyEl.append(links);
     const agents = [...(access.direct?.agents || []), ...(access.inherited?.agents || [])];
     if (agents.length) {
       bodyEl.append(el('h3', '', 'Authorized agents'));
@@ -299,8 +333,12 @@ export async function openShareModal({
       activityList.append(el('li', 'hint', 'No sharing activity recorded yet.'));
     } else {
       for (const ev of events) {
-        const {who, what, when} = describeActivity(ev);
-        activityList.append(el('li', 'share-list-item', `${who} · ${what} · ${when}`));
+        const {who, what, when} = describeActivity(ev, access, ownerId);
+        const row = el('li', 'share-list-item'), description = el('span');
+        description.append(el('strong', '', who), ' ' + what);
+        row.append(description);
+        if (when) row.append(el('time', 'hint', when));
+        activityList.append(row);
       }
     }
     bodyEl.append(activityList);
@@ -343,6 +381,7 @@ export async function openShareModal({
       return;
     }
     activeCollectionId = prep.collection.collection_id;
+    ownerId = prep.status?.binding?.ownerId ?? prep.status?.githubUser?.id;
     await refreshAccess();
   } catch (err) {
     statusEl.textContent = err.message || 'Could not inspect sharing access.';

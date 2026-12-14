@@ -152,7 +152,7 @@
     stroke-width: 1.85;
   }
 
-  & :is(dialog, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #drag-feedback) {
+  & :is(dialog:not(:where(#image-viewer)), .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #drag-feedback) {
     background: color-mix(in srgb, var(--card) 94%, var(--background));
     border: 1px solid var(--sanctuary-border);
     border-radius: 11px;

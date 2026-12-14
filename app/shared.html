@@ -42,12 +42,12 @@
         <p id="count-line"><span id="count" role="status">Loading…</span></p>
         <div id="shared-auth-bar"></div>
       </div>
-      <div class="capture-desk">
+      <div class="capture-desk" hidden>
         <div class="header-actions"><input id="search" type="search" placeholder="Search shared items…" aria-label="Search shared items" autocomplete="off"></div>
         <div class="capture-actions"><div class="capture-buttons" role="group" aria-label="Add shared item"><button id="capture-paste" type="button" hidden disabled>Paste &amp; save</button><button id="capture-open" type="button" disabled><svg class="work-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" shape-rendering="crispEdges" aria-hidden="true"><path d="M3 10h14 M10 3v14"/></svg>Add</button></div></div>
       </div>
     </header>
-    <div class="toolbar">
+    <div class="toolbar" hidden>
       <div class="browse-controls"><nav id="categories" class="filters" aria-label="Filter by category"></nav></div>
     </div>
     <section id="shared-access-prompt" aria-live="polite" hidden></section>
@@ -55,6 +55,7 @@
     <div id="cards" aria-label="Shared references"></div>
     <div id="table-wrap" hidden><table><thead><tr><th>Name</th><th>Link</th><th>Notes</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div id="empty" hidden></div>
+    <button id="shared-more" class="secondary-action" type="button" hidden>Load more items</button>
   </main>
   </div>
   <aside id="editor" aria-labelledby="editor-title" hidden>

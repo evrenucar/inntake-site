@@ -1,3 +1,33 @@
+import {downloadCopy, setupCollectionExports} from './collection-export-ui.js';
+import {collectionSearchRows, matchingCollections} from './collection-search.js';
+import {setupAddressSettings} from './address-settings.js';
+
+// Keep account details, notes and collection names out of the search index.
+const destinations = [
+  ['Library style', '#library-style', 'appearance colors theme motion'],
+  ['Save from the address bar', '#address-capture-settings', 'library shortcut capture links url ask save immediately device override default collection'],
+  ['Video title language', '#video-title-language', 'library youtube translation'],
+  ['Playlist auto-refresh', '#playlist-refresh-schedule', 'library youtube schedule'],
+  ['Refresh library', '#refresh', 'library data reload'],
+  ['Full ZIP backup', '#backup-download', 'library download export'],
+  ['Readable Markdown copy', '#markdown-library', 'backup export all obsidian vault download'],
+  ['Export collections', '#collection-export', 'backup subcollection pdf print html png image markdown obsidian zip'],
+  ['Import backup', '#backup-import', 'restore zip json'],
+  ['Local folder', '#folder-sync-panel', 'sync icloud permission reconnect automatic'],
+  ['Google Drive', '#gdrive-sync-panel', 'sync account connect sign in'],
+  ['GitHub', '#github-sync-panel', 'sync repository account connect sign in'],
+  ['Shared collections', '#settings-sharing-panel', 'sharing links access manage revoke'],
+  ['Report an issue', '#settings-report', 'about support feedback bug version'],
+];
+const searchRows = collectionSearchRows(destinations.map(([label]) => label), label => {
+  const [, , keywords] = destinations.find(([name]) => name === label);
+  return [keywords, label];
+}).map((row, i) => ({...row, selector: destinations[i][1]}));
+
+export function settingsMatches(text) {
+  return text.trim() ? matchingCollections(searchRows, text) : [];
+}
+
 export function enableBackdropDismiss(dialog, canClose = () => true) {
   if (!dialog || 'closedBy' in dialog) return;
   // Older browsers retarget backdrop clicks to the dialog element itself.
@@ -29,12 +59,17 @@ export function preferredVideoTitleLanguage(storage = globalThis.localStorage) {
 export function activateSettingsSection(section, settingsDialog = globalThis.document?.querySelector('#settings-dialog')) {
   const panes = [...(settingsDialog?.querySelectorAll('.settings-pane[data-settings-pane]') || [])];
   if (!panes.length) return false;
-  const active = panes.find(pane => pane.dataset.settingsPane === section) || panes[0];
+  const active = panes.find(pane => pane.dataset.settingsPane === section) ||
+    panes.find(pane => pane.dataset.settingsPane === 'appearance') || panes[0];
   for (const pane of panes) pane.hidden = pane !== active;
   for (const button of settingsDialog.querySelectorAll('#settings-nav button[data-settings-section]')) {
     if (button.dataset.settingsSection === active.dataset.settingsPane) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
+  const content = settingsDialog.querySelector?.('.settings-panes');
+  if (content) content.scrollTop = 0;
+  const search = settingsDialog.querySelector?.('#settings-search');
+  if (search && section !== 'search') search.value = '';
   return true;
 }
 
@@ -63,7 +98,9 @@ export function createSettingsController({
   setCsrfToken,
   getCanonicalConnectController = () => null,
   collectionNames = () => [],
+  sortedCollections = collectionNames,
   collectionPath = name => (name ? [name] : []),
+  drafts, itemData, itemCollections,
   collectionIconNode = () => null,
   actionStatus = () => {},
   successStatus = () => {},
@@ -82,6 +119,14 @@ export function createSettingsController({
     target.addEventListener(type, fn, opts);
     cleanups.push(() => target.removeEventListener?.(type, fn, opts));
   };
+  const refreshExports = browserLocalViewer ? setupCollectionExports({
+    query, doc, win, listen, state, sortedCollections, collectionPath, itemData, itemCollections,
+    drafts, libraryFetch, isReadOnly,
+  }) : null;
+
+  const refreshAddressSettings = browserLocalViewer && !isReadOnly() && !new URLSearchParams(loc?.search).has('library')
+    ? setupAddressSettings({query, storage, state, listen, win, libraryFetch, loadCatalog, sortedCollections, collectionPath, element})
+    : null;
 
   if (videoTitleLanguageSelect) {
     videoTitleLanguageSelect.value = preferredVideoTitleLanguage(storage);
@@ -110,38 +155,99 @@ export function createSettingsController({
   });
   listen(query('#settings-close'), 'click', () => settingsDialog?.close());
 
+  function showSection(section) {
+    activateSettingsSection(section, settingsDialog);
+    if (section === 'library') refreshAddressSettings?.();
+    if (section === 'backup') refreshExports?.();
+    if (section === 'sharing') void renderSettingsSharingPanel();
+  }
+
   listen(query('#settings-nav'), 'click', event => {
     const button = event.target?.closest?.('button[data-settings-target]');
     if (!button) return;
-    if (button.dataset.settingsSection) activateSettingsSection(button.dataset.settingsSection, settingsDialog);
-    if (button.dataset.settingsSection === 'sharing') void renderSettingsSharingPanel();
-    if (button.dataset.settingsSection !== 'sync') jumpToSettingsSection(button.dataset.settingsTarget, settingsDialog);
-    if (button.dataset.settingsSection === 'sync') {
-      const panesEl = settingsDialog?.querySelector?.('.settings-panes');
-      if (panesEl) panesEl.scrollTop = 0;
-    }
+    if (button.dataset.settingsSection) showSection(button.dataset.settingsSection);
+    else jumpToSettingsSection(button.dataset.settingsTarget, settingsDialog);
   });
 
   listen(settingsDialog, 'inntake-settings-section', event => {
-    if (typeof event.detail === 'string') {
-      activateSettingsSection(event.detail, settingsDialog);
-      if (event.detail === 'sharing') void renderSettingsSharingPanel();
-    }
+    if (typeof event.detail === 'string') showSection(event.detail);
   });
+
+  const search = query('#settings-search'), matches = query('#settings-matches');
+  if (search && matches && !isReadOnly()) {
+    search.hidden = false;
+    let previous = 'appearance';
+    const reset = () => {
+      activateSettingsSection(previous, settingsDialog);
+      matches.replaceChildren();
+    };
+    listen(search, 'input', () => {
+      const active = settingsDialog.querySelector('.settings-pane:not([hidden])')?.dataset.settingsPane;
+      if (active && active !== 'search') previous = active;
+      if (!search.value.trim()) { reset(); return; }
+      const results = [];
+      for (const {name, selector} of settingsMatches(search.value)) {
+        const target = query(selector);
+        const pane = target?.closest('.settings-pane')?.dataset.settingsPane;
+        if (!pane) continue;
+        if (selector === '#collection-export') {
+          if (!refreshExports || !collectionNames().length) continue;
+        } else if (target.hidden) continue;
+        const nav = query('#settings-nav [data-settings-section="' + pane + '"]');
+        if (!nav || nav.hidden) continue;
+        const button = element('button', 'settings-match', name);
+        button.type = 'button';
+        button.append(element('small', '', nav.textContent.trim()));
+        button.addEventListener('click', () => {
+          showSection(pane);
+          if (!jumpToSettingsSection(selector, settingsDialog)) return;
+          const focus = target.matches('button, input, select, a') ? target :
+            target.querySelector('summary, button:not([disabled]), input:not([hidden]), select, a');
+          (focus || query('#settings-title'))?.focus({preventScroll:true});
+        });
+        results.push(button);
+      }
+      matches.replaceChildren(...results);
+      query('#settings-search-status').textContent = results.length
+        ? results.length + (results.length === 1 ? ' setting' : ' settings') : 'No settings found. Try a different word.';
+      activateSettingsSection('search', settingsDialog);
+    });
+    listen(settingsDialog, 'keydown', event => {
+      if (!search.value || event.isComposing) return;
+      const buttons = [...matches.children];
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        reset();
+        search.focus();
+      } else if (event.target === search && event.key === 'Enter') {
+        event.preventDefault();
+        buttons[0]?.click();
+      } else if ((event.target === search || buttons.includes(event.target)) &&
+          ['ArrowDown','ArrowUp'].includes(event.key)) {
+        event.preventDefault();
+        const index = buttons.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1);
+        (buttons[index] || search).focus();
+      }
+    });
+  }
 
   function openSettingsAt(section = 'appearance') {
     if (isReadOnly() || !settingsDialog) return;
     if (videoTitleLanguageSelect) videoTitleLanguageSelect.value = preferredVideoTitleLanguage(storage);
     syncSettingsNavVisibility();
-    activateSettingsSection(section, settingsDialog);
-    if (section === 'sync') settingsDialog.querySelector('.settings-panes')?.scrollTo?.(0, 0);
-    if (section === 'sharing') void renderSettingsSharingPanel();
+    showSection(section);
     if (!settingsDialog.open) settingsDialog.showModal();
   }
 
   listen(query('#sync-indicator'), 'click', () => {
     if (isReadOnly()) return;
     openSettingsAt('sync');
+    if (query('#sync-indicator')?.dataset?.state === 'permission') {
+      const panel = query('#folder-sync-panel');
+      if (panel) panel.open = true;
+      query('#folder-sync-reconnect')?.focus?.();
+    }
   });
 
   function sharedCollectionUrl(name, repo) {
@@ -189,7 +295,7 @@ export function createSettingsController({
         if (typeof win?.__inntakeOpenPublication === 'function' && collectionNames().includes(pub.name)) {
           const manage = element('button', 'secondary-action', 'Manage');
           manage.type = 'button';
-          manage.addEventListener('click', () => { settingsDialog?.close(); void win.__inntakeOpenPublication(pub.name, pub.provider); });
+          manage.addEventListener('click', () => { settingsDialog?.close(); void openShareDialog(pub.name, pub.provider); });
           actions.append(manage);
         }
         if (typeof win?.__inntakeStopPublication === 'function') {
@@ -236,8 +342,7 @@ export function createSettingsController({
         manage.addEventListener('click', async () => {
           settingsDialog?.close();
           try {
-            const mod = await loadShareModule();
-            await mod.openShareModal({collectionName: name, collectionId: state.collectionIds[name] || null});
+            await openCollectionAccess(name);
           } catch (err) { actionStatus(err.message || 'Could not open collaborator controls.'); }
         });
         actions.append(manage);
@@ -325,14 +430,7 @@ export function createSettingsController({
           const error = await response.json().catch(() => null);
           throw new Error(error?.error || 'Could not export this library.');
         }
-        const url = URL.createObjectURL(await response.blob());
-        const link = element('a');
-        link.href = url;
-        link.download = 'inntake-library-' + new Date().toISOString().slice(0, 10) + '.zip';
-        doc.body.append(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        downloadCopy(doc, await response.blob(), 'library', 'zip');
         if (backupStatus) backupStatus.textContent = 'ZIP download started.';
       } catch (error) { if (backupStatus) backupStatus.textContent = error.message; }
       finally { exportingBackup = false; }
@@ -407,9 +505,17 @@ export function createSettingsController({
 
   listen(query('#share-dialog-close'), 'click', () => query('#share-dialog')?.close());
 
-  async function openShareDialog(collectionName) {
+  async function openShareDialog(collectionName, provider) {
     if (isReadOnly()) return;
-    if (browserLocalViewer && win?.__inntakeOpenPublication) return win.__inntakeOpenPublication(collectionName);
+    if (browserLocalViewer && win?.__inntakeOpenPublication) {
+      const editors = state.browserSharingAvailable ? id => openCollectionAccess(collectionName, id) : null;
+      return win.__inntakeOpenPublication(collectionName, provider, editors);
+    }
+    return openCollectionAccess(collectionName);
+  }
+
+  async function openCollectionAccess(collectionName, collectionId = state.collectionIds[collectionName] || null) {
+    if (isReadOnly()) return;
     if (!state.browserSharingAvailable) { actionStatus('Collection sharing is not available on this connection.'); return; }
     const mod = await loadShareModule();
     const client = mod.createShareClient({
@@ -418,7 +524,7 @@ export function createSettingsController({
     });
     await mod.openShareModal({
       collectionName,
-      collectionId: state.collectionIds[collectionName] || null,
+      collectionId,
       shareClient: client,
       isBrowserLocal: browserLocalViewer,
       syncBoundWorkspace: browserLocalViewer
@@ -484,7 +590,7 @@ export function createSettingsController({
           }
         } catch {}
         if (settingsDialog?.open) settingsDialog.close();
-        await openShareDialog(pending.collectionName);
+        await openCollectionAccess(pending.collectionName, pending.collectionId || undefined);
       }
     } catch {}
     finally { resumingShare = false; }

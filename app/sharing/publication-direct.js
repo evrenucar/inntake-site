@@ -1,3 +1,4 @@
+import {base64Bytes} from '../storage/base64.js';
 // A publication credential is separate from the private archive credential.
 // Only opaque encrypted bundles and the fixed repository marker are accepted.
 const repoPattern = /^[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}$/i;
@@ -21,8 +22,7 @@ async function encoded(bytes) {
   return chunks.join('');
 }
 function decoded(content) {
-  const binary = atob(content.replace(/\s/g, ''));
-  return Uint8Array.from(binary, byte => byte.charCodeAt(0));
+  return base64Bytes(content.replace(/\s/g, ''));
 }
 export function validPublicationBranch(branch) {
   return typeof branch === 'string' && /^[a-z\d][a-z\d._/-]{0,127}$/i.test(branch) && !branch.includes('..') && !branch.endsWith('.') && branch.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));

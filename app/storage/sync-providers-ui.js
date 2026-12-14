@@ -311,6 +311,7 @@ function mountFolderSync({panel, doc, win, store}) {
   const conflictsEl = panel.querySelector('[data-role="folder-conflicts"]');
   const unsupportedEl = panel.querySelector('[data-role="folder-unsupported"]');
   const folderHelp = panel.querySelector('[data-role="folder-help"]');
+  const permissionHint = panel.querySelector('#folder-access-hint');
   const description = panel.querySelector('[data-role="folder-description"]');
 
   const nativeBridge = win.__INNTAKE_NATIVE_FS__ || null;
@@ -325,6 +326,7 @@ function mountFolderSync({panel, doc, win, store}) {
     const connected = Boolean(handle || nativeConfig);
     if (unsupportedEl) unsupportedEl.hidden = hasPicker || Boolean(nativeBridge);
     if (folderHelp) folderHelp.hidden = connected || !(hasPicker || nativeBridge);
+    if (permissionHint) permissionHint.hidden = !needsPermission && (!hasPicker || connected);
     if (description && !hasPicker && !nativeBridge) description.textContent = 'Requires desktop Chrome or Edge';
     if (chooseBtn) {
       chooseBtn.hidden = !hasPicker;
@@ -385,14 +387,23 @@ function mountFolderSync({panel, doc, win, store}) {
   }
 
   async function ensurePermission(interactive = false) {
-    if (!handle || typeof handle.queryPermission !== 'function') return true;
-    let perm;
-    try { perm = await handle.queryPermission({mode: 'readwrite'}); }
-    catch { needsPermission = true; return false; }
-    if (perm === 'granted') { needsPermission = false; return true; }
-    if (!interactive) { needsPermission = true; return false; }
-    const granted = await handle.requestPermission({mode: 'readwrite'});
-    needsPermission = granted !== 'granted';
+    const target = handle;
+    if (!target || typeof target.queryPermission !== 'function') return true;
+    const options = {mode: 'readwrite'};
+    let permission;
+    try {
+      // Reconnect runs in the click's user activation. Background checks must
+      // never raise a permission prompt or switch to a different directory.
+      if (interactive && needsPermission) permission = await target.requestPermission(options);
+      else {
+        permission = await target.queryPermission(options);
+        if (interactive && permission !== 'granted' && target === handle) {
+          permission = await target.requestPermission(options);
+        }
+      }
+    } catch { permission = 'denied'; }
+    if (handle !== target) return false;
+    needsPermission = permission !== 'granted';
     return !needsPermission;
   }
 
@@ -419,7 +430,9 @@ function mountFolderSync({panel, doc, win, store}) {
     render();
     try {
       if (handle && !(await ensurePermission(manual))) {
-        return pauseForReview('Choose Reconnect folder to allow read and write access.', 'permission');
+        return pauseForReview(manual
+          ? 'Access was not granted. Reconnect folder or check file editing in your browser’s site settings.'
+          : 'Folder remembered. Choose Reconnect folder to resume sync.', 'permission');
       }
       if (!adapter) buildAdapter();
       if (!adapter) return;
@@ -514,13 +527,7 @@ function mountFolderSync({panel, doc, win, store}) {
     }
   });
 
-  reconnectBtn?.addEventListener('click', async () => {
-    try {
-      if (await ensurePermission(true)) await perform(true);
-      else report('Access was not granted. Choose a folder again to reconnect.');
-    } catch (error) { report(error?.message || 'Could not reconnect the folder.'); }
-    render();
-  });
+  reconnectBtn?.addEventListener('click', () => { void perform(true).catch(() => {}); });
 
   syncBtn?.addEventListener('click', () => { void perform(true).catch(() => {}); });
   restoreBtn?.addEventListener('click', () => {
@@ -567,10 +574,9 @@ function mountFolderSync({panel, doc, win, store}) {
       handle = savedHandle;
       await ensurePermission(false);
     }
-    if (savedSync?.timestamp) {
-      lastTimestamp = savedSync.timestamp;
-      report(needsPermission ? 'Folder remembered · click Reconnect folder to resume.' : 'Last synced ' + showTime(savedSync.timestamp));
-    }
+    if (savedSync?.timestamp) lastTimestamp = savedSync.timestamp;
+    if (needsPermission) report('Folder remembered. Choose Reconnect folder to resume sync.');
+    else if (lastTimestamp) report('Last synced ' + showTime(lastTimestamp));
     buildAdapter();
     render();
     if (handle || nativeConfig) {
@@ -579,7 +585,26 @@ function mountFolderSync({panel, doc, win, store}) {
     }
   }
 
-  doc.addEventListener('visibilitychange', () => { if (!doc.hidden) scheduler.schedule(1000); });
+  async function checkOnReturn() {
+    if (doc.hidden || busy) return;
+    if (!needsPermission) { scheduler.schedule(1000); return; }
+    // Permission may have been restored in another tab or in site settings.
+    // Only resume a permission pause. Never resolve a file review on focus.
+    if (!handle || review || conflictsEl?.childElementCount) return;
+    const target = handle;
+    let permission;
+    try { permission = await target.queryPermission({mode:'readwrite'}); } catch { return; }
+    if (permission !== 'granted' || handle !== target || !needsPermission || busy) return;
+    needsPermission = false;
+    paused = false;
+    buildAdapter();
+    render();
+    report(autoBox?.checked ? 'Folder access restored. Checking for changes…' : 'Folder access restored. Choose Sync now when ready.');
+    signal(autoBox?.checked ? 'checking' : 'paused');
+    if (autoBox?.checked) scheduler.resume();
+  }
+  doc.addEventListener('visibilitychange', checkOnReturn);
+  win.addEventListener('focus', checkOnReturn);
   win.addEventListener('online', () => scheduler.schedule(1000));
   void restore();
   return {restore, syncNow: () => perform(true), getState: () => ({connected: Boolean(handle || nativeConfig), needsPermission, paused, lastTimestamp})};

@@ -7,6 +7,7 @@
   <meta name="description" content="A local-first personal library for links, notes, images, PDFs, and playlists.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'">
   <title>Inntake</title>
+  <script type="module" src="./app/viewer/address-redirect.js"></script>
   <link rel="stylesheet" href="./app/styles/navigation.css">
   <script src="./app/viewer/navigation.js"></script>
   <script src="./app/release.js" defer></script>
@@ -26,9 +27,10 @@
   <script src="./drawer-finds.js?v=1" defer></script>
   <script src="./drawer-art.js?v=opening1" defer></script>
   <script src="./inspector.js?v=room-return" defer></script>
-  <script src="./shelf.js?v=live-shelves" defer></script>
+  <script src="./shelf.js?v=lossless-shelves" defer></script>
 </head>
 <body>
+  <p id="opening-library" role="status" hidden>Opening your library…</p>
   <main class="room">
     <canvas class="wall" aria-hidden="true"></canvas>
     <p class="wordmark">Inntake</p>
@@ -43,7 +45,7 @@
     </div>
     <div class="cabinet-space">
       <div class="cabinet">
-        <noscript><img class="scene-art" src="./assets/shelf.png" alt="A wooden cabinet with two shelves of books, bottles and plants" width="1536" height="1024"></noscript>
+        <noscript><img class="scene-art" src="./assets/shelf.webp" alt="A wooden cabinet with two shelves of books, bottles and plants" width="1536" height="1024"></noscript>
         <canvas class="shelf-scene" aria-hidden="true" hidden></canvas>
         <p id="shelf-help" class="visually-hidden">Hover or focus an object to see its name. Click or tap it to look inside. Drag it onto another object to trade places. Drop it on bare wood to place it on that shelf. A drawer stores it until you open the drawer and return it. With a keyboard, use Alt and an arrow key to move an object, or H to put it in the Unfiled drawer.</p>
         <p class="shelf-tip" hidden>Shift items in your collection around.</p>

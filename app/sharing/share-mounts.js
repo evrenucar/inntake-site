@@ -45,6 +45,9 @@ export function defaultSessionStorage() {
   try { return globalThis.sessionStorage ?? null; } catch { return null; }
 }
 
+// The binding digest selects the right library when a visitor has multiple
+// grants. It carries no permission of its own.
+export const SHARED_WORKSPACE_ID = /^[A-Za-z0-9_-]{43}$/;
 export function parseShareFragment(hashString = globalThis.location?.hash || '') {
   const raw = String(hashString || '').replace(/^#/, '');
   const params = new URLSearchParams(raw);
@@ -58,10 +61,12 @@ export function parseShareFragment(hashString = globalThis.location?.hash || '')
   if (endpointRaw) {
     try { endpoint = sanitizeSourceEndpoint(endpointRaw); } catch {}
   }
-  return {collectionId, token, endpoint, invitation};
+  const readOnly = !invitation && Boolean(token || params.get('view') === 'read');
+  const workspace = (invitation || readOnly) && params.get('workspace');
+  return {collectionId, token, endpoint, invitation, readOnly, ...(SHARED_WORKSPACE_ID.test(workspace) ? {workspace} : {})};
 }
 
-export function buildShareFragmentUrl(baseHref, collectionId, token) {
+export function buildShareFragmentUrl(baseHref, collectionId, token, workspace = '') {
   if (!UUID_RE.test(String(collectionId || ''))) throw new Error('Valid collection ID is required.');
   if (typeof token !== 'string' || !token.trim() || /\s/.test(token)) throw new Error('Valid share token is required.');
   const url = new URL(baseHref);
@@ -69,6 +74,7 @@ export function buildShareFragmentUrl(baseHref, collectionId, token) {
   const frag = new URLSearchParams();
   frag.set('collection', collectionId);
   frag.set('token', token.trim());
+  if (SHARED_WORKSPACE_ID.test(workspace)) frag.set('workspace', workspace);
   url.hash = frag.toString();
   return url.href;
 }
@@ -87,19 +93,22 @@ export function buildMountOpenUrl(baseHref, collectionId, sourceEndpoint = '') {
   return url.href;
 }
 
-export function buildInvitationUrl(baseHref, collectionId) {
+export function buildInvitationUrl(baseHref, collectionId, workspace = '') {
   const url = new URL(buildMountOpenUrl(baseHref, collectionId));
   url.hash += '&invite=editor';
+  if (SHARED_WORKSPACE_ID.test(workspace)) url.hash += '&workspace=' + workspace;
   return url.href;
 }
 
 export function stripSecretFromLocation(loc = globalThis.location, hist = globalThis.history) {
   if (!loc || !hist?.replaceState) return;
-  const {collectionId, endpoint, invitation} = parseShareFragment(loc.hash);
+  const {collectionId, endpoint, invitation, readOnly, workspace} = parseShareFragment(loc.hash);
   const frag = new URLSearchParams();
   if (collectionId) frag.set('collection', collectionId);
   if (endpoint) frag.set('endpoint', endpoint);
   if (invitation) frag.set('invite', 'editor');
+  if (readOnly) frag.set('view', 'read');
+  if (workspace) frag.set('workspace', workspace);
   const nextHash = frag.toString() ? '#' + frag.toString() : '';
   if (loc.hash !== nextHash) {
     hist.replaceState(null, '', loc.pathname + loc.search + nextHash);

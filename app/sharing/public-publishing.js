@@ -64,6 +64,7 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
   function oneAction(action, rootId, work) {
     const key = action + ':' + rootId;
     if (inFlight.has(key)) return inFlight.get(key);
+    progress('queued', 'Waiting for access to this workspace…', rootId);
     const result = serial(work).finally(() => inFlight.delete(key));
     inFlight.set(key, result);
     return result;
@@ -77,8 +78,8 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
       return config;
     });
   }
-  async function connection(config) {
-    const status = await broker.getPublicationStatus();
+  async function connection(config, lookup = broker.getPublicationStatus()) {
+    const status = await lookup;
     const binding = status?.binding;
     if (!validPublicationBinding(binding)) throw Error('Set up a public publishing repository first.');
     if (config.binding && (binding.bindingId !== config.binding.bindingId || binding.repoId !== config.binding.repoId || binding.ownerId !== config.binding.ownerId)) throw Error('The publishing repository differs from your private sharing settings. Connect the original repository.');
@@ -108,23 +109,37 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
   async function publishPrepared(rootId, {rotate = false, automatic = false} = {}, options=projectionOptions) {
     if (!uuid.test(rootId)) throw Error('Choose a saved collection to share.');
     progress('private-sync','Checking your private library…',rootId);
-    if (!automatic) await syncPrivate();
+    // Both checks require the initiating workspace lease. The status request
+    // only reads the binding. Compare it to the merged private settings below.
+    let access;
+    if (!automatic) {
+      access = Promise.resolve().then(() => broker.getPublicationStatus());
+      access.catch(() => {}); // private sync can fail before the lookup settles
+      await syncPrivate();
+      await checkWorkspaceLease();
+    }
     let library = await readLibrary(), config = controls(library), row = config.shares[rootId];
     if (!rootName(library, rootId)) return row && row.state !== 'stopped' ? stopWork(rootId, true) : undefined;
     if (automatic && row?.state === 'stopped') return;
     if (automatic && row?.state === 'stopping') return stopWork(rootId, true);
     if (automatic && !row) return;
-    progress('access','Checking publishing access…',rootId);
-    const binding = await connection(config);
-    progress('preparing','Preparing this collection…',rootId);
     // On unchanged automatic checks, do not inspect/download optional thumbnails.
     // Real attachment bytes, metadata, membership and presentation still count.
     if (automatic && row?.state === 'published') {
       const previousContent=contentDigestFor(row.content,row.sha);
       if (previousContent && previousContent === await snapshotDigest(await projectShare(library,rootId,readAsset,{presentation}))) { await checkWorkspaceLease();return state(rootId); }
     }
-    const initialProjection = await project(library,rootId,options);
-    const {digest,contentDigest} = initialProjection;
+    progress('access','Checking publishing access…',rootId);
+    const binding = await connection(config, access);
+    await checkWorkspaceLease();
+    progress('preparing','Preparing this collection…',rootId);
+    // Validate required content before saving a new intent. Optional previews
+    // can take several seconds on a cold device. Only an existing publication
+    // or an interrupted upload needs the complete digest at this point.
+    const needsDigest = (!rotate && row?.state === 'published') || (row?.state === 'pending' && row.pendingSha);
+    const initialProjection = needsDigest || !options.readPreview ? await project(library,rootId,options) : null;
+    if (!initialProjection) await projectShare(library,rootId,readAsset,{presentation});
+    const {digest,contentDigest} = initialProjection || {};
     const initialRevision = library.revision;
     if (!rotate && row?.state === 'published' && row.digest === digest && contentDigestFor(row.content,row.sha) === contentDigest) return state(rootId);
     if (row?.state === 'pending' && row.pendingSha) {
@@ -150,9 +165,19 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     } else row = {...row, state: 'pending', action: row.action || 'update'};
     const intent = row;
     progress('saving-intent','Saving the sharing step to your private library…',rootId);
-    const savedConfig = await change(next => { next.binding = binding; next.shares[rootId] = intent; });
+    const savedConfig = await change((next,live) => {
+      const current = next.shares[rootId], previous = config.shares[rootId];
+      if (!rootName(live, rootId) || current?.id !== previous?.id || current?.state !== previous?.state ||
+          current?.key !== previous?.key || current?.sha !== previous?.sha || current?.pendingSha !== previous?.pendingSha ||
+          next.binding?.bindingId !== config.binding?.bindingId) {
+        throw Error('Sharing changed while preparing. Sync and try again.');
+      }
+      if (current) intent.autoUpdate = current.autoUpdate !== false;
+      next.binding = binding;
+      next.shares[rootId] = intent;
+    });
     const earlyUrl = link(savedConfig, intent);
-    if (earlyUrl) progress('link-ready','Link ready to copy — finishing upload…',rootId,{url:earlyUrl});
+    if (earlyUrl && !automatic) progress('link-ready','Link created. Keep Inntake open until publishing finishes.',rootId,{url:earlyUrl});
     await syncPrivate();
     ({library, config, row} = await assertIntent(rootId, intent.id, 'pending'));
     if (!rootName(library, rootId)) return stopWork(rootId, true);
@@ -160,29 +185,35 @@ export function createPublicationManager({broker, readLibrary, updateLibrary, re
     // Seal again until the projection matches the final private sync, before any public write.
     const transport = transportFor(binding);
     let bytes, currentDigest, currentContentDigest, stable = false;
-    let cachedProjection = library.revision === initialRevision ? initialProjection : null;
+    let cachedProjection = library.revision && library.revision === initialRevision ? initialProjection : null;
     for (let attempt = 0; attempt < 4; attempt++) {
       const current = await assertIntent(rootId, row.id, 'pending');
       if (!rootName(current.library, rootId)) return stopWork(rootId, true);
+      if (current.library.revision !== initialRevision) cachedProjection = null;
+      if (!cachedProjection) progress('previews','Preparing the collection and its images…',rootId);
       const projected = cachedProjection || await project(current.library,rootId,options), snapshot=projected.snapshot;
       cachedProjection = null;
       currentDigest = projected.digest;currentContentDigest=projected.contentDigest;
       progress('encrypting','Encrypting the selected collection…',rootId);
       bytes = await sealShare(snapshot, row.key, row.id);
       const pendingSha = await publicationBlobSha(bytes);
-      await change(next => {
+      let preparedLibrary;
+      await change((next, live) => {
         const active = next.shares[rootId];
         if (active?.id !== row.id || active.state !== 'pending') throw Error('Sharing changed while preparing. Sync again.');
+        if (live.revision && live.revision === current.library.revision) preparedLibrary = live;
         next.shares[rootId] = {...active, pendingSha, pendingDigest: currentDigest, pendingContent:{version:1,digest:currentContentDigest,sha:pendingSha}};
       });
-      const preparedRevision = (await readLibrary()).revision;
+      // save() assigns a revision to the exact object inside the write lock.
+      // A later read could already include another tab's removal.
+      const preparedRevision = preparedLibrary?.revision;
       progress('syncing-prepared','Saving the prepared share to your private library…',rootId);
       await syncPrivate();
       progress('rechecking','Rechecking the collection after private sync…',rootId);
       const latest = await assertIntent(rootId, row.id, 'pending');
       if (latest.row.pendingSha !== pendingSha) throw Error('Sharing changed while syncing. Review the current settings.');
       if (!rootName(latest.library, rootId)) return stopWork(rootId, true);
-      if (latest.library.revision === preparedRevision) { stable = true; break; }
+      if (preparedRevision && latest.library.revision === preparedRevision) { stable = true; break; }
       const latestDigest = await snapshotDigest(await projectShare(latest.library, rootId, readAsset, options));
       if (latestDigest === currentDigest) { stable = true; break; }
     }

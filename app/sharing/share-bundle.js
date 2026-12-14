@@ -1,3 +1,4 @@
+import {base64Bytes} from '../storage/base64.js';
 import {imageMarker,imageTokens,safeImagePath} from '../items/entry-images.js';
 // Public sharing is a strict projection, never a serialization of the private library.
 // One authenticated binary object holds the JSON manifest and all referenced raster bytes.
@@ -7,6 +8,8 @@ const MAGIC = encoder.encode('INTKSHR1');
 const HEADER = 24;
 export const SHARE_SCHEMA = 'inntake-share-snapshot-v1';
 export const SHARE_SCHEMA_V2 = 'inntake-share-snapshot-v2';
+// This default is part of the compact URL format. Keep it stable for old links.
+export const DEFAULT_SHARE_REPOSITORY = 'inntake-shares';
 // Envelope magic and AAD remain v1. Payload v2 is explicit and new readers
 // accept both schemas; an old closed-schema reader cannot read a v2 payload.
 export const SHARE_LIMITS = Object.freeze({collections:2048, entries:10000, assets:256,
@@ -32,7 +35,8 @@ function bytes(v,max) {
 }
 function cryptoApi() { if (!globalThis.crypto?.subtle || !globalThis.crypto?.getRandomValues) fail(); return globalThis.crypto; }
 function validId(id) { if (typeof id!=='string' || !UUID.test(id)) fail(); return id; }
-function shareId(id) { if (typeof id!=='string' || !SHARE_ID.test(id) || encodeBase64(decodeBase64(id))!==id) fail(); return id; }
+export function validShareId(id) { return typeof id==='string' && SHARE_ID.test(id) && encodeBase64(decodeBase64(id))===id; }
+function shareId(id) { if (!validShareId(id)) fail(); return id; }
 export function safeShareUrl(value) {
   if (typeof value!=='string' || !value || value.length>4096 || /[\u0000-\u0020\u007f]/.test(value)) return '';
   try { const u=new URL(value); return ['https:','http:'].includes(u.protocol)&&!u.username&&!u.password ? u.href : ''; } catch { return ''; }
@@ -43,7 +47,7 @@ function encodeBase64(value) {
 }
 function decodeBase64(value) {
   if (typeof value!=='string' || !/^[A-Za-z0-9_-]+$/.test(value) || value.length>64) fail();
-  try { return Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-value.length%4)%4)),c=>c.charCodeAt(0)); } catch { fail(); }
+  try { return base64Bytes(value.replaceAll('-','+').replaceAll('_','/')+'='.repeat((4-value.length%4)%4)); } catch { fail(); }
 }
 export function generateShareKey() { return cryptoApi().getRandomValues(new Uint8Array(32)); }
 export function generateShareId() { return encodeBase64(cryptoApi().getRandomValues(new Uint8Array(16))); }
@@ -61,12 +65,22 @@ export function validShareBranch(value) {
     !value.includes('..') && !value.includes('//') && !value.includes('@{') && !value.endsWith('.') &&
     value.split('/').every(part=>part&&!part.startsWith('.')&&!part.endsWith('.lock'));
 }
+export function validShareRepository(owner,repo) {
+  return typeof owner==='string' && /^[a-z\d][a-z\d-]{0,38}$/i.test(owner) &&
+    typeof repo==='string' && /^[a-z\d_.-]{1,100}$/i.test(repo) && !['.','..'].includes(repo);
+}
 export function makeShareUrl(baseUrl,{owner,repo,shareId:id,branch='main'},key) {
-  const safe=safeShareUrl(baseUrl); if (!safe || typeof owner!=='string' || !/^[A-Za-z0-9-]{1,39}$/.test(owner) || typeof repo!=='string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(repo) || ['.','..'].includes(repo)) fail();
+  const safe=safeShareUrl(baseUrl); if (!safe || !validShareRepository(owner,repo)) fail();
   if(!validShareBranch(branch))fail();
-  const u=new URL(safe); u.search=''; u.searchParams.set('owner',owner); u.searchParams.set('repo',repo); u.searchParams.set('id',shareId(id));
-  if(branch!=='main')u.searchParams.set('branch',branch);
-  u.hash='key='+encodeShareKey(key); return u.href;
+  // The fragment never goes to the static host. Reading from the end leaves
+  // room for nested branch names and keeps the full ID and 256-bit key.
+  const parts=['g',owner];
+  if(repo!==DEFAULT_SHARE_REPOSITORY || branch!=='main') parts.push(repo);
+  if(branch!=='main') parts.push(branch);
+  const u=new URL(safe);
+  u.search='';
+  u.hash=[...parts,shareId(id),encodeShareKey(key)].join('/');
+  return u.href;
 }
 
 // Magic signatures are checked against the declared type. SVG/HTML and remote media
@@ -127,9 +141,17 @@ export function validateShareSnapshot(value) {
   if (!cols.length) fail();
   const colIds=new Set(), names=new Set(), byId=new Map();
   const collections=cols.map(c=>{
-    if(presentation) optionalExact(c,['id','name','parentId'],['appearance','icon']); else exact(c,['id','name','parentId']); validId(c.id); textValue(c.name,200,false);
+    if(presentation) optionalExact(c,['id','name','parentId'],['appearance','icon','playlist']); else exact(c,['id','name','parentId']); validId(c.id); textValue(c.name,200,false);
     if (colIds.has(c.id)||names.has(c.name)||FORBIDDEN.has(c.name)) fail(); colIds.add(c.id); names.add(c.name);
-    if (c.parentId!==null) validId(c.parentId); const out={id:c.id,name:c.name,parentId:c.parentId}; if(presentation&&has(c,'appearance'))out.appearance=appearanceValue(c.appearance);if(presentation&&has(c,'icon'))out.icon=iconValue(c.icon);byId.set(c.id,out); return out;
+    if (c.parentId!==null) validId(c.parentId);
+    const out={id:c.id,name:c.name,parentId:c.parentId};
+    if(presentation&&has(c,'appearance'))out.appearance=appearanceValue(c.appearance);
+    if(presentation&&has(c,'icon'))out.icon=iconValue(c.icon);
+    if(presentation&&has(c,'playlist')) {
+      if(c.playlist!==true) fail();
+      out.playlist=true;
+    }
+    byId.set(c.id,out); return out;
   });
   if (!byId.has(value.rootId)||byId.get(value.rootId).parentId!==null || collections.some(c=>c.id!==value.rootId&&(c.parentId===null||!byId.has(c.parentId)))) fail();
   const visited=new Set([value.rootId]);
@@ -163,7 +185,7 @@ function pathMime(path) { const ext=path.split('.').at(-1).toLowerCase(); return
 function imageData(value) {
   if (typeof value!=='string' || value.length>Math.ceil(SHARE_LIMITS.assetBytes/3)*4+40) fail();
   const match=/^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(value); if (!match || match[2].length%4!==0) fail();
-  let data; try { const raw=atob(match[2]); data=Uint8Array.from(raw,c=>c.charCodeAt(0)); } catch { fail(); }
+  let data; try { data=base64Bytes(match[2]); } catch { fail(); }
   if (rasterMime(data)!==match[1]) fail(); return {bytes:data,mime:match[1]};
 }
 function safeBody(body,paths) {
@@ -208,6 +230,7 @@ export async function projectShare(library,rootCollectionId,readAsset,{presentat
   let changed=true; while(changed) { changed=false; for(const c of byName.values()) if(!selected.has(c.name)&&selected.has(c.parent)) { selected.add(c.name); changed=true; } }
   const collections=[...byName.values()].filter(c=>selected.has(c.name)).map(c=>({id:c.id,name:c.name,parentId:c.id===rootCollectionId?null:byName.get(c.parent).id}));
   if(presentation) for(const c of collections) {
+    if(library.settings.playlistCollections?.includes(c.name)) c.playlist=true;
     if(library.settings.appearance?.[c.name])c.appearance=appearanceValue(library.settings.appearance[c.name]);
     if(c.id===rootCollectionId) {
       // Preserve the selected root's effective appearance without serializing an

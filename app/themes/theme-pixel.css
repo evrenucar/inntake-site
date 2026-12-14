@@ -189,7 +189,7 @@
     box-shadow: none;
   }
   & :is(.collection-menu-options, .card-actions-menu > div) { padding: 8px; }
-  & dialog {
+  & dialog:not(:where(#image-viewer)) {
     background-color: var(--card);
     border: 2px solid var(--px-b);
     border-radius: 4px;
@@ -274,7 +274,6 @@
   & #settings-nav button[aria-current="page"] { background: color-mix(in srgb, var(--accent) 20%, var(--card)); border-color: var(--accent); color: var(--ink); }
   & .settings-group, & #settings-dialog #github-sync-panel, & #settings-dialog .sync-provider-card { border-radius: 0; border-width: 2px; border-color: var(--px-b); }
   & #empty { border: 2px dashed var(--line); border-radius: 0; clip-path: var(--px-clip-lg); background: color-mix(in srgb, var(--card) 55%, transparent); }
-  & #image-viewer { background: var(--background); }
   & ::selection { background: var(--accent); color: var(--px-lo); }
 }
 

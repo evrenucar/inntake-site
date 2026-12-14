@@ -234,7 +234,8 @@ export function createServiceClient({
           providerMode: data.providerMode || 'live',
           simulated: data.simulated === true,
           liveConfigured: data.liveConfigured === true,
-          collectionSharing: data.capabilities?.collectionSharing !== false,
+          collectionSharing: data.capabilities?.collectionSharing === true ||
+            (transport === 'archive' && data.capabilities?.collectionSharing !== false),
           linkPreviews: data.capabilities?.linkPreviews === true,
           publicPlaylistRelay: data.capabilities?.publicPlaylistRelay === true,
           transport,

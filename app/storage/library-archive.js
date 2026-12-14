@@ -1,3 +1,4 @@
+import {base64Bytes} from './base64.js';
 import {checkNames, checkPath, maxBytes, readZip, writeZip} from './backup-zip.js';
 import {decodeWorkspace, encodeWorkspace} from '../github/github-codec.js';
 
@@ -55,7 +56,7 @@ async function legacyFiles(raw) {
     paths.add(key);
     let bytes;
     if (record.encoding === 'utf-8') bytes = encoder.encode(record.content);
-    else if (record.encoding === 'base64') bytes = Uint8Array.from(atob(record.content),c=>c.charCodeAt(0));
+    else if (record.encoding === 'base64') bytes = base64Bytes(record.content);
     else throw Error('Invalid backup file encoding.');
     total+=bytes.length;
     if (bytes.length > 64*1024*1024 || total > maxBytes ||

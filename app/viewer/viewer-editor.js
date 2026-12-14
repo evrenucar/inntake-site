@@ -1,5 +1,6 @@
 import {collectionSearchRows, matchingCollections} from './collection-search.js';
 import {createEntryImageEditor} from '../items/entry-image-editor.js';
+import {fitVideoThumbnail,isProviderPreview} from '../items/entry-images.js';
 import {renderEntryReference} from '../items/entry-reference.js';
 
 export function editorSnapshot(data) {
@@ -52,7 +53,10 @@ export function createEditorController({
   showOverview = () => {},
   sourceLink,
   updateDraftPreview = () => {},
+  refreshSavedPreview = () => false,
   openImageViewer = () => {},
+  copySingleImage,
+  videoThumbnail = () => false,
   readCaptureImage = async () => null,
   syncWorkspaceLayout = () => {},
   updateFilters = () => {},
@@ -236,18 +240,39 @@ export function createEditorController({
 
   function editorSaveState(message, recover = false) {
     const status = query('#save-status');
-    if (status) status.textContent = message;
+    if (status && status.textContent !== message) status.textContent = message;
     const recovery = query('#editor-recovery');
-    if (recovery) recovery.hidden = !recover;
+    if (recovery && recovery.hidden !== !recover) recovery.hidden = !recover;
   }
 
   const richContainer = query('#entry-rich');
+  const undoCropButton = query('#entry-undo-crop');
+  let undoCrop = null;
+  function showCropUndo(action = null) {
+    undoCrop = action;
+    if (undoCropButton) undoCropButton.hidden = !action;
+  }
+  function updateMediaActions() {
+    const actions = query('#editor-media-actions');
+    if (actions && richContainer) actions.hidden = !richContainer.querySelector('.entry-image-figure');
+  }
+  function viewImages(index = 0) {
+    if (!state.editing) return;
+    const images = richEntry.getImages?.() || activeEntryImages(state.editing);
+    if (images.length) openImageViewer({...state.editing, images}, index);
+  }
   const richEntry = richContainer
     ? createEntryImageEditor({
         container: richContainer,
         input: currentFields().body,
         readOnly: () => isReadOnly(),
-        onChange: () => captureDraft(),
+        onChange: () => {
+          showCropUndo();
+          updateMediaActions();
+          captureDraft();
+        },
+        onOpenImage: viewImages,
+        onCopyImage: copySingleImage,
         onError: error => editorSaveState(error.message || 'Image editing failed. Your note is still here.', true),
         previewImage(source) {
           const path = source.linkPreview?.image?.replace(/^\/files\//, '');
@@ -260,9 +285,12 @@ export function createEditorController({
             persist: () => win?.inntakeSaveVideoPreview?.(source.id, thumbnail)};
         },
         async resolveImage(image, path) {
-          const remote = /^https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/hqdefault\.jpg$/.test(path);
+          const remote = isProviderPreview(path);
           if (image) {
-            setSavedImage(image, remote ? null : path, {thumbnail: false, lazy: !image.closest('.entry-image-focus'), fallback: remote ? path : null, entryId: state.editing?.id});
+            if (remote || videoThumbnail(state.editing, {path})) {
+              image.addEventListener('load', () => fitVideoThumbnail(image), {once:true});
+            }
+            setSavedImage(image, remote ? null : path, {thumbnail: false, fallback: remote ? path : null, entryId: state.editing?.id});
             return;
           }
           if (remote) {
@@ -298,11 +326,33 @@ export function createEditorController({
     richEntry.addFiles([...event.target.files || []]);
     event.target.value = '';
   });
-  listen(query('#editor-fullscreen-image'), 'click', () => {
-    if (!state.editing) return;
-    const images = activeEntryImages(state.editing);
-    if (images.length) openImageViewer({...state.editing, images}, 0);
+  listen(query('#editor-fullscreen-image'), 'click', () => viewImages());
+  listen(undoCropButton, 'click', () => {
+    const revert = undoCrop;
+    showCropUndo();
+    revert?.();
   });
+
+  async function applyImageCrop(source, index, rect, isCurrent, preview) {
+    if (isReadOnly() || !richEntry.cropImage) throw Error('This entry is read only.');
+    const latest = state.sources.find(item => item.id === source.id);
+    if (!isCurrent() || !latest || (state.editing?.id !== source.id && !await openEditor(latest))) {
+      throw Error('Reopen the entry before cropping.');
+    }
+    const images = richEntry.getImages();
+    if (source.images.length !== images.length || images.some((image,i) => source.images[i]?.path !== image.path)) {
+      throw Error('The images in this entry changed. Reopen it to try again.');
+    }
+    const revert = await richEntry.cropImage(index, images[index].path, rect, isCurrent, preview);
+    showCropUndo(revert);
+    const saved = await saveDraft(latest);
+    if (state.editing?.id === source.id) {
+      const target = richContainer.querySelectorAll('.entry-image-figure')[index];
+      target?.scrollIntoView({block:'nearest'});
+      if (saved) editorSaveState('Crop saved');
+    }
+    return saved;
+  }
 
   async function openEditor(source) {
     source = state.sources.find(item => item.id === source.id) || source;
@@ -310,6 +360,7 @@ export function createEditorController({
     if (state.editing && state.editing.id !== source.id && !await prepareEditorNavigation(state.editing)) return false;
     if (transition !== editorTransition) return false;
     if (state.editing?.id !== source.id) {
+      showCropUndo();
       if (editor) editor.scrollTop = 0;
       const entryMedia = query('#entry-media');
       if (entryMedia) { entryMedia.replaceChildren(); entryMedia.hidden = true; }
@@ -342,9 +393,7 @@ export function createEditorController({
       media.replaceChildren(...pdfs.map(file => sourceLink({path: file.path}, pdfs.length === 1 ? 'Open PDF ↗' : 'Open ' + file.title + ' ↗')));
       media.hidden = !pdfs.length;
     }
-    const editorImages = activeEntryImages(source);
-    const editorMediaActions = query('#editor-media-actions');
-    if (editorMediaActions) editorMediaActions.hidden = !editorImages.length;
+    updateMediaActions();
     const addImgBtn = query('#entry-add-image');
     if (addImgBtn) addImgBtn.hidden = isReadOnly();
     const entryLink = query('#entry-link');
@@ -362,9 +411,21 @@ export function createEditorController({
     return true;
   }
 
+  let deferredRefresh = null;
+  listen(richContainer, 'compositionend', () => {
+    const id = deferredRefresh;
+    deferredRefresh = null;
+    // The rich editor's compositionend handler captures the finished text first.
+    if (id && state.editing?.id === id) refreshCleanEditor(state.editing);
+  });
+
   function refreshCleanEditor(source) {
     const latest = itemData(source);
     if (latest.revision === state.editorRevision) return;
+    if (richEntry.composing) {
+      deferredRefresh = source.id;
+      return;
+    }
     if (drafts.has(source.id)) {
       if (state.editorBaseline && JSON.stringify(editorSnapshot(latest)) === JSON.stringify(editorSnapshot(state.editorBaseline))) {
         drafts.get(source.id).revision = latest.revision;
@@ -400,6 +461,7 @@ export function createEditorController({
     state.editorRevision = latest.revision;
     state.editorBaseline = editorSnapshot(latest);
     richEntry.refresh(source);
+    updateMediaActions();
     editorSaveState('Autosave on');
   }
 
@@ -452,7 +514,10 @@ export function createEditorController({
     state.saving = true;
     const saveBtn = query('#save-item');
     if (saveBtn) saveBtn.disabled = true;
-    if (state.editing?.id === source.id) editorSaveState('Saving…');
+    // A fast local save should not flash a third status between typing and Saved.
+    const savingNotice = setT(() => {
+      if (state.editing?.id === source.id && drafts.get(source.id) === draft) editorSaveState('Saving…');
+    }, 350);
     const request = (async () => {
       try {
         const response = await libraryFetch(`/api/items/${source.id}`, {
@@ -465,7 +530,7 @@ export function createEditorController({
         state.annotations[source.id] = result.item;
         if (result.source) replaceSources(state.sources.map(value => value.id === source.id ? result.source : value));
         if (drafts.get(source.id) === draft) drafts.delete(source.id);
-        else drafts.get(source.id).revision = result.item.revision;
+        else if (drafts.has(source.id)) drafts.get(source.id).revision = result.item.revision;
         if (state.editing?.id === source.id) {
           state.editorRevision = result.item.revision;
           state.editorBaseline = editorSnapshot(result.item);
@@ -473,8 +538,10 @@ export function createEditorController({
         persistDrafts();
         if (state.editing?.id === source.id) editorSaveState(drafts.has(source.id) ? 'Waiting to save…' : 'Saved');
         actionStatus(result.warning || '');
-        updateFilters();
-        render();
+        if (!refreshSavedPreview(source)) {
+          updateFilters();
+          render();
+        }
         return true;
       } catch (error) {
         if (state.editing?.id === source.id) {
@@ -482,7 +549,7 @@ export function createEditorController({
         }
         actionStatus('Changes are not saved yet. Your draft is retained; use Copy draft if you need to merge changes.');
         return false;
-      }
+      } finally { clearT(savingNotice); }
     })();
     saveInFlight = request;
     const success = await request;
@@ -648,6 +715,7 @@ export function createEditorController({
 
   return {
     openEditor,
+    applyImageCrop,
     refreshCleanEditor,
     editorSaveState,
     captureDraft,

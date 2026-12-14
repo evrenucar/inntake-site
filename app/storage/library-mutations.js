@@ -1,3 +1,4 @@
+import {base64Bytes} from './base64.js';
 import '../items/entry-text.js';
 import '../links/link-cleanup.js';
 import {entryImages, imageMarker, imageTokens} from '../items/entry-images.js';
@@ -54,6 +55,14 @@ export function display(record, imagePaths = null) {
   return {item, source, warning: null};
 }
 
+const addressSettingKeys = ['addressCaptureMode', 'addressCaptureCollectionId'];
+function addressSettings(settings) {
+  return {
+    addressCaptureMode: settings.addressCaptureMode === 'instant' ? 'instant' : 'ask',
+    addressCaptureCollectionId: settings.addressCaptureCollectionId || '',
+  };
+}
+
 export function catalog(data, playlistJobs = [], imagePaths = null) {
   imagePaths?.clear();
   const records = data.items.map(record => display(record, imagePaths));
@@ -63,6 +72,7 @@ export function catalog(data, playlistJobs = [], imagePaths = null) {
     errors: [],
     version: data.revision,
     libraryId,
+    ...addressSettings(data.settings),
     capabilities: {collectionRename: true},
     publicationStates: Object.fromEntries(Object.entries(data.settings.publications?.shares || {}).map(([id, row]) => [id, row.state])),
     sharedRepositories: data.settings.sharedRepositories,
@@ -75,10 +85,45 @@ export function catalog(data, playlistJobs = [], imagePaths = null) {
     collectionIconsRevision: data.settingsRevision,
     collectionParents: data.settings.parents,
     pinnedCollections: data.settings.pinned,
+    playlistCollections: data.settings.playlistCollections,
     collectionAppearance: data.settings.appearance,
     collectionOrder: data.settings.order,
     youtubePlaylists: playlistRows(data.settings, playlistJobs),
   };
+}
+
+export function saveAddressSettings(storage, input) {
+  if (['mode', 'collection', 'ensureCollection'].filter(key => has(input, key)).length !== 1) {
+    throw new LocalError('Choose a setting to change.');
+  }
+  const data = load(storage);
+  if (input.revision !== data.settingsRevision) throw new LocalError('Library settings changed elsewhere. Try again.', 409);
+  const {settings} = data;
+  let changed = false;
+  if (has(input, 'mode')) {
+    if (!['ask', 'instant'].includes(input.mode)) throw new LocalError('Choose how to save links.');
+    // Keep an explicit "ask" when switching back so sync sees the change.
+    if ((settings.addressCaptureMode ?? 'ask') !== input.mode) {
+      settings.addressCaptureMode = input.mode;
+      changed = true;
+    }
+  } else {
+    // A legacy collection may not have an ID yet. Assign only the identity
+    // for a device override. Its selection must stay out of the synced file.
+    const collection = has(input, 'collection') ? input.collection : input.ensureCollection;
+    if (collection !== '' && !data.collections.includes(collection)) throw new LocalError('Choose an existing collection.');
+    if (collection && !has(settings.collectionIds, collection)) {
+      settings.collectionIds[collection] = crypto.randomUUID();
+      changed = true;
+    }
+    const id = collection ? settings.collectionIds[collection] : '';
+    if (has(input, 'collection') && (settings.addressCaptureCollectionId ?? '') !== id) {
+      settings.addressCaptureCollectionId = id;
+      changed = true;
+    }
+  }
+  if (changed) save(storage, data, true);
+  return {...addressSettings(settings), revision: data.settingsRevision, collectionIds: settings.collectionIds};
 }
 
 export async function capture(storage, input, imagePaths = null) {
@@ -102,6 +147,16 @@ export async function capture(storage, input, imagePaths = null) {
     if (previous.captureHash !== captureHash) throw new LocalError('That capture ID is already in use.', 409);
     return {created: false, ...display(previous, imagePaths)};
   }
+  // A second tab may have saved this URL since the review screen opened.
+  // Check again under the same library write lock as the insert.
+  if (input.fromAddress === true && url && !note && !enteredTitle && !kind) {
+    const duplicate = inntakeLinkCleanup.savedLink(data.items, url);
+    if (duplicate) return {created: false, duplicate: true, ...display(duplicate, imagePaths)};
+  }
+  // Another tab may have disabled instant saving or changed the destination.
+  if (has(input, 'instantRevision') && input.instantRevision !== data.settingsRevision) {
+    throw new LocalError('Library settings changed. Review the destination before saving.', 409);
+  }
   if (collection && !data.collections.includes(collection)) throw new LocalError('Choose an existing collection or leave it blank.');
   const createdAt = new Date().toISOString();
   const extra = {};
@@ -111,7 +166,7 @@ export async function capture(storage, input, imagePaths = null) {
     if (match) {
       const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
       const path = `sources/${input.id}/image.${ext}`;
-      const imageBytes = Uint8Array.from(atob(match[2]), char => char.charCodeAt(0));
+      const imageBytes = base64Bytes(match[2]);
       await prepareFiles(storage, new Map([[path, imageBytes]]), [{sourcePaths: [path]}], false);
       extra.canonical = true;
       extra.sourcePaths = [path];
@@ -196,7 +251,7 @@ export async function addEntryImage(storage, id, input, imagePaths = null) {
   const value = imageData(input.image);
   if (!value) throw new LocalError('Choose an image.');
   const [header, encoded] = value.split(','), mime = header.slice(5, header.indexOf(';'));
-  const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+  const bytes = base64Bytes(encoded);
   const png = bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71;
   const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
   const gif = bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70;
@@ -213,7 +268,7 @@ export async function addEntryImage(storage, id, input, imagePaths = null) {
   if (record.image) {
     const prefix = `sources/${id}/image.`;
     const old = (record.sourcePaths || []).find(path => path.startsWith(prefix)) || prefix + record.image.slice(11, record.image.indexOf(';')).replace('jpeg', 'jpg');
-    if (!archiveIndex?.paths?.[old]) files.set(old, Uint8Array.from(atob(record.image.split(',')[1]), char => char.charCodeAt(0)));
+    if (!archiveIndex?.paths?.[old]) files.set(old, base64Bytes(record.image.split(',')[1]));
   }
   if (Object.keys(archiveIndex?.paths || {}).filter(path => path.startsWith(`sources/${id}/`)).length + files.size > 256) {
     throw new LocalError('This entry has reached its attachment history limit.');
@@ -267,7 +322,7 @@ export async function edit(storage, id, input, imagePaths = null) {
     // History stays in the global asset index, not public entry metadata. Stage
     // the real inline original before clearing its inactive pointer.
     if (primary && !index?.paths?.[primary] && (managed || addedPaths.includes(primary))) {
-      const bytes = Uint8Array.from(atob(inline[2]), char => char.charCodeAt(0));
+      const bytes = base64Bytes(inline[2]);
       await prepareFiles(storage, new Map([[primary, bytes]]), [{sourcePaths: [primary]}], false);
     }
     if (managed || addedPaths.length) {
@@ -331,6 +386,7 @@ export function changeCollectionLifecycle(storage, input) {
       }
     }
     if (recovery.pinned) settings.pinned.push(collection);
+    if (recovery.playlist) (settings.playlistCollections ??= []).push(collection);
     settings.order.splice(Math.min(recovery.index, settings.order.length), 0, collection);
     for (const previous of recovery.children) {
       const id = recovery.childIds[previous];
@@ -352,6 +408,7 @@ export function changeCollectionLifecycle(storage, input) {
     const recovery = {
       recoveryId: crypto.randomUUID(), deletedAt: new Date().toISOString(), name: collection, parent, parentId: settings.collectionIds[parent] || null,
       index: Math.max(0, settings.order.indexOf(collection)), pinned: settings.pinned.includes(collection),
+      ...(settings.playlistCollections?.includes(collection) ? {playlist:true} : {}),
       children: Object.keys(settings.parents).filter(child => settings.parents[child] === collection),
       items: data.items.filter(item => item.collections.includes(collection)).map(item => item.id),
       playlists: settings.youtubePlaylists.filter(link => link.collection === collection),
@@ -361,6 +418,7 @@ export function changeCollectionLifecycle(storage, input) {
     for (const child of recovery.children) settings.parents[child] = parent;
     delete settings.parents[collection];
     settings.pinned = settings.pinned.filter(value => value !== collection);
+    settings.playlistCollections = (settings.playlistCollections || []).filter(value => value !== collection);
     settings.order = settings.order.filter(value => value !== collection);
     settings.youtubePlaylists = settings.youtubePlaylists.filter(link => link.collection !== collection);
     settings.youtubeRequests = settings.youtubeRequests.filter(link => link.collection !== collection);
@@ -390,7 +448,7 @@ export function renameCollectionData(data, previousName, collection) {
     if (!object(values)) continue;
     settings[key] = dictionary(Object.fromEntries(Object.entries(values).map(([colName, value]) => [replace(colName), key === 'parents' ? replace(value) : value])));
   }
-  for (const key of ['pinned', 'order']) settings[key] = (settings[key] || []).map(replace);
+  for (const key of ['pinned', 'playlistCollections', 'order']) settings[key] = (settings[key] || []).map(replace);
   for (const key of ['youtubePlaylists', 'youtubeRequests']) for (const row of settings[key] || []) row.collection = replace(row.collection);
   for (const row of [...(settings.collectionTrash || []), ...(settings.collectionRecovery ? [settings.collectionRecovery] : [])]) {
     if (row.parent === previousName && (!row.parentId || row.parentId === id)) row.parent = collection;
@@ -441,8 +499,11 @@ export function mergeCollections(storage, input) {
   for (const req of settings.youtubeRequests) {
     if (req.collection === source) req.collection = target;
   }
-  if (settings.pinned.includes(source) && !settings.pinned.includes(target)) settings.pinned.push(target);
-  settings.pinned = settings.pinned.filter(c => c !== source);
+  for (const key of ['pinned', 'playlistCollections']) {
+    const values = settings[key] || [];
+    if (values.includes(source) && !values.includes(target)) values.push(target);
+    settings[key] = values.filter(c => c !== source);
+  }
   settings.order = settings.order.filter(c => c !== source);
   delete settings.parents[source];
   delete settings.icons[source];
@@ -488,14 +549,20 @@ export function saveCollection(storage, input, iconOnly) {
     if (!exists) throw new LocalError('Unknown collection.');
   } else {
     if (typeof input.create !== 'boolean' || typeof input.pinned !== 'boolean') throw new LocalError('Choose valid collection settings.');
+    if (has(input, 'playlist') && typeof input.playlist !== 'boolean') throw new LocalError('Choose a valid playlist setting.');
     if (input.create === exists) throw new LocalError(exists ? 'A collection with that name already exists.' : 'Unknown collection.');
     const parent = input.parent === null ? null : name(input.parent);
     if (parent !== null && !has(settings.parents, parent)) throw new LocalError('Unknown parent collection.');
     if (!exists) data.collections.push(collection);
     settings.parents[collection] = parent;
     assertHierarchy(settings.parents);
-    settings.pinned = settings.pinned.filter(value => value !== collection);
-    if (input.pinned) settings.pinned.push(collection);
+    if (!input.pinned) settings.pinned = settings.pinned.filter(value => value !== collection);
+    else if (!settings.pinned.includes(collection)) settings.pinned.push(collection);
+    if (has(input, 'playlist')) {
+      const playlists = settings.playlistCollections ??= [];
+      if (!input.playlist) settings.playlistCollections = playlists.filter(value => value !== collection);
+      else if (!playlists.includes(collection)) playlists.push(collection);
+    }
     if (has(input, 'appearance')) {
       if (input.appearance === null) delete settings.appearance[collection];
       else settings.appearance[collection] = validatedAppearance(input.appearance);
@@ -585,14 +652,23 @@ export async function restore(storage, {backup, files}) {
     if (has(backup.settings.icons, collection)) data.settings.icons[collection] = backup.settings.icons[collection];
     if (has(backup.settings.appearance, collection)) data.settings.appearance[collection] = backup.settings.appearance[collection];
     if (backup.settings.pinned.includes(collection)) data.settings.pinned.push(collection);
+    if (backup.settings.playlistCollections?.includes(collection)) (data.settings.playlistCollections ??= []).push(collection);
   }
   data.settings.order.push(...backup.settings.order.filter(collection => newCollections.includes(collection)));
   assertHierarchy(data.settings.parents);
   const linkCount = data.settings.youtubePlaylists.length;
   let settingsUpdated = trashChanged;
   data.settings.collectionTrash = [...mergedTrash.values()];
-  if (empty) data.settings = {...backup.settings, collectionTrash: [...mergedTrash.values()], youtubeRequests: []};
-  else {
+  if (empty) {
+    // A ZIP can come from someone else. Only Settings or the user's own
+    // library sync may opt this browser into saving a link without review.
+    const previous = data.settings;
+    data.settings = {...backup.settings, collectionTrash: [...mergedTrash.values()], youtubeRequests: []};
+    for (const key of addressSettingKeys) {
+      if (has(previous, key)) data.settings[key] = previous[key];
+      else delete data.settings[key];
+    }
+  } else {
     const existing = new Set(data.settings.youtubePlaylists.map(row => JSON.stringify([row.collection, row.id])));
     data.settings.youtubePlaylists.push(...backup.settings.youtubePlaylists.filter(row => !existing.has(JSON.stringify([row.collection, row.id]))));
     for (const colName of newCollections) {
@@ -606,7 +682,7 @@ export async function restore(storage, {backup, files}) {
       }
     }
     for (const [k, v] of Object.entries(backup.settings)) {
-      if (!knownSettingsKeys.has(k) && !forbiddenSettingsKeys.has(k) && !has(data.settings, k)) {
+      if (!addressSettingKeys.includes(k) && !knownSettingsKeys.has(k) && !forbiddenSettingsKeys.has(k) && !has(data.settings, k)) {
         data.settings[k] = v;
         settingsUpdated = true;
       }

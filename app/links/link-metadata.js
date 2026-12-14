@@ -18,6 +18,7 @@ const videoId = /^[A-Za-z0-9_-]{11}$/;
 const text = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '';
 
 export function youtubeVideoId(value) {
+  if (!value) return null;
   let url;
   try { url = new URL(value); } catch { return null; }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;

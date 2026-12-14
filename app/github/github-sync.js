@@ -1,3 +1,4 @@
+import {base64Bytes} from '../storage/base64.js';
 import {createSyncCheckpoint, decodeWorkspaceAsync, encodeWorkspaceAsync} from './github-codec.js';
 import {exclusive, libraryView, mounted, namespace, pruneBlobs, readValue, readValues, writeValues} from '../storage/browser-store.js';
 import {workspaceAccount, checkTokenAccount} from '../storage/workspace-owner.js';
@@ -15,7 +16,7 @@ const legacyOwnedFields = ['id','title','titleSource','linkPreview','url','creat
 const ownedFields = [...legacyOwnedFields,'sourcePaths','tags','relatedIds','urls','youtubeAuthor'];
 const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
+  'parents', 'icons', 'appearance', 'pinned', 'playlistCollections', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
 ]);
 const forbiddenSettingsKeys = new Set([
   'grants', 'acls', 'acl', 'public_links', 'publicLinks', 'agents',
@@ -38,10 +39,13 @@ async function sha256Hex(bytes) {
 
 function snapshot(library) {
   const rows = new Map();
+  const playlists = new Set(library.settings.playlistCollections || []);
   for (const item of library.items) rows.set('item:' + item.id, item);
   for (const name of library.collections) {
     const {parents, icons, appearance, pinned} = library.settings;
-    rows.set('collection:' + name, {name, parent:parents[name] ?? null, icon:icons[name], appearance:appearance[name], pinned:pinned.includes(name)});
+    // Omit false so existing collections retain their pre-playlist fingerprints.
+    rows.set('collection:' + name, {name, parent:parents[name] ?? null, icon:icons[name], appearance:appearance[name],
+      pinned:pinned.includes(name), ...(playlists.has(name) ? {playlist:true} : {})});
     const cid = library.settings.collectionIds?.[name];
     if (cid) rows.set('collectionId:' + name, {name, id:cid});
   }
@@ -249,7 +253,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {},
     if (referenced) conflicts.push({key, pair: (localHashes[key] ?? '-') + '/' + (remoteHashes[key] ?? '-'), label: 'Collection renamed or removed · ' + name + '. Review its saved references.'});
   }
   if (conflicts.length) return {conflicts};
-  const items = [], collections = [], youtubePlaylists = [], youtubeRequests = [], collectionTrash = [];
+  const items = [], collections = [], playlistCollections = [], youtubePlaylists = [], youtubeRequests = [], collectionTrash = [];
   const parents = Object.create(null), icons = Object.create(null), appearance = Object.create(null), pinned = [], collectionIds = Object.create(null), extraSettings = Object.create(null);
   for (const [key, row] of rows) {
     if (key.startsWith('item:')) {
@@ -264,6 +268,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {},
       if (row.icon) icons[row.name] = row.icon;
       if (row.appearance) appearance[row.name] = row.appearance;
       if (row.pinned) pinned.push(row.name);
+      if (row.playlist) playlistCollections.push(row.name);
     } else if (key.startsWith('collectionId:')) {
       collectionIds[row.name] = row.id;
     } else if (key.startsWith('setting:')) {
@@ -289,7 +294,7 @@ export async function mergeLibraries(local, remote, base = {}, resolutions = {},
     }
   }
   if (conflicts.length) return {conflicts};
-  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories: remote.settings.sharedRepositories, parents, icons, appearance, pinned, order:rows.get('order') || [], collectionIds}});
+  const library = normalizeLibrary({version:1, collections, items, settings:{...extraSettings, collectionTrash, youtubePlaylists, youtubeRequests, sharedRepositories: remote.settings.sharedRepositories, parents, icons, appearance, pinned, playlistCollections, order:rows.get('order') || [], collectionIds}});
   return includeHashes ? {library, hashes:await fingerprints(snapshot(library))} : {library};
 }
 
@@ -379,7 +384,7 @@ export async function readWorkspace(api, branch, readBlob, cacheBlob, report, re
     if (!bytes) {
       const blob = await api.request('/git/blobs/' + id);
       if (blob.sha !== id || blob.encoding !== 'base64') throw new Error('GitHub returned an unreadable file.');
-      bytes = Uint8Array.from(atob(blob.content.replace(/\s/g, '')), ch => ch.charCodeAt(0));
+      bytes = base64Bytes(blob.content.replace(/\s/g, ''));
       if (bytes.length !== blob.size) throw new Error('GitHub returned an incomplete file.');
       await cacheBlob(id, bytes);
     }
@@ -410,7 +415,7 @@ export async function publish(api, branch, remote, changes, cacheBlob) {
   return commit.sha;
 }
 
-export async function syncWorkspace({repo, branch, token, report, resolutions, automatic = false}) {
+export async function syncWorkspace({repo, branch, token, report, resolutions, automatic = false, forceCheck = false}) {
   repo = repo.trim().toLowerCase();
   if (mounted !== null && repo !== mounted.toLowerCase()) throw new Error('This shared library belongs to a different repository.');
   let accountCheck;
@@ -432,7 +437,7 @@ export async function syncWorkspace({repo, branch, token, report, resolutions, a
     if (prior && prior.binding !== binding) throw new Error('This library is connected to ' + prior.binding + '. Open another library separately.');
     const dirty = await readValue('state', 'syncDirty');
     const cached = await readValue('state','assets');
-    if (automatic && cached?.files && prior && dirty === false && Date.now() - (prior.checked || 0) < 12000) return {unchanged:true};
+    if (automatic && !forceCheck && cached?.files && prior && dirty === false && Date.now() - (prior.checked || 0) < 12000) return {unchanged:true};
     const ref = await api.request('/git/ref/heads/' + encodedBranch(branch));
     if (cached?.files && prior && dirty === false && prior.head === sha(ref.object?.sha)) {
       await writeValues('state', [['sync', {...prior, checked:Date.now()}]]);
@@ -572,7 +577,7 @@ function buildKnownBlobs(cached, limit = 48000) {
   return known;
 }
 
-export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, allowAdoption = false, onMetadataPreview, store = defaultStore} = {}) {
+export async function syncWorkspaceViaService({client, binding, report, resolutions, automatic = false, forceCheck = false, allowAdoption = false, onMetadataPreview, store = defaultStore} = {}) {
   if ((store === defaultStore || client?.requiresWorkspaceLease) && !client?.workspaceLease)
     throw Error('Could not verify the owner of this device library.');
   const repo = String(binding?.repoFullName || '').trim().toLowerCase();
@@ -593,7 +598,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     ]);
     const cleanPrior = Boolean(cached?.files && prior && prior.binding === bindingKey &&
       (!prior.repoId || !binding?.repoId || prior.repoId === binding.repoId) && dirty === false);
-    if (cleanPrior && Date.now() - (prior.checked || 0) < 12000) {
+    if (!forceCheck && cleanPrior && Date.now() - (prior.checked || 0) < 12000) {
       return {unchanged: true};
     }
     if (cleanPrior && prior.head && oid.test(prior.head)) {
@@ -625,7 +630,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
               store.readValue('state', 'assets'),
             ]);
             if (!c?.files || !p || p.binding !== bindingKey || (p.repoId && binding?.repoId && p.repoId !== binding.repoId) || d !== false || !p.head || !oid.test(p.head)) return null;
-            if (Date.now() - (p.checked || 0) < 12000) return {unchanged: true};
+            if (!forceCheck && Date.now() - (p.checked || 0) < 12000) return {unchanged: true};
             if (client?.workspaceGeneration?.() !== startGen || client?.credentialEpoch !== startEpoch || !await checkLocalOwner()) return null;
             if (!fastAdapter.hasValidToken?.()) return null;
             fastAdapter.setReport?.(report);
@@ -707,7 +712,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
     if (previewEligible) await forgetPreview();
     const dirty = await store.readValue('state', 'syncDirty');
     const cached = await store.readValue('state', 'assets');
-    if (automatic && cached?.files && prior && dirty === false && Date.now() - (prior.checked || 0) < 12000) {
+    if (automatic && !forceCheck && cached?.files && prior && dirty === false && Date.now() - (prior.checked || 0) < 12000) {
       return {unchanged: true};
     }
 
@@ -798,7 +803,7 @@ export async function syncWorkspaceViaService({client, binding, report, resoluti
         let bytes;
         if (rec.bytes instanceof Uint8Array) bytes = rec.bytes;
         else if (rec.encoding === 'utf-8' && typeof rec.content === 'string') bytes = text.encode(rec.content);
-        else if (rec.encoding === 'base64' && typeof rec.content === 'string') bytes = Uint8Array.from(atob(rec.content.replace(/\s/g, '')), c => c.charCodeAt(0));
+        else if (rec.encoding === 'base64' && typeof rec.content === 'string') bytes = base64Bytes(rec.content.replace(/\s/g, ''));
         else throw new Error('Service returned an unreadable file.');
         const preverified = direct && rec.persisted === true && typeof rec.gitSha === 'string' && paths.get(rec.path) === rec.gitSha;
         let gitSha;

@@ -17,22 +17,47 @@ async function updateLibrary(work) {
     return result;
   });
 }
-let progressLabel='',progressStarted=0,earlyReadyUrl='';
+let openSequence = 0;
+const copyUrls = new WeakMap();
+function copyButton(url, body, status, pending = false) {
+  const copy = node('button', pending ? 'Copy link now' : 'Copy link', 'secondary-action');
+  const sequence = openSequence;
+  copyUrls.set(copy, url);
+  copy.type = 'button';
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      if (sequence !== openSequence) return;
+      if (pending) copy.textContent = 'Link copied';
+      else status.textContent = 'Link copied.';
+    } catch {
+      if (sequence !== openSequence || ![...body.querySelectorAll('button')].some(button => copyUrls.get(button) === url)) return;
+      let field = body.querySelector('.publication-copy-link');
+      if (!field) {
+        field = node('textarea', undefined, 'publication-copy-link');
+        field.readOnly = true;
+        field.setAttribute('aria-label', 'Full share link');
+        body.append(field);
+      }
+      field.value = url;
+      field.focus();
+      field.select();
+      if (pending && body.contains(copy)) copy.textContent = 'Copy the selected link';
+      else status.textContent = 'Copy the selected link.';
+    }
+  });
+  return copy;
+}
+let progressLabel='',progressStarted=0;
 function publicationProgress({phase,label,rootId,url}) {
   if(!busy || rootId && rootId!==activeRoot)return;
   progressLabel=label;
   if(phase==='link-ready'&&url){
-    earlyReadyUrl=url;
     const body=document.querySelector('#share-dialog-body');
     if(body && !body.querySelector('.publication-early-link')){
       const wrap=node('div',undefined,'publication-early-link');
-      const hint=node('p','Link ready now — uploading in background:','hint');
-      const copy=node('button','Copy link now','secondary-action');
-      copy.type='button';
-      copy.addEventListener('click',()=>{
-        try{navigator.clipboard?.writeText(earlyReadyUrl).then(()=>{const s=document.querySelector('#share-dialog-status');if(s)s.textContent='Link copied · still finishing upload…';});}catch{}
-      });
-      wrap.append(hint,copy);
+      const hint=node('p','You can copy now. Wait for Published before sending the link.','hint');
+      wrap.append(hint,copyButton(url,body,document.querySelector('#share-dialog-status'),true));
       body.prepend(wrap);
     }
   }
@@ -50,14 +75,16 @@ async function readAsset(path) {
   const id = index?.pending?.[path] || index?.paths?.[path];
   return id ? await readValue('blobs', id) || null : null;
 }
+const createPreviewSession = ({assertCurrent}) => createPublicationPreviewSession({
+  assertCurrent, readCached:key => readValue('state',key), writeCached:writeThumbnail,
+});
 let drivePublishing;
 export function configureDrivePublishing(provider) {
-  if (provider) drivePublishing = createDrivePublishing({provider, baseUrl, readLibrary, updateLibrary, readAsset});
+  if (provider) drivePublishing = createDrivePublishing({provider, baseUrl, readLibrary, updateLibrary, readAsset, createPreviewSession});
 }
 const manager = createPublicationManager({
   broker: client, readLibrary, updateLibrary, presentation:true, onProgress:publicationProgress,
-  createPreviewSession:({assertCurrent})=>createPublicationPreviewSession({assertCurrent,
-    readCached:key=>readValue('state',key),writeCached:writeThumbnail}),
+  createPreviewSession,
   readAsset, baseUrl,
   syncPrivate: async () => {
     const result = await window.__inntakeSyncBoundWorkspace?.();
@@ -70,10 +97,13 @@ function remember(value) { try { sessionStorage.setItem(pendingKey, JSON.stringi
 function forget() { try { sessionStorage.removeItem(pendingKey); } catch {} }
 function pending() { try { return JSON.parse(sessionStorage.getItem(pendingKey)); } catch { return null; } }
 function safeGitHub(value) { try { const url = new URL(value); return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password ? url.href : ''; } catch { return ''; } }
-export async function openPublicationDialog(collectionName, provider) {
+export async function openPublicationDialog(collectionName, provider, openEditors) {
   const dialog = document.querySelector('#share-dialog'), body = document.querySelector('#share-dialog-body'), status = document.querySelector('#share-dialog-status');
   if (!dialog || busy) return;
-  let renderedPublicationState=null;
+  const sequence = ++openSequence;
+  const current = () => sequence === openSequence;
+  dialog.dispatchEvent?.(new CustomEvent('inntake-share-collection', {detail: collectionName}));
+  let renderedPublicationState=null, verifiedLibrary=false;
   body.replaceChildren(); status.textContent = 'Checking sharing settings…';
   document.querySelector('#share-dialog-title').textContent = 'Share ' + collectionName;
   if (!dialog.open) dialog.showModal();
@@ -95,10 +125,13 @@ export async function openPublicationDialog(collectionName, provider) {
       await renderDrive();
       return;
     }
-    activeRoot = await manager.ensureRoot(collectionName);
+    const root = await manager.ensureRoot(collectionName);
+    if (!current()) return;
+    activeRoot = root;
     await render();
   }
   catch (error) {
+    if (!current()) return;
     if (error?.authRequired || error?.status === 401 || error?.status === 404) {
       renderConnectPrompt();
       return;
@@ -107,11 +140,13 @@ export async function openPublicationDialog(collectionName, provider) {
       let privateStatus = null;
       try { privateStatus = await client.getStatus(); }
       catch (statusError) {
+        if (!current()) return;
         if (!statusError?.authRequired && statusError?.status !== 401 && statusError?.status !== 404) {
           status.textContent = 'Connection unavailable. Your sharing settings are saved.';
           return;
         }
       }
+      if (!current()) return;
       if (!privateStatus?.connected || !privateStatus?.binding?.bound || !privateStatus.binding.verified) {
         renderConnectPrompt();
         return;
@@ -123,8 +158,10 @@ export async function openPublicationDialog(collectionName, provider) {
     const library = await readLibrary();
     const rootId = library.settings.collectionIds[collectionName];
     const row = (await drivePublishing.list(library)).find(entry => entry.rootId === rootId);
+    if (!current()) return;
     body.replaceChildren();
     body.append(node('p', 'Share an encrypted copy on Google Drive. Anyone with the full link can read the active items and images in this collection and its subcollections.', 'hint'));
+    body.append(node('p', 'When you publish or update, this browser checks YouTube for missing video thumbnails.', 'hint'));
     body.append(node('p', 'Updates are manual. Manage this link in this browser or remove the shared file in Drive. Stopping cannot recall saved copies.', 'hint'));
     status.textContent = row?.publishedAt ? 'Published · ' + new Date(row.publishedAt).toLocaleString() : '';
     const actions = node('div', undefined, 'publication-actions');
@@ -155,7 +192,7 @@ export async function openPublicationDialog(collectionName, provider) {
     if (row) actions.append(action('Stop sharing', () => drivePublishing.stop(rootId)));
     const github = node('button', 'Use GitHub instead', 'secondary-action');
     github.type = 'button';
-    github.addEventListener('click', () => openPublicationDialog(collectionName, 'github'));
+    github.addEventListener('click', () => openPublicationDialog(collectionName, 'github', openEditors));
     body.append(actions, github);
   }
   async function perform(work, message) {
@@ -163,7 +200,12 @@ export async function openPublicationDialog(collectionName, provider) {
     busy = true; progressLabel=message;progressStarted=Date.now();paintProgress();
     const elapsedTimer=setInterval(paintProgress,1000);
     body.querySelectorAll('button,input,select').forEach(el => { el.disabled = true; });
-    try { await work(); await render(); }
+    try {
+      const result = await work();
+      // The completed publish already verified the binding and final private
+      // sync. Keep the link available without another trip to the service.
+      await render({confirmed: result?.publication?.state === 'published' && result.url ? result : null});
+    }
     catch (error) {
       // Inspect local durable intent, not the broker, before offering a retry.
       try { await render({localOnly:true}); } catch {}
@@ -189,12 +231,7 @@ export async function openPublicationDialog(collectionName, provider) {
     const el = node('button', label, 'secondary-action'); el.type = 'button'; el.addEventListener('click', () => perform(work, message)); return el;
   }
   function copyLink(state) {
-    const copy=node('button','Copy link','secondary-action');copy.type='button';
-    copy.addEventListener('click',()=>{
-      const fallback=()=>{let field=body.querySelector('.publication-copy-link');if(!field){field=node('textarea',undefined,'publication-copy-link');field.readOnly=true;field.setAttribute('aria-label','Full share link');body.append(field);}field.value=state.url;field.focus();field.select();status.textContent='Copy the selected link.';};
-      try {const result=navigator.clipboard?.writeText(state.url);if(!result)fallback();else result.then(()=>{status.textContent='Link copied.';},fallback);}catch{fallback();}
-    });
-    return copy;
+    return copyButton(state.url, body, status);
   }
   function savedState(state,retry=true) {
     status.textContent='Connection unavailable. Your sharing settings are saved.';
@@ -202,23 +239,51 @@ export async function openPublicationDialog(collectionName, provider) {
     if(state.publication?.state==='published'&&state.url)body.append(copyLink(state));
     if(retry)body.append(button('Retry',async()=>{},'Checking sharing settings…'));
   }
-  async function render({localOnly=false}={}) {
+  async function render(options = {}) {
+    await renderPublication(options);
+    if (!current() || !openEditors || !verifiedLibrary || options.localOnly) return;
+    const editors = node('button', 'Editors & activity', 'secondary-action share-editors');
+    editors.type = 'button';
+    editors.addEventListener('click', async () => {
+      if (busy || !current()) return;
+      const root = activeRoot;
+      ++openSequence;
+      try { await openEditors(root); }
+      catch { status.textContent = 'Could not open collaborator controls. Try again.'; }
+    });
+    body.append(editors);
+  }
+  async function renderPublication({localOnly=false,confirmed=null}={}) {
+    const manualCopy = confirmed && body.querySelector('.publication-copy-link');
     body.replaceChildren(); status.textContent = 'Checking sharing settings…';
-    let state = await manager.state(activeRoot);
+    let state = confirmed || await manager.state(activeRoot);
+    if (!current()) return;
     renderedPublicationState=state.publication?.state||null;
     body.append(node('p', 'Share this collection and all its subcollections as an unlisted link. Anyone with the full link can read it.', 'hint'));
     body.append(node('p', 'Stopping or rotating removes the current link for future access. Saved copies and Git history cannot be recalled.', 'hint'));
     if(localOnly){savedState(state,false);return;}
+    if (confirmed && validPublicationBinding(confirmed.binding)) {
+      renderActions(state, confirmed.binding);
+      if (manualCopy?.value === state.url) {
+        body.append(manualCopy);
+        manualCopy.focus();
+        manualCopy.select();
+      }
+      return;
+    }
     let privateStatus;
     try { privateStatus = await client.getStatus(); }
-    catch (error) { if (!error.authRequired && error.status !== 401) {savedState(state);return;} }
-    if (!privateStatus?.binding?.bound || !privateStatus.binding.verified) {
+    catch (error) { if (current() && !error.authRequired && error.status !== 401) {savedState(state);return;} }
+    if (!current()) return;
+    verifiedLibrary = Boolean(privateStatus?.binding?.bound && privateStatus.binding.verified);
+    if (!verifiedLibrary) {
       renderConnectPrompt();
       return;
     }
     let service;
     try { service = await client.getPublicationStatus(); }
     catch (error) {
+      if (!current()) return;
       if (!error.authRequired && error.status !== 401) {savedState(state);return;}
       body.append(node('p', 'Sign in again to continue sharing. Your library and publishing repository are saved.'));
       body.append(button('Connect GitHub', async () => {
@@ -230,6 +295,7 @@ export async function openPublicationDialog(collectionName, provider) {
       status.textContent = '';
       return;
     }
+    if (!current()) return;
     if (!validPublicationBinding(service?.binding)) {
       if(validPublicationBinding(state.binding)&&state.binding.ownerId===service?.githubUser?.id){
         body.append(node('p','Reconnect your publishing repository: '+state.binding.repoFullName,'hint'));
@@ -250,8 +316,11 @@ export async function openPublicationDialog(collectionName, provider) {
       return;
     }
     if (!state.binding) { await manager.adoptBinding(service.binding); state = await manager.state(activeRoot); }
+    if (current()) renderActions(state, service.binding);
+  }
+  function renderActions(state, binding) {
     const row = state.publication;
-    body.append(node('p', 'Publishing to ' + service.binding.repoFullName, 'hint'));
+    body.append(node('p', 'Publishing to ' + binding.repoFullName, 'hint'));
     if (row?.state === 'published') {
       status.textContent = 'Published' + (row.publishedAt ? ' · ' + new Date(row.publishedAt).toLocaleString() : '');
       const actions = node('div', undefined, 'publication-actions');

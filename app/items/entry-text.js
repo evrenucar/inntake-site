@@ -57,11 +57,13 @@
     return generatedHeading(heading, record.url) && !generatedHeading(record.title, record.url)
       ? hydrateGeneratedBody(body, heading, record.title, record.linkPreview?.description) : body;
   }
-  function mapSelection(before, after, position) {
+  function mapSelection(before, after, position, followInsertion = false) {
     let prefix = 0, suffix = 0;
     while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix++;
     while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - 1 - suffix] === after[after.length - 1 - suffix]) suffix++;
-    return position <= prefix ? position : position >= before.length - suffix ? Math.max(prefix, position + after.length - before.length) : prefix;
+    // At the start of a highlighted span, keep new text just outside the selection.
+    if (position < prefix || (position === prefix && !followInsertion)) return position;
+    return position >= before.length - suffix ? Math.max(prefix, position + after.length - before.length) : prefix;
   }
   function projectEntry(source, saved, draft) {
     let body = typeof draft?.body === 'string' ? draft.body : saved.body ?? source.fullText ?? '';

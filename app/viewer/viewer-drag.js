@@ -39,6 +39,15 @@ export function createTouchDragController({
     if (gesture && event.touches.length !== 1) cancel();
   }, {capture: true, passive: true});
 
+  function disarmMovingHold(touch) {
+    if (gesture && !gesture.active && Math.hypot(touch.clientX - gesture.x, touch.clientY - gesture.y) > 6) cancel();
+  }
+  // Some browsers send pointer movement before the first touchmove. A slow
+  // swipe can otherwise lift the card while the finger is already moving.
+  listen(doc, 'pointermove', event => {
+    if (event.pointerType === 'touch' && event.isPrimary) disarmMovingHold(event);
+  }, {capture: true, passive: true});
+
   listen(doc, 'touchmove', event => {
     const held = gesture;
     if (!held) return;
@@ -50,7 +59,7 @@ export function createTouchDragController({
     if (!held.active) {
       // Never cancel native scrolling until the hold lifts; movement beyond jitter disarms it.
       held.point = point(touch, event);
-      if (Math.hypot(touch.clientX - held.x, touch.clientY - held.y) > 6) cancel();
+      disarmMovingHold(touch);
       return;
     }
     event.preventDefault();
@@ -137,6 +146,7 @@ export function createDragController({
   removeFromViewPatch = () => ({}),
   changeItem = async () => false,
   navigationScrollerAt = () => null,
+  libraryScroller = () => null,
   updateDragNavigation = () => {},
   document: doc = globalThis.document,
   window: win = globalThis.window,
@@ -239,7 +249,7 @@ export function createDragController({
 
     function scrollWhileHeld() {
       scrollFrame = 0;
-      const scroller = navigationScrollerAt(lastPoint) || doc.scrollingElement;
+      const scroller = navigationScrollerAt(lastPoint) || libraryScroller() || doc.scrollingElement;
       const bounds = scroller === doc.scrollingElement ? {top: 0, bottom: win.innerHeight} : scroller.getBoundingClientRect();
       const delta = lastPoint.clientY < bounds.top + 30 ? -7 : lastPoint.clientY > bounds.bottom - 30 ? 7 : 0;
       const before = scroller.scrollTop;

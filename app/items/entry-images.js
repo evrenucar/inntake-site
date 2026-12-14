@@ -1,5 +1,39 @@
+import {base64Bytes} from '../storage/base64.js';
 // Image order lives in portable Markdown. Removed/cropped originals stay as assets.
 export const imageMarker = '<!-- inntake:images -->';
+export const isProviderPreview = path => /^https:\/\/i\.ytimg\.com\/vi\/[A-Za-z0-9_-]{11}\/hqdefault\.jpg$/.test(path);
+
+// A direct preview may still display when the local thumbnail cache misses.
+// Prefer a readable image for band detection and editing. Some networks only
+// allow an opaque display, so preserve that as a last resort.
+export function setDirectPreview(image, url, current) {
+  if (!isProviderPreview(url)) return;
+  image.referrerPolicy = 'no-referrer';
+  image.crossOrigin = 'anonymous';
+  const retry = event => {
+    if (!current()) return;
+    event.stopImmediatePropagation();
+    image.removeAttribute('crossorigin');
+    image.src = url;
+  };
+  image.addEventListener('error',retry,{capture:true,once:true});
+  image.addEventListener('load',() => image.removeEventListener('error',retry,true),{once:true});
+  image.src = url;
+}
+
+export async function previewPixels(image) {
+  const {naturalWidth:width, naturalHeight:height} = image;
+  if (!width || !height || width*height > 40_000_000) throw Error('This preview is unavailable.');
+  const canvas = image.ownerDocument.createElement('canvas');
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d').drawImage(image,0,0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/png'));
+    if (!blob || blob.size > 12*1024*1024) throw Error('This preview could not be copied.');
+    return blob;
+  } finally { canvas.width = canvas.height = 1; }
+}
 const imagePattern = /!\[([^\]\r\n]{0,200})\]\(([^\s)]{1,1000})\)/g;
 export function safeImagePath(value) {
   let path = String(value || '').replace(/^\.\.\//, '').replace(/^\/files\//, '');
@@ -34,8 +68,37 @@ export function replaceImageToken(body, token, replacement = '') {
   if (body.slice(token.start, token.end) !== token.markdown) throw Error('This image changed while editing. Try again.');
   return body.slice(0, token.start)+replacement+body.slice(token.end);
 }
+// YouTube's 4:3 thumbnails can contain a 16:9 picture between two black bands.
+// Check the decoded preview once, including the inside edge of both bands, so
+// true 4:3 videos and custom artwork keep their shape. Never rewrite the asset.
+export function fitVideoThumbnail(image) {
+  const {naturalWidth: width, naturalHeight: height} = image;
+  let padded = false;
+  if (width >= 120 && height >= 90 && Math.abs(width / height - 4 / 3) < .01) {
+    try {
+      const sample = image.ownerDocument.createElement('canvas');
+      sample.width = 32;
+      sample.height = 24;
+      const context = sample.getContext('2d');
+      context.drawImage(image, 0, 0, 32, 24);
+      const {data} = context.getImageData(0, 0, 32, 24);
+      const dark = row => {
+        let total = 0;
+        for (let i = row * 128; i < (row + 1) * 128; i += 4) {
+          if (data[i + 3] < 250) return false;
+          total += Math.max(data[i], data[i + 1], data[i + 2]);
+        }
+        return total / 32 <= 12;
+      };
+      padded = [0, 1, 2, 21, 22, 23].every(dark) && !dark(3) && !dark(20);
+    } catch { /* An opaque image is safe to show at its original ratio. */ }
+  }
+  image.classList.toggle('youtube-letterbox', padded);
+  return padded ? 16 / 9 : width / height;
+}
+
 // Reuse the image's existing decode; a single preview should not crop the crop again.
-export function followEntryImageAspect(image, frame) {
+export function followEntryImageAspect(image, frame, videoThumbnail = false) {
   frame.classList.add('entry-natural-preview');
   frame._entryPreviewOwner=image;
   let ratio;
@@ -43,7 +106,7 @@ export function followEntryImageAspect(image, frame) {
     if(frame._entryPreviewOwner!==image)return;
     const width = image.naturalWidth, height = image.naturalHeight;
     if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return;
-    const next = width / height;
+    const next = videoThumbnail ? fitVideoThumbnail(image) : width / height;
     if (next === ratio) return;
     ratio = next;
     frame.style.setProperty('--entry-preview-ratio', String(next));
@@ -51,7 +114,13 @@ export function followEntryImageAspect(image, frame) {
   image.addEventListener('load', update);
   if (image.complete) update();
 }
-export function renderEntryGallery(source, {images = entryImages(source), onOpen, setImage, frame} = {}) {
+// Use the same composition rule on cards and in the full-size viewer.
+export function galleryLayout(ratios) {
+  if (ratios.length === 1) return 'single';
+  return ratios.length && ratios.every(ratio => Number.isFinite(ratio) && ratio > 1.15) ? 'stack' : 'mosaic';
+}
+
+export function renderEntryGallery(source, {images = entryImages(source), onOpen, setImage, frame, videoThumbnail} = {}) {
   const gallery = document.createElement('div'); gallery.className = 'entry-gallery';
   const visible = images.slice(0,4), previewFrame = frame || gallery;
   previewFrame._entryPreviewOwner=gallery;
@@ -68,7 +137,7 @@ export function renderEntryGallery(source, {images = entryImages(source), onOpen
   let composition;
   const compose = () => {
     if(previewFrame._entryPreviewOwner!==gallery)return;
-    if(!ratios.every(ratio=>Number.isFinite(ratio)&&ratio>1.15)){
+    if(galleryLayout(ratios)!=='stack'){
       if(gallery.dataset.layout==='stack')clearNatural();
       gallery.dataset.layout='mosaic';composition=null;return;
     }
@@ -84,9 +153,15 @@ export function renderEntryGallery(source, {images = entryImages(source), onOpen
     const button=document.createElement('button');button.type='button';button.className='entry-gallery-item';button.setAttribute('aria-label',`View image ${index+1} of ${images.length}`);
     buttons.push(button);
     const image=document.createElement('img');image.alt=attachment.title || source.title || 'Saved image';image.loading='lazy';image.decoding='async';image.draggable=false;
-    if(visible.length===1)followEntryImageAspect(image,previewFrame);
+    const isThumbnail = videoThumbnail?.(attachment.path);
+    if(visible.length===1)followEntryImageAspect(image,previewFrame,isThumbnail);
     else {
-      const loaded=()=>{const {naturalWidth:width,naturalHeight:height}=image;ratios[index]=width>0&&height>0&&Number.isFinite(width)&&Number.isFinite(height)?width/height:null;compose();};
+      const loaded=()=>{
+        const {naturalWidth:width,naturalHeight:height}=image;
+        ratios[index]=width>0&&height>0&&Number.isFinite(width)&&Number.isFinite(height)
+          ? (isThumbnail ? fitVideoThumbnail(image) : width/height) : null;
+        compose();
+      };
       image.addEventListener('load',loaded);image.addEventListener('error',()=>{ratios[index]=null;compose();});
       if(image.complete)loaded();
     }
@@ -96,18 +171,41 @@ export function renderEntryGallery(source, {images = entryImages(source), onOpen
   });
   return gallery;
 }
+// Crop coordinates are normalized to the image; handles never cross or escape it.
+export function moveCropRect(rect, handle, dx, dy) {
+  const min=.02,clamp=(value,low,high)=>Math.max(low,Math.min(high,value));
+  if(handle==='move')return {...rect,x:clamp(rect.x+dx,0,1-rect.width),y:clamp(rect.y+dy,0,1-rect.height)};
+  let left=rect.x,top=rect.y,right=rect.x+rect.width,bottom=rect.y+rect.height;
+  if(handle.includes('w'))left=clamp(left+dx,0,right-min);
+  if(handle.includes('e'))right=clamp(right+dx,left+min,1);
+  if(handle.includes('n'))top=clamp(top+dy,0,bottom-min);
+  if(handle.includes('s'))bottom=clamp(bottom+dy,top+min,1);
+  return {x:left,y:top,width:right-left,height:bottom-top};
+}
 export function normalizedCrop(rect) {
   const x = Math.max(0, Math.min(.99, Number(rect.x))), y = Math.max(0, Math.min(.99, Number(rect.y)));
   const width = Math.max(.01, Math.min(1-x, Number(rect.width))), height = Math.max(.01, Math.min(1-y, Number(rect.height)));
   if (![x,y,width,height].every(Number.isFinite)) throw Error('Choose a valid crop.');
   return {x,y,width,height};
 }
+// Use the very same pixel boundaries for the live size and saved canvas.
+// Rounding an edge of a tiny image can otherwise start beyond its last pixel.
+export function cropPixels(rect, width, height) {
+  const crop = normalizedCrop(rect);
+  const x = Math.min(width-1, Math.round(crop.x*width));
+  const y = Math.min(height-1, Math.round(crop.y*height));
+  return {
+    x, y,
+    width:Math.max(1, Math.min(width-x, Math.round(crop.width*width))),
+    height:Math.max(1, Math.min(height-y, Math.round(crop.height*height))),
+  };
+}
 // Legacy captures can be in-memory data URLs; decoding locally avoids CSP/network fetch.
 export async function readEditorImageBlob(value, network=globalThis.fetch?.bind(globalThis)) {
   if(typeof value==='string' && value.startsWith('data:')){
     const match=/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+=*)$/.exec(value);
     if(!match || value.length>16_800_000)throw Error('Choose a valid saved image up to 12 MiB.');
-    const bytes=Uint8Array.from(atob(match[2]),char=>char.charCodeAt(0));
+    const bytes=base64Bytes(match[2]);
     if(!bytes.length || bytes.length>12*1024*1024)throw Error('Choose a valid saved image up to 12 MiB.');
     return new Blob([bytes],{type:match[1]});
   }
@@ -135,11 +233,49 @@ export async function cropImageBlob(blob, rect, {decode = decodeCropImage, canva
   const bitmap=await decode(blob);let target;
   try {
     if (!(bitmap.width>0 && bitmap.height>0) || bitmap.width*bitmap.height>40_000_000) throw Error('Image dimensions are too large to crop.');
-    const crop=normalizedCrop(rect),sx=Math.round(crop.x*bitmap.width),sy=Math.round(crop.y*bitmap.height),sw=Math.max(1,Math.min(bitmap.width-sx,Math.round(crop.width*bitmap.width))),sh=Math.max(1,Math.min(bitmap.height-sy,Math.round(crop.height*bitmap.height)));
+    const {x:sx,y:sy,width:sw,height:sh}=cropPixels(rect,bitmap.width,bitmap.height);
     target=canvas?canvas(sw,sh):Object.assign(document.createElement('canvas'),{width:sw,height:sh});
     target.getContext('2d').drawImage(bitmap.image || bitmap,sx,sy,sw,sh,0,0,sw,sh);
     const result=target.convertToBlob?await target.convertToBlob({type:'image/png'}):await new Promise(resolve=>target.toBlob(resolve,'image/png'));
     if(!result || result.size>12*1024*1024)throw Error('The cropped image is too large. Choose a smaller crop.');
     return result;
   } finally {bitmap.close?.();if(target){target.width=1;target.height=1;}}
+}
+
+// A touch release is a clipboard gesture on mobile browsers. Cancel when
+// scrolling or pinching, and suppress the synthetic click following a hold.
+export function bindImageCopy(element, copy, {hold = true} = {}) {
+  let touch = null, suppressUntil = 0;
+  element.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (touch) return;
+    if (event.pointerType === 'touch' && Date.now() < suppressUntil) return;
+    copy();
+  });
+  if (!hold) return;
+  element.addEventListener('pointerdown', event => {
+    suppressUntil = 0;
+    touch = !touch && event.pointerType !== 'mouse' && event.button === 0
+      ? {id:event.pointerId, x:event.clientX, y:event.clientY, time:Date.now()} : null;
+  });
+  element.addEventListener('pointermove', event => {
+    if (touch && Math.hypot(event.clientX-touch.x, event.clientY-touch.y) > 8) touch = null;
+  });
+  element.addEventListener('pointercancel', () => { touch = null; });
+  element.addEventListener('pointerup', event => {
+    const held = touch?.id === event.pointerId && Date.now() - touch.time >= 480;
+    touch = null;
+    if (!held) return;
+    suppressUntil = Date.now() + 700;
+    event.preventDefault();
+    event.stopPropagation();
+    copy();
+  });
+  element.addEventListener('click', event => {
+    if (event.detail && Date.now() < suppressUntil) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
 }

@@ -657,6 +657,16 @@ export function mountGitHubConnect(container, {
   return {
     refresh,
     manualSync,
+    // A pull may check an existing connection, but must never adopt a library
+    // or apply conflict choices that are waiting for confirmation in Settings.
+    refreshConnected() {
+      const {connected, binding} = state.serviceStatus || {};
+      if (!isEnabled() || !connected || !binding?.bound || !binding.verified) return null;
+      if (state.busy) return {pending: true};
+      if (state.conflicts.length || ['auth', 'workspace', 'conflict'].includes(state.issue)) return {pause: true};
+      // Check the remote now without enabling manual setup or owner adoption.
+      return performSync(syncContext, false, null, {forceCheck:true});
+    },
     scheduler,
     getStatus: () => state.serviceStatus,
     isBusy: () => state.busy,

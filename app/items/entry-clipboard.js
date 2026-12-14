@@ -1,3 +1,5 @@
+import {base64Bytes} from '../storage/base64.js';
+
 // Clipboard HTML is transport only. No incoming HTML is inserted or rendered.
 const kinds=new Set(['image/png','image/jpeg','image/webp','image/gif']);
 const maxBytes=12*1024*1024,maxText=200000,maxImages=12,maxHTML=48*1024*1024;
@@ -10,7 +12,7 @@ function imageInfo(dataURL,title='Image'){
   return {type:match[1],encoded:match[2],size,name:String(title||'Image').slice(0,200)};
 }
 export function clipboardImage(dataURL,title='Image'){
-  const info=imageInfo(dataURL,title),binary=atob(info.encoded),bytes=new Uint8Array(binary.length);for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
+  const info=imageInfo(dataURL,title),bytes=base64Bytes(info.encoded);
   return new File([bytes],info.name,{type:info.type});
 }
 
@@ -37,7 +39,7 @@ export function readRichClipboard(html){
   for(const match of html.matchAll(/<div\b[^>]*>/gi)){
     const tag=match[0];if(attribute(tag,'data-inntake-clipboard')!=='1')continue;
     const payload=attribute(tag,'data-inntake-payload');if(!payload||!/^[A-Za-z0-9+/=]+$/.test(payload))return null;
-    try {const binary=atob(payload),bytes=new Uint8Array(binary.length);for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));if(value.version!==1)return null;return validateClipboardBlocks(value.blocks);}catch{return null;}
+    try {const bytes=base64Bytes(payload);const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));if(value.version!==1)return null;return validateClipboardBlocks(value.blocks);}catch{return null;}
   }return null;
 }
 

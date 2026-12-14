@@ -333,12 +333,13 @@ export function createGoogleDriveAdapter({
     },
 
     // Public Drive shares are always client-side E2EE and stored outside the private folder.
-    async publishPublicShare({snapshot, shareId, key, existingFileId = null, baseUrl, beforeSharing}) {
+    async publishPublicShare({snapshot, shareId, key, existingFileId = null, baseUrl, beforeSharing, beforeWrite}) {
       if (!SHARE_ID_PATTERN.test(shareId)) throw Error('Invalid share ID.');
       const sealed = await sealShare(snapshot, key, shareId);
       let file;
       if (existingFileId) {
         file = await checkShare(existingFileId, shareId);
+        await beforeWrite?.();
         await api(`${DRIVE_UPLOAD}/files/${file.id}?uploadType=media&fields=id`, {
           method: 'PATCH', headers: {'Content-Type': 'application/octet-stream'}, body: sealed,
         });
@@ -347,6 +348,7 @@ export function createGoogleDriveAdapter({
           name: `inntake-share-${shareId}.bin`,
           appProperties: {inntakePublicShare: shareId},
         }, sealed, 'application/octet-stream');
+        await beforeWrite?.();
         file = await api(`${DRIVE_UPLOAD}/files?uploadType=multipart&fields=id,resourceKey`, {
           method: 'POST', headers: {'Content-Type': `multipart/related; boundary=${boundary}`}, body,
         });
@@ -354,6 +356,7 @@ export function createGoogleDriveAdapter({
         await beforeSharing?.(file.id);
       }
       if (!file.permissions?.some(p => p.type === 'anyone' && p.role === 'reader')) {
+        await beforeWrite?.();
         await api(`${DRIVE_API}/files/${file.id}/permissions`, {
           method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({role: 'reader', type: 'anyone', allowFileDiscovery: false}),

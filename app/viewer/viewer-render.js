@@ -1,9 +1,13 @@
 import {entryLinkInfo} from '../items/entry-links.js';
-import {entryImages, renderEntryGallery, followEntryImageAspect, imageMarker} from '../items/entry-images.js';
-import {resolveEntryReference} from '../items/entry-reference.js';
+import {entryImages, renderEntryGallery, followEntryImageAspect, fitVideoThumbnail, imageMarker, readEditorImageBlob,
+  cropImageBlob, bindImageCopy, isProviderPreview, previewPixels} from '../items/entry-images.js';
+import {cardPreviewText, entryPlainText} from '../items/entry-presentation.js';
+import {entryReference, resolveEntryReference} from '../items/entry-reference.js';
 import {videoStart, timeLabel} from './viewer-player.js';
+import {collectionVideos, createCollectionPlayer} from './collection-player.js';
 
 function httpUrl(value) {
+  if (!value) return null;
   try {
     const url = new URL(value);
     return ['https:', 'http:'].includes(url.protocol) ? url : null;
@@ -11,6 +15,26 @@ function httpUrl(value) {
 }
 
 const defaultEntryProjectionCache = new WeakMap();
+
+// Use the original saved address, including video timestamps and fragments.
+// The list of secondary source URLs can include an image's attribution.
+export function cardCopyTarget(source) {
+  const declared = [source.url, ...(source.sourceType === 'image' ? [] : source.urls || [])];
+  const link = declared.find(value => typeof value === 'string' && !/[\r\n]/.test(value.trim()) && httpUrl(value));
+  if (link) return {kind:'link', url:link.trim()};
+  if (source.images?.length) return {kind:'image', image:source.images[0]};
+  const bare = String(source.title || '').trim();
+  if (/^https?:\/\/\S+$/i.test(bare) && httpUrl(bare)) return {kind:'link', url:bare};
+  // A pasted link can also be the entire note in a legacy text capture.
+  // Do not turn links mentioned in a longer piece of writing into its target.
+  if (/https?:\/\//i.test(source.fullText)) {
+    const body = source.fullText.split(/^##\s+(?:sources?(?: and provenance)?|provenance)\s*$/im, 1)[0]
+      .replace(/^\s*#[ \t]+[^\n]*\n/, '').replace(/^##[ \t]+User notes\s*$/im, '').trim();
+    const only = /^<?(https?:\/\/[^\s<>]+)>?$/i.exec(body)?.[1];
+    if (only && httpUrl(only)) return {kind:'link', url:only};
+  }
+  return {kind:'text'};
+}
 
 export function hasCardExternalTarget(source, {browserLocalViewer = false, localPath} = {}) {
   return Boolean(
@@ -53,8 +77,10 @@ export function sourceSearchText(source, item = {}, cache = null) {
       && cached.fullText === source.fullText && cached.notes === item.notes && cached.collection === item.collection) {
     return cached.text;
   }
+  // An opaque UUID can contain a date, number or short word by accident.
+  // Full and compact IDs are resolved separately. Keep descriptive legacy IDs.
   const text = [
-    source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description,
+    entryReference(source) ? '' : source.id, source.title, source.summary, source.linkPreview?.title, source.linkPreview?.description,
     source.url, ...source.tags || [], ...(source.userNotes || []).map(note => note.text),
     item.notes, item.collection, item.strengths, item.limitations, source.fullText, ...source.urls || [],
   ].join(' ').toLowerCase();
@@ -63,6 +89,35 @@ export function sourceSearchText(source, item = {}, cache = null) {
     fullText: source.fullText, notes: item.notes, collection: item.collection, text,
   });
   return text;
+}
+
+// Offscreen does not imply idle. Keep a card's actual DOM while any of its
+// controls, a selection, the editor, a gesture or a pending save depends on it.
+export function canDeferCard(card, {state, videoPlayer, pendingArchives, pendingImpacts, refreshingVideoTitles}) {
+  const id = card.dataset.sourceId;
+  if (card === videoPlayer.activeVideo?.card || state.editing?.id === id || state.draggingItem === id ||
+      state.itemMutationInFlight?.id === id || pendingArchives.has(id) || pendingImpacts.has(id) ||
+      refreshingVideoTitles.has(id) || card.contains(card.ownerDocument.activeElement) ||
+      card.matches(':active') || card.querySelector('details[open],iframe')) return false;
+  const selection = card.ownerDocument.getSelection();
+  return !selection || selection.isCollapsed || !selection.containsNode(card, true);
+}
+
+// Choose an actual card rather than hit-testing a point that may fall in a
+// column gutter. Ignore the observer's overscan area and stale notifications.
+export function jumpAnchor(entries, cards, viewportHeight) {
+  let best = null, distance = Infinity;
+  for (const entry of entries) {
+    const {target, isIntersecting, boundingClientRect: rect} = entry;
+    if (!isIntersecting || !target.dataset.deferred || target.parentNode !== cards ||
+        rect.bottom <= 0 || rect.top >= viewportHeight) continue;
+    const offset = Math.abs((rect.top + rect.bottom - viewportHeight) / 2);
+    if (offset < distance || offset === distance && rect.left < best.boundingClientRect.left) {
+      best = entry;
+      distance = offset;
+    }
+  }
+  return best;
 }
 
 export function createViewerRenderer({
@@ -255,16 +310,12 @@ export function createViewerRenderer({
   const hasExternalTarget = source => hasCardExternalTarget(source, {browserLocalViewer, localPath});
   const searchTextFor = (source, item = itemData(source)) => sourceSearchText(source, item, searchTextCache);
 
-  function compareSources(a, b) {
-    const mode = query('#sort-by').value;
-    const id = titleOrder.compare(a.id, b.id);
-    const date = (Date.parse(a.addedAt) || 0) - (Date.parse(b.addedAt) || 0);
+  function compareSources(a, b, mode) {
     if (mode === 'core' && itemData(a).core !== itemData(b).core) return itemData(a).core ? -1 : 1;
-    if (mode === 'updated') return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) || id;
-    if (mode === 'oldest') return date || id;
-    if (mode === 'az') return titleOrder.compare(a.title, b.title) || id;
-    if (mode === 'za') return titleOrder.compare(b.title, a.title) || id;
-    if (mode === 'category') return titleOrder.compare(itemData(a).category, itemData(b).category) || titleOrder.compare(a.title, b.title) || id;
+    if (mode === 'updated') return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0) || titleOrder.compare(a.id, b.id);
+    if (mode === 'az') return titleOrder.compare(a.title, b.title) || titleOrder.compare(a.id, b.id);
+    if (mode === 'za') return titleOrder.compare(b.title, a.title) || titleOrder.compare(a.id, b.id);
+    if (mode === 'category') return titleOrder.compare(itemData(a).category, itemData(b).category) || titleOrder.compare(a.title, b.title) || titleOrder.compare(a.id, b.id);
     if (mode === 'impact-high' || mode === 'impact-low') {
       const first = itemData(a).impact ?? null;
       const second = itemData(b).impact ?? null;
@@ -272,7 +323,8 @@ export function createViewerRenderer({
       if (second === null && first !== null) return -1;
       if (first !== second) return mode === 'impact-high' ? second - first : first - second;
     }
-    return -date || -id;
+    const order = (Date.parse(a.addedAt) || 0) - (Date.parse(b.addedAt) || 0) || titleOrder.compare(a.id, b.id);
+    return mode === 'oldest' ? order : -order;
   }
 
   function dot(category) {
@@ -321,50 +373,67 @@ export function createViewerRenderer({
     return link;
   }
 
-  function copyKind(source) {
-    if (youtubeVideoId(source.url)) return 'link';
-    if (source.images?.length) return 'image';
-    return webLink(source.url) ? 'link' : 'text';
+  function copyKind(source) { return cardCopyTarget(source).kind; }
+
+  async function resolveFullImage(path) {
+    if (isProviderPreview(path)) {
+      if (isReadOnly()) return null;
+      let cached;
+      try { cached = await win?.inntakeRemoteThumbnailUrl?.(path); } catch {}
+      return cached || (nav.onLine === false ? null : path);
+    }
+    return resolvedLocalPath(path);
   }
 
-  function contextCopyButton(source, className = '') {
-    const kind = copyKind(source);
+  async function copyImage(attachment, image) {
+    if (typeof ClipboardItem === 'undefined' || !nav.clipboard?.write) throw Error('Image clipboard unavailable');
+    // Pass the promise inside the user gesture, including on iOS Safari.
+    const png = (async () => {
+      if (isProviderPreview(attachment.path) && image?.naturalWidth) return previewPixels(image);
+      const path = await resolveFullImage(attachment.path);
+      const blob = await readEditorImageBlob(path);
+      return blob.type === 'image/png' ? blob : cropImageBlob(blob, {x:0, y:0, width:1, height:1});
+    })();
+    png.catch(() => {}); // Clipboard access may be refused before the promise is read.
+    await nav.clipboard.write([new ClipboardItem({'image/png': png})]);
+  }
+
+  async function copySingleImage(attachment, image) {
+    try { await copyImage(attachment,image); successStatus('Image copied.'); }
+    catch { actionStatus('Could not copy this image. Check clipboard access or open the original.'); }
+  }
+
+  function contextCopyButton(source, className = '', readText, explicit) {
+    const target = explicit || cardCopyTarget(source);
+    const {kind} = target;
     const button = element('button', 'context-copy ' + className, '⧉');
     button.type = 'button';
-    button.title = `Copy ${kind}`;
-    button.setAttribute('aria-label', `Copy ${kind} for ${source.title}`);
+    button.dataset.copyKind = kind;
+    button.title = 'Copy ' + kind;
+    button.setAttribute('aria-label', 'Copy ' + kind + ' for ' + source.title);
+    let timer, previousLabel;
     button.addEventListener('click', async () => {
       try {
-        if (kind === 'image') {
-          if (typeof ClipboardItem === 'undefined') throw new Error('Image clipboard unavailable');
-          // Supply the promise synchronously so clipboard permission retains the click gesture.
-          const png = (async () => {
-            const path = await resolvedLocalPath(source.images[0].path);
-            if (!path) throw new Error('Image unavailable');
-            const response = await fetch(path);
-            if (!response.ok) throw new Error('Image unavailable');
-            const blob = await response.blob();
-            if (blob.type === 'image/png') return blob;
-            const bitmap = await createImageBitmap(blob);
-            const canvas = doc.createElement('canvas');
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            canvas.getContext('2d').drawImage(bitmap, 0, 0);
-            bitmap.close();
-            return new Promise((resolve, reject) => canvas.toBlob(result => result ? resolve(result) : reject(new Error('Image conversion failed')), 'image/png'));
-          })();
-          await nav.clipboard.write([new ClipboardItem({'image/png': png})]);
-        } else {
-          await nav.clipboard.writeText(kind === 'link' ? source.url : source.fullText || itemData(source).notes || source.summary || source.title);
+        if (kind === 'image') await copyImage(target.image);
+        else if (kind === 'link') await nav.clipboard.writeText(target.url);
+        else {
+          const text = readText ? readText() : entryPlainText(source.fullText || itemData(source).notes, source);
+          await nav.clipboard.writeText(text || source.title);
         }
-        const previousLabel = button.textContent;
+        clearTimeout(timer);
+        previousLabel ??= button.textContent;
         button.textContent = previousLabel.length > 2 ? 'Copied' : '✓';
-        button.title = `${kind[0].toUpperCase() + kind.slice(1)} copied`;
-        successStatus(`${kind[0].toUpperCase() + kind.slice(1)} copied.`);
-        setTimeout(() => { button.textContent = previousLabel; button.title = `Copy ${kind}`; }, 1500);
-      } catch { actionStatus(`Could not copy this ${kind}. Check browser clipboard access and try again.`); }
+        button.title = kind[0].toUpperCase() + kind.slice(1) + ' copied';
+        successStatus(button.title + '.');
+        timer = setTimeout(() => { button.textContent = previousLabel; button.title = 'Copy ' + kind; }, 1500);
+      } catch { actionStatus('Could not copy this ' + kind + '. Check browser clipboard access and try again.'); }
     });
     return button;
+  }
+
+  function copyCardText(source) {
+    const {title, body} = project(source);
+    return entryPlainText(body, {...source, title});
   }
 
   function copyLinkButton(source) {
@@ -419,7 +488,6 @@ export function createViewerRenderer({
   function archiveButton(source) {
     const archived = itemData(source).archived;
     const button = element('button', 'edit-button', archived ? 'Restore' : 'Archive');
-    button.setAttribute('aria-label', `${archived ? 'Restore' : 'Archive'} ${source.id}`);
     button.disabled = pendingArchives.has(source.id);
     button.addEventListener('click', async () => {
       if (drafts.has(source.id)) {
@@ -468,22 +536,15 @@ export function createViewerRenderer({
   }
 
   function editButton(source) {
-    const button = element('button', 'edit-button', isReadOnly() ? 'Read note' : 'Notes / edit');
-    button.setAttribute('aria-label', `Edit ${source.id}`);
+    const button = element('button', 'edit-button', isReadOnly() ? 'Read note' : 'Edit note');
     button.addEventListener('click', () => openEditor(source));
     return button;
   }
 
-  function impactControl(source) {
-    if (isReadOnly()) return element('span');
-    const current = itemData(source).impact ?? null;
-    const label = project(source).title || source.title || 'item';
+  let impactTemplate;
+  function makeImpactSelect() {
     const select = element('select', 'impact-score');
     select.title = 'Impact (0–7)';
-    select.setAttribute('aria-label', `Impact for ${label}`);
-    select.dataset.empty = String(current === null);
-    select.style.backgroundColor = current === null ? '' : impactColors[current];
-    select.disabled = pendingImpacts.has(source.id);
     for (const value of [null, 0, 1, 2, 3, 4, 5, 6, 7]) {
       const option = element('option', '', value === null ? 'NA' : String(value));
       option.value = value === null ? '' : String(value);
@@ -493,6 +554,19 @@ export function createViewerRenderer({
       }
       select.append(option);
     }
+    return select;
+  }
+
+  function impactControl(source) {
+    if (isReadOnly()) return element('span');
+    const current = itemData(source).impact ?? null;
+    const label = project(source).title || source.title || 'item';
+    impactTemplate ??= makeImpactSelect();
+    const select = impactTemplate.cloneNode(true);
+    select.setAttribute('aria-label', `Impact for ${label}`);
+    select.dataset.empty = String(current === null);
+    select.style.backgroundColor = current === null ? '' : impactColors[current];
+    select.disabled = pendingImpacts.has(source.id);
     select.value = current === null ? '' : String(current);
     select.addEventListener('change', async () => {
       if (drafts.has(source.id)) {
@@ -587,7 +661,7 @@ export function createViewerRenderer({
     const links = element('section', 'source-links');
     links.append(element('h3', '', 'Originals & attachments'));
     links.append(sourceLink({path: source.path}, 'Open Markdown entry ↗'));
-    const copy = contextCopyButton({...source, url: null, images: []});
+    const copy = contextCopyButton(source, '', () => source.fullText, {kind:'text'});
     copy.textContent = 'Copy full note';
     links.append(copy);
     for (const url of source.urls || []) links.append(sourceLink({url}, url));
@@ -645,7 +719,7 @@ export function createViewerRenderer({
       let original = sourceLink(images[0], 'Open image ↗');
       const copySlot = element('span');
       function updateImageActions() {
-        const copy = contextCopyButton({...source, url: null, images: [images[selected]]});
+        const copy = contextCopyButton(source, '', null, {kind:'image', image:images[selected]});
         copy.textContent = 'Copy image';
         copySlot.replaceChildren(copy);
         const next = sourceLink(images[selected], 'Open image ↗');
@@ -713,8 +787,29 @@ export function createViewerRenderer({
 
   function activeEntryImages(source) { return entryImages(source, project(source).body); }
 
+  // Encrypted shares have anonymous image paths. Only consider an unmanaged
+  // share preview or a provider thumbnail, never a user's edited replacement.
+  function isVideoThumbnail(path, managed) {
+    return !path || /\/youtube-thumb\.(?:png|jpe?g|webp)$/i.test(path) || (!managed && isReadOnly());
+  }
+  function videoThumbnail(source, image) {
+    return Boolean(youtubeVideoId(source.url)) &&
+      (image.derived || isVideoThumbnail(image.path, project(source).body.includes(imageMarker)));
+  }
+
+  const playButton = query('#play-collection');
+  const collectionPlayer = playButton && createCollectionPlayer({
+    button:playButton, dialog:query('#collection-player'), videoPlayer, element, setSavedImage,
+    lazyPreviewObserver, document:doc, window:win,
+    getPreview(source) {
+      const {title, body} = project(source);
+      const path = activeEntryImages(source)[0]?.path;
+      return {title:title || source.title || 'YouTube video', path, provider:isVideoThumbnail(path, body.includes(imageMarker))};
+    },
+  });
+
   function cardMediaKey(source) {
-    return JSON.stringify([source.url, project(source).body.includes(imageMarker), activeEntryImages(source).map(({path, title}) => [path, title])]);
+    return JSON.stringify([source.url, source.urls, project(source).body.includes(imageMarker), activeEntryImages(source).map(({path, title}) => [path, title])]);
   }
 
   function refreshCardImages(card, source) {
@@ -735,14 +830,15 @@ export function createViewerRenderer({
     const media = element('div', 'card-media' + (!images.length && !allowProvider ? ' media-without-image' : ''));
     if (video) {
       if (images.length > 1) {
-        media.append(renderEntryGallery(source, {images, frame:media, onOpen:()=>openEditor(source), setImage:(image,path)=>setSavedImage(image,path)}));
+        media.append(renderEntryGallery(source, {images, frame:media, onOpen:()=>openEditor(source), setImage:(image,path)=>setSavedImage(image,path),
+          videoThumbnail:path=>isVideoThumbnail(path, managed)}));
       } else if (images.length || allowProvider) {
         const image = element('img', 'photo video-thumbnail');
         image.alt = `YouTube video: ${project(source).title}`;
         image.referrerPolicy = 'no-referrer';
         image.draggable = false;
         setSavedImage(image, images[0]?.path || null, {entryId: source.id, fallback: allowProvider ? `https://i.ytimg.com/vi/${video}/hqdefault.jpg` : null});
-        if (images.length) followEntryImageAspect(image, media);
+        followEntryImageAspect(image, media, isVideoThumbnail(images[0]?.path, managed));
         image.addEventListener('error', () => { image.hidden = true; }, {once: true});
         media.append(image);
       }
@@ -757,14 +853,26 @@ export function createViewerRenderer({
     const copySource = {...source, images};
     // The entry's web target is distinct from its saved thumbnail/image file.
     const target = webLink(source.url) ? source : webLink(images[0]?.url) ? {...images[0], title: source.title} : null;
-    const open = target ? externalButton(target, 'media-external') : element('button', 'external-link media-external', '⛶');
-    if (!target) {
+    const viewerImages = images.length ? images : video && allowProvider
+      ? [{path:'https://i.ytimg.com/vi/' + video + '/hqdefault.jpg', title:source.title, derived:true}] : [];
+    if (target) media.append(externalButton(target, 'media-external'));
+    if (viewerImages.length) {
+      const open = element('button', 'external-link media-external' + (target ? ' media-enlarge' : ''), '⛶');
       open.type = 'button';
       open.title = 'Open image viewer';
       open.setAttribute('aria-label', `Open image viewer: ${source.title}`);
-      open.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openImageViewer({...source, images}); });
+      open.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        openImageViewer({...source, title:project(source).title, images:viewerImages});
+      });
+      media.append(open);
+      // The card itself already uses touch-and-hold to initiate a drag.
+      media.querySelectorAll('.entry-gallery-item,.video-thumbnail').forEach((item, index) => {
+        bindImageCopy(item, () => copySingleImage(viewerImages[index],item.querySelector('img') || item), {hold:false});
+      });
     }
-    media.append(open, contextCopyButton(copySource, 'media-copy'));
+    media.append(contextCopyButton(copySource, 'media-copy'));
     card.insertBefore(media, card.firstChild);
   }
 
@@ -785,6 +893,7 @@ export function createViewerRenderer({
     const image = element('img');
     image.alt = '';
     image.referrerPolicy = 'no-referrer';
+    if (video && isVideoThumbnail(images[0]?.path, managed)) image.addEventListener('load', () => fitVideoThumbnail(image));
     setSavedImage(image, images[0]?.path || null, {entryId: source.id, fallback: video && !managed && !isReadOnly() ? `https://i.ytimg.com/vi/${video}/hqdefault.jpg` : null});
     image.addEventListener('error', () => { button.hidden = true; }, {once: true});
     button.append(image);
@@ -795,7 +904,7 @@ export function createViewerRenderer({
   function contentActions(source) {
     const actions = element('div', 'content-actions');
     if (youtubeVideoId(source.url) || activeEntryImages(source).length) { actions.hidden = true; return actions; }
-    actions.append(contextCopyButton({...source, title: project(source).title, url: null, urls: [], fullText: project(source).body, images: []}, 'content-copy'));
+    actions.append(contextCopyButton({...source, title: project(source).title, images: []}, 'content-copy', () => copyCardText(source)));
     if (webLink(source.url)) actions.append(externalButton(source, 'content-open'));
     return actions;
   }
@@ -811,9 +920,9 @@ export function createViewerRenderer({
       if (meta && hasExternalTarget(source)) {
         if (!ext) { ext = externalButton({...source, title: projected.title}); meta.append(ext); }
       } else { ext?.remove(); ext = null; }
-      const current = card.querySelector('.card-copy'), key = JSON.stringify([projected.title, projected.body, source.url]);
-      if (card._textCopyKey !== key) {
-        const fresh = contextCopyButton({...source, title: projected.title, fullText: projected.body, images: []}, 'card-copy');
+      const current = card.querySelector('.card-copy'), key = cardCopyTarget({...source, images:[]}).url || '';
+      if (!current || card._textCopyKey !== key) {
+        const fresh = contextCopyButton({...source, title: projected.title, images: []}, 'card-copy', () => copyCardText(source));
         if (current) current.replaceWith(fresh);
         else if (meta) { if (ext) ext.before(fresh); else meta.append(fresh); }
         else card.append(fresh);
@@ -822,20 +931,29 @@ export function createViewerRenderer({
         if (ext) ext.before(current); else meta.append(current);
       }
     }
-    const hasPdf = (source.attachments || []).some(att => /\.pdf$/i.test(att.path || ''));
-    const sourceLabel = meta?.querySelector('.source-label');
-    if (sourceLabel) sourceLabel.textContent = video ? 'YouTube' : webLink(source.url)?.hostname.replace(/^www\./, '') || (liveImages.length ? 'Image' : hasPdf ? 'PDF' : 'Note');
-    syncPlaylistBadge(meta, source, video, sourceLabel);
+    refreshSourceLabel(meta, source, video, liveImages);
     const actions = card.querySelector(':scope > .content-actions');
-    const actionKey = JSON.stringify([source.url, liveImages.length, projected.title, projected.body]);
+    const actionKey = JSON.stringify([cardCopyTarget(source).url, liveImages.length]);
     if (actions && card._contentActionsKey !== actionKey) {
       actions.replaceWith(contentActions(source));
       card._contentActionsKey = actionKey;
     }
   }
 
-  function cardNotes(source, projected) {
-    const text = projected.notes?.trim() || '';
+  function refreshSourceLabel(meta, source, video, liveImages) {
+    const hasPdf = (source.attachments || []).some(att => /\.pdf$/i.test(att.path || ''));
+    const sourceLabel = meta?.querySelector('.source-label');
+    const label = video ? 'YouTube' : webLink(source.url)?.hostname.replace(/^www\./, '') || (liveImages.length ? 'Image' : hasPdf ? 'PDF' : 'Note');
+    if (sourceLabel && sourceLabel.textContent !== label) sourceLabel.textContent = label;
+    syncPlaylistBadge(meta, source, video, sourceLabel);
+  }
+
+  function cardTags(source) {
+    return (source.tags || []).filter(tag => !itemCollections(source).includes(tag)).slice(0, 3);
+  }
+
+  function cardNotes(source, projected, tags) {
+    const text = cardPreviewText(projected.notes, tags);
     if (source.url || source.sourceType !== 'note') return text;
     const lines = text.split('\n');
     if (lines[0]?.trim() === (projected.title || '').trim()) lines.shift();
@@ -850,11 +968,18 @@ export function createViewerRenderer({
     if (title && title.textContent !== label) title.textContent = label;
     else if (!title && heading && heading.textContent !== label) heading.textContent = label;
     if (!heading || itemData(source).trashed) return;
-    refreshCardImages(card, source);
-    refreshCardControls(card, source, projected);
+    if (card.dataset.deferred) {
+      const video = youtubeVideoId(source.url), images = activeEntryImages(source);
+      card.dataset.deferred = video || images.length ? 'media' : 'text';
+      refreshSourceLabel(card.firstElementChild, source, video, images);
+    } else {
+      refreshCardImages(card, source);
+      refreshCardControls(card, source, projected);
+    }
     let anchor = heading;
-    const summaryText = projected.excerpt?.trim() || '';
-    const notesText = cardNotes(source, projected);
+    const tags = cardTags(source);
+    const summaryText = cardPreviewText(projected.excerpt, tags);
+    const notesText = cardNotes(source, projected, tags);
     let summary = card.querySelector(':scope > .summary');
     if (summaryText && summaryText !== notesText) {
       summary ||= element('p', 'summary');
@@ -863,7 +988,7 @@ export function createViewerRenderer({
       anchor = summary;
     } else summary?.remove();
     let notes = card.querySelector(':scope > .attached-note');
-    if (notesText && notesText !== summaryText) {
+    if (notesText) {
       notes ||= element('p', 'attached-note compact-note');
       if (notes.dataset.noteText !== notesText) {
         notes.replaceChildren(...(source.url || source.sourceType !== 'note' ? [element('span', 'note-label', 'Your notes')] : []), doc.createTextNode(notesText));
@@ -871,6 +996,9 @@ export function createViewerRenderer({
       }
       if (anchor.nextSibling !== notes) anchor.after(notes);
     } else notes?.remove();
+    if (card.dataset.deferred || card._accessibleTitle === label && card._accessibleMedia === card._mediaPreviewKey) return;
+    card._accessibleTitle = label;
+    card._accessibleMedia = card._mediaPreviewKey;
     const drag = card.querySelector('.drag-handle');
     if (drag) drag.setAttribute('aria-label', `Drag ${projected.title}`);
     const actions = card.querySelector('.card-actions-menu > summary');
@@ -882,7 +1010,7 @@ export function createViewerRenderer({
     for (const copy of card.querySelectorAll('.context-copy')) {
       copy.setAttribute(
         'aria-label',
-        `Copy ${copy.classList.contains('content-copy') ? 'text' : copy.classList.contains('media-copy') && activeEntryImages(source).length && !youtubeVideoId(source.url) ? 'image' : copyKind(source)} for ${label}`
+        `Copy ${copy.dataset.copyKind || copyKind(source)} for ${label}`
       );
     }
     if (youtubeVideoId(source.url) || !source.images?.length) {
@@ -912,7 +1040,22 @@ export function createViewerRenderer({
     if (card) updateCardText(card, latest);
     const row = [...rows.children].find(node => node.dataset.sourceId === source.id);
     if (row) updateRowText(row, latest);
-    if (state.editing?.id === source.id) query('#editor-title').textContent = project(latest).title;
+    if (state.editing?.id === source.id) {
+      const title = query('#editor-title'), label = project(latest).title;
+      if (title.textContent !== label) title.textContent = label;
+    }
+  }
+
+  function refreshSavedPreview(source) {
+    // The browse order is held while editing. For text-only saves, update just
+    // this card or row. A search or a changed membership can affect visibility.
+    if (state.editing?.id !== source.id || state.collectionsOverviewOpen || search.value) return false;
+    const current = state.sources.find(item => item.id === source.id);
+    const container = state.view === 'table' ? rows : cards;
+    const node = [...container.children].find(child => child.dataset.sourceId === source.id);
+    if (!current || !node || node._renderKey !== itemRenderKey(current)) return false;
+    updateDraftPreview(current);
+    return true;
   }
 
   async function refreshSavedVideoTitle(source, button) {
@@ -946,39 +1089,38 @@ export function createViewerRenderer({
     const more = element('summary', '', '⋯');
     more.setAttribute('aria-label', `Actions for ${source.title}`);
     const options = element('div');
-    const edit = editButton(source);
-    edit.className = '';
-    edit.textContent = 'Edit note';
-    options.append(edit);
-    edit.addEventListener('click', () => { menu.open = false; });
-    if (browserLocalViewer && youtubeVideoId(source.url)) {
-      const refreshTitle = element('button', '', 'Refresh video title');
-      refreshTitle.disabled = refreshingVideoTitles.has(source.id);
-      refreshTitle.addEventListener('click', () => { menu.open = false; void refreshSavedVideoTitle(source, refreshTitle); });
-      options.append(refreshTitle);
-    }
-    const move = element('button', '', 'Move to collection…');
-    move.addEventListener('click', () => { menu.open = false; openMoveDialog(source); });
-    options.append(move);
-    const membership = membershipInView(source);
-    if (membership) {
-      const remove = element('button', '', `Remove from ${membership}`);
-      remove.addEventListener('click', () => {
-        menu.open = false;
-        changeItem(source, {collections: itemCollections(source).filter(name => name !== membership)});
-      });
-      options.append(remove);
-    }
-    options.append(archiveButton(source), trashButton(source, menu));
-    attachMenu(menu, more, options, true);
+    attachMenu(menu, more, options, true, () => {
+      const edit = editButton(source);
+      edit.className = '';
+      options.append(edit);
+      edit.addEventListener('click', () => { menu.open = false; });
+      if (browserLocalViewer && youtubeVideoId(source.url)) {
+        const refreshTitle = element('button', '', 'Refresh video title');
+        refreshTitle.disabled = refreshingVideoTitles.has(source.id);
+        refreshTitle.addEventListener('click', () => { menu.open = false; void refreshSavedVideoTitle(source, refreshTitle); });
+        options.append(refreshTitle);
+      }
+      const move = element('button', '', 'Move to collection…');
+      move.addEventListener('click', () => { menu.open = false; openMoveDialog(source); });
+      options.append(move);
+      const membership = membershipInView(source);
+      if (membership) {
+        const remove = element('button', '', `Remove from ${membership}`);
+        remove.addEventListener('click', () => {
+          menu.open = false;
+          changeItem(source, {collections: itemCollections(source).filter(name => name !== membership)});
+        });
+        options.append(remove);
+      }
+      options.append(archiveButton(source), trashButton(source, menu));
+    });
     return menu;
   }
 
-  function renderCard(source, skipMedia = false) {
+  function renderCard(source, skipMedia = false, reservedHeight = 0) {
     const item = itemData(source);
-    const videoId = youtubeVideoId(source.url);
-    const linkPreview = genericLinkPreview(source);
     const card = element('article', 'card');
+    card._cardSource = source;
     card._skipMedia = skipMedia;
     card.dataset.sourceId = source.id;
     card.dataset.keepsake = ({
@@ -989,33 +1131,53 @@ export function createViewerRenderer({
       card.append(element('h2', '', source.title), trashButton(source));
       return card;
     }
-    setupCardDrag(card, source);
     const open = () => openEditor(source);
     card.addEventListener('click', event => {
       if (card.dataset.skipClick) return;
       if (!event.target.closest('button, a, select, input, textarea, iframe, summary, details')) open();
     });
     const meta = element('div', 'source');
-    const host = webLink(source.url)?.hostname.replace(/^www\./, '');
-    const drag = element('button', 'drag-handle', '⠿');
-    drag.setAttribute('aria-label', `Drag ${source.title}`);
-    drag.title = 'Drag to a collection';
-    if (!isReadOnly()) meta.append(drag);
-    meta.append(element('span', 'source-label', videoId ? 'YouTube' : host || (source.images?.length ? 'Image' : 'Note')));
+    meta.append(element('span', 'source-label'));
     if (item.core) meta.append(element('span', 'core-badge', 'Core'));
-    if (!videoId && !source.images?.length && hasExternalTarget(source)) meta.append(externalButton(source));
     const heading = element('h2');
-    const title = element('button', 'card-title', source.title || linkPreview?.title);
+    const title = element('button', 'card-title');
     title.addEventListener('click', () => { if (!card.dataset.skipClick) open(); });
     heading.append(title);
     card.append(meta, heading);
-    updateCardText(card, source);
-    card.append(contentActions(source));
     const tags = element('div', 'tags');
-    for (const tag of (source.tags || []).filter(tag => !itemCollections(source).includes(tag)).slice(0, 3)) {
+    for (const tag of cardTags(source)) {
       tags.append(element('span', 'tag', tag));
     }
     if (tags.childElementCount) card.append(tags);
+    if (reservedHeight) {
+      // Keep projected text in document order for Find, selection and keyboard
+      // navigation. Only build controls, icons and galleries near the viewport.
+      card.dataset.deferred = 'text';
+      card.style.height = reservedHeight + 'px';
+      card.style.gridRowEnd = 'span ' + (reservedHeight + 16);
+      const names = itemCollections(source);
+      const info = entryLinkInfo({collections: names}, membershipInView(source) || '');
+      const linked = info.linkedCount ? '↗ ' + (info.isLinked ? info.primary : info.linkedCount) : '';
+      const category = categories.find(([key]) => key === item.category)?.[1] || item.category;
+      card.append(element('div', 'card-footer', [...names, linked, category].filter(Boolean).join(' ')));
+    } else {
+      addCardControls(card, source);
+    }
+    updateCardText(card, source);
+    return card;
+  }
+
+  function addCardControls(card, source) {
+    const item = itemData(source);
+    setupCardDrag(card, source);
+    if (!isReadOnly()) {
+      const drag = element('button', 'drag-handle', '⠿');
+      drag.title = 'Drag to a collection';
+      card.firstElementChild.prepend(drag);
+    }
+    const actionsBox = contentActions(source);
+    card._contentActionsKey = JSON.stringify([cardCopyTarget(source).url, activeEntryImages(source).length]);
+    card.insertBefore(actionsBox, card.querySelector(':scope > .tags'));
     const footer = element('div', 'card-footer');
     const footerStart = element('div', 'card-footer-start');
     const collections = element('div', 'card-collections');
@@ -1042,13 +1204,12 @@ export function createViewerRenderer({
       label.append(dot(item.category), element('span', 'category-name', categoryName));
       footerStart.append(label);
     }
-    if (isReadOnly()) { footer.append(footerStart); card.append(footer); return card; }
+    if (isReadOnly()) { footer.append(footerStart); card.append(footer); return; }
     const actions = element('span', 'item-actions');
     const menu = itemActionsMenu(source);
     actions.append(menu, impactControl(source));
     footer.append(footerStart, actions);
     card.append(footer);
-    return card;
   }
 
   function renderRow(source) {
@@ -1123,7 +1284,7 @@ export function createViewerRenderer({
     if (!state.libraryId || state.preferenceCollection === collection) return;
     state.preferenceCollection = collection;
     state.view = 'cards';
-    state.cardSize = win.matchMedia('(max-width: 700px)').matches ? 'compact' : 'medium';
+    state.cardSize = 'medium';
     try {
       const pref = JSON.parse(storage.getItem(viewPreferenceKey()) || '{}');
       if (['cards', 'content', 'table'].includes(pref.view)) state.view = pref.view;
@@ -1154,7 +1315,133 @@ export function createViewerRenderer({
     }
   }
 
+  // Keep the grid and every searchable entry in the document. Bound the more
+  // expensive interactive subtrees to the viewport plus a screen of headroom.
+  const interactions = {state, videoPlayer, pendingArchives, pendingImpacts, refreshingVideoTitles};
+  // Match the existing intrinsic content size plus a medium card's padding.
+  const estimatedHeight = 260 + 48;
+  let cardWindow = null, windowRoot = null, printing = false, settleFrame = 0;
+  const scrollRoot = () => doc.body.classList.contains('touch-library') ? query('.library-layout') : null;
+  function releaseNode(node) {
+    cardWindow?.unobserve(node);
+    cardLayoutObserver.unobserve(node);
+    for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
+  }
+
+  function expandCard(card) {
+    if (!card?.dataset.deferred) return;
+    // Preserve the article and title node so focus, Find and rotation anchors survive.
+    delete card.dataset.deferred;
+    card.style.height = '';
+    card.lastElementChild.remove();
+    addCardControls(card, card._cardSource);
+    updateCardText(card, card._cardSource);
+    cardLayoutObserver.observe(card);
+  }
+
+  function compactCard(card) {
+    const source = card._cardSource;
+    if (!source || card.dataset.deferred || !canDeferCard(card, interactions)) return;
+    // Match the ResizeObserver's one-pixel row spans, including the 16px gutter.
+    const height = Number(card.style.gridRowEnd.split(' ')[1]) - 16;
+    if (!(height > 0)) return;
+    const preview = renderCard(source, false, height);
+    preview._renderKey = card._renderKey;
+    preview._mediaUrl = card._mediaUrl;
+    preview._textProjection = card._textProjection;
+    preview._textKey = card._textKey;
+    releaseNode(card);
+    card.replaceWith(preview);
+    cardWindow.observe(preview);
+  }
+
+  function cancelSettle() {
+    if (!settleFrame) return;
+    win.cancelAnimationFrame(settleFrame);
+    cards.style.overflowAnchor = '';
+    settleFrame = 0;
+  }
+
+  function anchorJump(entries) {
+    // A scrollbar jump can bring a whole screen of unknown heights into view.
+    // Follow one card through measurement, never fight a new scroll or resize.
+    const hit = jumpAnchor(entries, cards, win.innerHeight);
+    if (!hit) return;
+    const root = windowRoot || doc.scrollingElement, top = hit.boundingClientRect.top;
+    let position = root.scrollTop, frames = 0;
+    if (!position || position + root.clientHeight >= root.scrollHeight - 1) return;
+    cancelSettle();
+    cards.style.overflowAnchor = 'none';
+    function settle() {
+      if (!hit.target.isConnected || root.scrollTop !== position) return cancelSettle();
+      const shift = hit.target.getBoundingClientRect().top - top;
+      if (Math.abs(shift) > 1) {
+        root.scrollTop += shift;
+        position = root.scrollTop;
+      }
+      if (++frames < 5) settleFrame = win.requestAnimationFrame(settle);
+      else cancelSettle();
+    }
+    settleFrame = win.requestAnimationFrame(settle);
+  }
+
+  function observeCards(enabled) {
+    const root = scrollRoot();
+    if (cardWindow && enabled && windowRoot === root) return;
+    cardWindow?.disconnect();
+    cardWindow = null;
+    if (!enabled) return;
+    windowRoot = root;
+    cardWindow = new win.IntersectionObserver((entries, observer) => {
+      if (cardWindow !== observer || cards.hidden || printing) return;
+      anchorJump(entries);
+      for (const {target, isIntersecting} of entries) {
+        if (target.parentNode !== cards) continue;
+        if (isIntersecting) expandCard(target);
+        else compactCard(target);
+      }
+    }, {root, rootMargin: '320px 0px 900px'});
+  }
+
+  function restartWindow() {
+    cancelSettle();
+    if (!cardWindow) return;
+    cardWindow.disconnect();
+    observeCards(true);
+    for (const card of cards.children) cardWindow.observe(card);
+  }
+  listen(win, 'resize', restartWindow);
+  for (const type of ['pointerdown', 'touchstart', 'wheel', 'keydown']) {
+    listen(win, type, cancelSettle, {capture: true, passive: true});
+  }
+  listen(win, 'pageshow', event => { if (event.persisted) restartWindow(); });
+  listen(win, 'beforeprint', () => {
+    printing = true;
+    cancelSettle();
+    if (cardWindow) for (const card of cards.children) expandCard(card);
+  });
+  listen(win, 'afterprint', () => { printing = false; restartWindow(); });
+  listen(cards, 'focusin', event => expandCard(event.target.closest('.card')));
+  listen(cards, 'pointerdown', event => expandCard(event.target.closest('.card')), true);
+  listen(doc, 'keydown', event => {
+    if (!cardWindow || event.key !== 'Tab') return;
+    const current = doc.activeElement?.closest('.card');
+    // Make adjacent controls tabbable before the browser chooses the next stop.
+    expandCard(current ? (event.shiftKey ? current.previousElementSibling : current.nextElementSibling)
+      : (event.shiftKey ? cards.lastElementChild : cards.firstElementChild));
+  }, true);
+
   function reconcileItemNodes(container, visible, table = false, browseKey = null) {
+    const wasWindowed = Boolean(cardWindow);
+    const narrowSearch = !table && state.sources.length > 100 && visible.length >= 25 &&
+      visible.length <= 100 && Boolean(search.value.trim());
+    if (container === cards) {
+      cancelSettle();
+      cards.classList.toggle('many-cards', visible.length >= 25);
+      observeCards(browserLocalViewer && !isReadOnly() && !printing &&
+        (visible.length > 100 || narrowSearch) && query('#archive-filter').value !== 'trash' &&
+        typeof win.IntersectionObserver === 'function');
+    }
     const existing = new Map([...container.children].map(node => [node.dataset.sourceId, node]));
     const byId = new Map(visible.map(source => [source.id, source]));
     if (state.editing && browseKey !== null && container._browseKey === browseKey && visible.length === existing.size
@@ -1163,23 +1450,41 @@ export function createViewerRenderer({
       visible = [...existing.keys()].map(id => byId.get(id));
     }
     container._browseKey = browseKey;
-    const next = visible.map(source => {
+    // Cover a typical first screen immediately. The observer fills taller or
+    // wider screens and handles a restored scroll position anywhere in the list.
+    const initialCards = narrowSearch ? (windowRoot ? 5 : 12) : (windowRoot ? 10 : 24);
+    const compact = new Set();
+    if (!table && cardWindow && (!wasWindowed || (existing.size <= 100 && visible.length > 100))) {
+      // When clearing a narrow search, avoid laying out old controls throughout
+      // the entire grid. Check focus and selections before changing any DOM.
+      for (const card of existing.values()) {
+        if (!card.dataset.deferred && canDeferCard(card, interactions)) compact.add(card);
+      }
+    }
+    const next = visible.map((source, index) => {
       let node = existing.get(source.id);
       const key = itemRenderKey(source);
+      const defer = !table && cardWindow && index >= initialCards && state.editing?.id !== source.id;
+      let created = false;
       if (node && node === videoPlayer.activeVideo?.card && node._mediaUrl !== source.url) videoPlayer.clearPlayer();
-      if (!node || node !== videoPlayer.activeVideo?.card && node._renderKey !== key) {
+      if (!node || defer && compact.has(node) || node !== videoPlayer.activeVideo?.card && node._renderKey !== key) {
         if (node) {
-          cardLayoutObserver.unobserve(node);
-          for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
+          releaseNode(node);
           node.remove();
         }
-        node = table ? renderRow(source) : renderCard(source);
+        node = table ? renderRow(source) : renderCard(source, false, defer ? estimatedHeight : 0);
+        if (!table && cardWindow && !defer) node.style.gridRowEnd = 'span ' + (estimatedHeight + 16);
+        created = true;
       }
+      if (!table && (!cardWindow || state.editing?.id === source.id || (narrowSearch && !defer))) expandCard(node);
       if (node === videoPlayer.activeVideo?.card && node._renderKey !== key) refreshPlayingCard(node, source);
       const projected = project(source);
       const textKey = JSON.stringify([source.userNotes, source.images?.map(image => image.title), source.linkPreview?.title]);
       if (node._textProjection !== projected || node._textKey !== textKey || node._renderKey !== key) {
-        if (table) updateRowText(node, source); else updateCardText(node, source);
+        if (!created) {
+          if (table) updateRowText(node, source);
+          else updateCardText(node, source);
+        }
         node._textProjection = projected;
         node._textKey = textKey;
       }
@@ -1190,8 +1495,7 @@ export function createViewerRenderer({
     const retained = new Set(next);
     if (container === cards && videoPlayer.activeVideo) retained.add(videoPlayer.activeVideo.card);
     for (const node of [...container.children]) if (!retained.has(node)) {
-      cardLayoutObserver.unobserve(node);
-      for (const image of node.querySelectorAll('img')) lazyPreviewObserver?.unobserve(image);
+      releaseNode(node);
       node.remove();
     }
     // Position other cards around an active player: moving an iframe restarts playback.
@@ -1263,13 +1567,20 @@ export function createViewerRenderer({
     const filterCount = Number(Boolean(state.activeCategory)) + Number(query('#core-only').checked) + Number(archiveFilter !== 'active');
     query('#filter-summary').textContent = 'Filters' + (filterCount ? ` · ${filterCount}` : '');
     const coreOnly = query('#core-only').checked;
+    const sortMode = query('#sort-by').value;
     const visible = scoped.filter(source => {
       const item = itemData(source);
       if (coreOnly && !item.core || state.activeCategory && item.category !== state.activeCategory || searchedEntryId && source.id !== searchedEntryId) return false;
       if (!words.length) return true;
       const text = searchTextFor(source, item);
-      return words.every(word => text.includes(word));
-    }).sort(compareSources);
+      // Still accept a pasted UUID fragment as long as its first group.
+      return words.every(word => text.includes(word) || (word.length >= 8 && source.id.includes(word)));
+    }).sort((a,b) => compareSources(a, b, sortMode));
+    if (collectionPlayer) {
+      const name = !state.collectionsOverviewOpen && archiveFilter !== 'trash' && state.playlistCollections?.includes(collection)
+        ? collection : '';
+      collectionPlayer.update(name, name ? collectionVideos(visible, itemData) : []);
+    }
     const playingVideo = videoPlayer.activeVideo;
     if (playingVideo) {
       const current = state.sources.find(source => source.id === playingVideo.id);
@@ -1357,11 +1668,15 @@ export function createViewerRenderer({
     query('#cards-view').setAttribute('aria-pressed', String(state.view === 'cards'));
     query('#table-view').setAttribute('aria-pressed', String(state.view === 'table'));
     query('#content-view').setAttribute('aria-pressed', String(state.view === 'content'));
+    if (mobileView) mobileView.value = state.view;
     const browseKey = JSON.stringify([state.view, state.cardSize, search.value, state.activeCategory, collection, archiveFilter, query('#core-only').checked, query('#sort-by').value]);
     reconcileItemNodes(cards, state.view !== 'table' ? visible : [], false, browseKey);
     reconcileItemNodes(rows, state.view === 'table' ? visible : [], true, browseKey);
     videoPlayer.activeVideo?.sizePlayer();
-    if (state.view !== 'table') for (const card of cards.children) cardLayoutObserver.observe(card);
+    if (state.view !== 'table') for (const card of cards.children) {
+      if (!card.dataset.deferred) cardLayoutObserver.observe(card);
+      cardWindow?.observe(card);
+    }
   }
 
   listen(search, 'input', render);
@@ -1384,9 +1699,15 @@ export function createViewerRenderer({
   });
   listen(query('#trash-back'), 'click', () => showTrash(false));
   listen(query('#clear-filters'), 'click', resetBrowseFilters);
-  listen(query('#cards-view'), 'click', () => { state.view = 'cards'; saveViewPreference(); render(); });
-  listen(query('#table-view'), 'click', () => { state.view = 'table'; saveViewPreference(); render(); });
-  listen(query('#content-view'), 'click', () => { state.view = 'content'; saveViewPreference(); render(); });
+  const mobileView = query('#mobile-view');
+  function chooseView(view) {
+    if (!['cards', 'table', 'content'].includes(view)) return;
+    state.view = view;
+    saveViewPreference();
+    render();
+  }
+  for (const view of ['cards', 'table', 'content']) listen(query('#' + view + '-view'), 'click', () => chooseView(view));
+  listen(mobileView, 'change', () => chooseView(mobileView.value));
   listen(query('#card-size'), 'change', () => { state.cardSize = query('#card-size').value; saveViewPreference(); render(); });
   // Keep the most actionable provider status visible when GitHub is idle.
   const syncStates = new Map();
@@ -1419,6 +1740,10 @@ export function createViewerRenderer({
   });
 
   function dispose() {
+    cancelSettle();
+    cardWindow?.disconnect();
+    cardWindow = null;
+    collectionPlayer?.dispose();
     refreshingVideoTitles.clear();
     for (const off of cleanups) off();
     cleanups.length = 0;
@@ -1442,6 +1767,10 @@ export function createViewerRenderer({
     externalButton,
     copyKind,
     contextCopyButton,
+    copyImage,
+    copySingleImage,
+    resolveFullImage,
+    videoThumbnail,
     copyLinkButton,
     archiveButton,
     trashButton,
@@ -1453,6 +1782,7 @@ export function createViewerRenderer({
     cardNotes,
     updateCardText,
     updateDraftPreview,
+    refreshSavedPreview,
     updateRowText,
     activeEntryImages,
     cardMediaKey,

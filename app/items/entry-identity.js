@@ -46,4 +46,10 @@ export function entryContent(item) {
   return JSON.stringify(sort(result));
 }
 
-export function sameEntryContent(left, right) { return entryContent(left) === entryContent(right); }
+// An archive with no source list records the primary URL as its only source.
+// Compare that representation on restore without changing saved sync fingerprints.
+export function sameEntryContent(left, right) {
+  const archived = item => item.url && Array.isArray(item.urls) && !item.urls.length
+    ? {...item, urls:[item.url]} : item;
+  return entryContent(archived(left)) === entryContent(archived(right));
+}

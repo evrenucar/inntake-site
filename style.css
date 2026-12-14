@@ -13,6 +13,8 @@
 * { box-sizing: border-box; }
 body, figure, p, h1 { margin: 0; }
 [hidden] { display: none !important; }
+#opening-library { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center;
+  color: #f5f7f1; background: #19211d; font: 16px/1.5 system-ui, sans-serif; }
 .visually-hidden, .painted h1 {
   position: absolute;
   width: 1px;

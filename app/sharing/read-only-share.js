@@ -32,6 +32,7 @@ export function createReadOnlyAdapter(value, {createUrl = blob => URL.createObje
   const catalog = {sources,items,errors:[],version:snapshot.rootId,libraryId:'public-share:'+snapshot.rootId,
     collectionIds:Object.fromEntries(snapshot.collections.map(c=>[c.name,c.id])),collectionParents:Object.fromEntries(snapshot.collections.map(c=>[c.name,names.get(c.parentId)||null])),
     collectionAppearance:Object.fromEntries(snapshot.collections.filter(c=>c.appearance).map(c=>[c.name,c.appearance])),
+    playlistCollections:snapshot.collections.filter(c=>c.playlist).map(c=>c.name),
     collectionIcons:Object.fromEntries(snapshot.collections.filter(c=>c.icon).map(c=>[c.name,c.icon])),
     collectionOrder:snapshot.collections.map(c=>c.name),pinnedCollections:[],sharedRepositories:{},deletedCollections:[],youtubePlaylists:[]};
   let disposed=false;

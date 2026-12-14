@@ -1,4 +1,5 @@
 import {resolveServiceOrigin} from '../github/service-origin.js';
+import {createWorkspaceNavigation} from '../viewer/viewer-navigation.js';
 import {
   CATEGORIES,
   SHARED_DRAFTS_PREFIX,
@@ -10,7 +11,9 @@ import {
   createShareClient,
   resolveSharedItemCollection,
   loadSharedSessionState,
+  mergeSharedPage,
   createOfflineWriteQueue,
+  hasLegacyEdits,
 } from './share-client.js';
 import {el} from './share-owner-ui.js';
 
@@ -50,10 +53,13 @@ export function initSharedView({shareClient: providedClient} = {}) {
   let activeToken = frag.token;
   let activeCollectionId = frag.collectionId;
   let invitation = frag.invitation;
+  let readOnly = frag.readOnly;
+  let sharedWorkspace = frag.workspace;
   const endpointOrigin = frag.endpoint || resolveServiceOrigin();
   stripSecretFromLocation(location, history);
 
-  const shareClient = providedClient || createShareClient({origin: endpointOrigin});
+  const clientForSelection = () => providedClient || createShareClient({origin: endpointOrigin, sharedWorkspace});
+  let shareClient = clientForSelection();
   let state = null;
   let currentCollectionId = activeCollectionId;
   let editingSource = null;
@@ -65,6 +71,8 @@ export function initSharedView({shareClient: providedClient} = {}) {
   const authBar = $('#shared-auth-bar');
   const accessPrompt = $('#shared-access-prompt');
   const cardsEl = $('#cards');
+  const more = $('#shared-more');
+  let generation = 0;
   const rowsEl = $('#rows');
   const emptyEl = $('#empty');
   const countEl = $('#count');
@@ -75,12 +83,26 @@ export function initSharedView({shareClient: providedClient} = {}) {
   const editorEl = $('#editor');
   const captureDialog = $('#capture-dialog');
   const imageDialog = $('#image-viewer');
+  // The shared page has its own drawer and no personal drag or search state.
+  const inactive = () => false;
+  createWorkspaceNavigation({
+    $, editor: editorEl, isDraggingItem: inactive, isDraggingCollection: inactive,
+    isTouchDragActive: inactive, isInlineCollectionSearchOpen: inactive, hasCancelCurrentDrag: inactive,
+    arrangeCollectionColumns: inactive, scheduleTitleFit: () => {},
+  });
 
   function revokeObjectUrls() {
     for (const attachment of objectUrls.values()) URL.revokeObjectURL(attachment.url);
     objectUrls.clear();
   }
   window.addEventListener('pagehide', revokeObjectUrls);
+  // Two invitations can differ only by their fragment. Start a fresh session
+  // when following another link in this tab, including a switch to read-only.
+  window.addEventListener('hashchange', () => {
+    revokeObjectUrls();
+    document.body.hidden = true;
+    location.reload();
+  }, {once:true});
 
   function setStatus(msg) {
     if (!statusEl) return;
@@ -88,9 +110,14 @@ export function initSharedView({shareClient: providedClient} = {}) {
     statusEl.hidden = !msg;
   }
 
-  function draftKey() {
-    return SHARED_DRAFTS_PREFIX + (currentCollectionId || activeCollectionId || 'shared');
+  const guestId = () => state?.guest?.githubUser?.id;
+
+  function localScope() {
+    const id = currentCollectionId || activeCollectionId || 'shared';
+    return sharedWorkspace ? [sharedWorkspace, guestId(), id].join(':') : id;
   }
+
+  function draftKey() { return SHARED_DRAFTS_PREFIX + localScope(); }
 
   function loadDrafts() {
     try { return JSON.parse(localStorage.getItem(draftKey()) || '{}'); } catch { return {}; }
@@ -135,7 +162,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
     } else {
       badges.append(el('span', 'hint', state.authorized ? 'Public read-only link' : 'Not signed in'));
       authBar.append(badges);
-      if (state.health?.simulated || state.health?.liveConfigured) {
+      if (!readOnly && (state.health?.simulated || state.health?.liveConfigured)) {
         const signInBtn = el('button', '', 'Sign in with GitHub to edit');
         signInBtn.type = 'button';
         signInBtn.addEventListener('click', startGuestLogin);
@@ -143,21 +170,31 @@ export function initSharedView({shareClient: providedClient} = {}) {
       }
     }
 
-    if (state.authorized && currentCollectionId) {
+    if (state.authorized && currentCollectionId && state.health?.transport !== 'github-direct') {
       const mountBtn = el('button', 'secondary-action', 'Add to my library');
       mountBtn.type = 'button';
       mountBtn.addEventListener('click', addToMyLibrary);
       authBar.append(mountBtn);
     }
 
-    const queue = createOfflineWriteQueue(localStorage, currentCollectionId || 'shared');
+    if (!state.canEdit) return;
+    if (sharedWorkspace && hasLegacyEdits(localStorage, currentCollectionId)) {
+      authBar.append(el('span', 'hint', 'Older offline edits are on this device. Open your original invitation with the account you used to review and sync them.'));
+    }
+    const expectedUserId = guestId();
+    const scope = localScope();
+    const queue = createOfflineWriteQueue(localStorage, scope);
     const queued = queue.list();
     if (queued.length) {
       const retryBtn = el('button', 'secondary-action', `Sync ${queued.length} saved offline edit${queued.length === 1 ? '' : 's'}`);
       retryBtn.type = 'button';
       retryBtn.addEventListener('click', async () => {
+        if (scope !== localScope() || !state.canEdit || retryBtn.disabled) return;
+        retryBtn.disabled = true;
         setStatus('Reauthorizing and replaying saved edits…');
-        const res = await queue.replayAll({shareClient});
+        const res = await queue.replayAll({shareClient, expectedUserId});
+        retryBtn.disabled = false;
+        if (scope !== localScope() || !state.canEdit) return;
         if (res.reauthRequired) {
           setStatus(res.error || 'Sign in again to sync saved edits.');
           renderAccessPrompt(res.error || 'Sign in again to sync saved edits.');
@@ -172,15 +209,20 @@ export function initSharedView({shareClient: providedClient} = {}) {
     }
   }
 
+  function selectionPath() {
+    const selection = new URLSearchParams();
+    if (currentCollectionId) selection.set('collection', currentCollectionId);
+    if (invitation) selection.set('invite', 'editor');
+    if (readOnly) selection.set('view', 'read');
+    if (sharedWorkspace) selection.set('workspace', sharedWorkspace);
+    const hash = selection.toString();
+    return location.pathname + location.search + (hash ? '#' + hash : '');
+  }
+
   async function startGuestLogin() {
     try {
       setStatus('Starting GitHub guest sign-in…');
-      const selection = new URLSearchParams();
-      if (currentCollectionId) selection.set('collection', currentCollectionId);
-      if (invitation) selection.set('invite', 'editor');
-      const hash = selection.toString();
-      const returnTo = location.pathname + location.search + (hash ? '#' + hash : '');
-      const start = await shareClient.startGuestGitHubAuth(returnTo);
+      const start = await shareClient.startGuestGitHubAuth(selectionPath());
       if (start?.simulated && start?.state) {
         simulatedPendingState = start.state;
         renderAccessPrompt('Simulation mode · complete guest sign-in as @demo-editor:');
@@ -276,16 +318,22 @@ export function initSharedView({shareClient: providedClient} = {}) {
         if (parsed.collectionId) currentCollectionId = activeCollectionId = parsed.collectionId;
         activeToken = parsed.token;
         invitation = parsed.invitation;
+        readOnly = parsed.readOnly;
+        sharedWorkspace = parsed.workspace;
       } else {
         activeToken = raw;
         invitation = false;
+        readOnly = true;
+        sharedWorkspace = undefined;
       }
+      shareClient = clientForSelection();
+      history.replaceState(null, '', selectionPath());
       input.value = '';
       await reloadSharedState();
     });
     accessPrompt.append(form);
 
-    if (state?.health?.simulated || state?.health?.liveConfigured) {
+    if (!readOnly && (state?.health?.simulated || state?.health?.liveConfigured)) {
       const signInBtn = el('button', 'secondary-action', 'Sign in with GitHub');
       signInBtn.type = 'button';
       signInBtn.addEventListener('click', startGuestLogin);
@@ -303,7 +351,13 @@ export function initSharedView({shareClient: providedClient} = {}) {
       const btn = el('button', 'collection-chip', col.name);
       btn.type = 'button';
       btn.addEventListener('click', async () => {
+        if (document.body.classList.contains('compact-navigation')) $('#navigation-toggle').click();
+        if (currentCollectionId === col.collection_id) return;
+        if (!editorEl.hidden) $('#close-editor').click();
         currentCollectionId = col.collection_id;
+        activeCategory = '';
+        searchEl.value = '';
+        setStatus('');
         await reloadSharedState();
       });
       row.append(btn);
@@ -321,7 +375,11 @@ export function initSharedView({shareClient: providedClient} = {}) {
       const btn = el('button', '', label);
       btn.type = 'button';
       btn.setAttribute('aria-pressed', String(key === activeCategory));
-      btn.addEventListener('click', () => { activeCategory = key; renderItems(); });
+      btn.addEventListener('click', () => {
+        activeCategory = key;
+        for (const option of nav.querySelectorAll('button')) option.setAttribute('aria-pressed', String(option === btn));
+        renderItems();
+      });
       nav.append(btn);
     }
   }
@@ -334,7 +392,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
       const it = items[src.id] || {};
       if (activeCategory && it.category !== activeCategory) return false;
       if (!words.length) return true;
-      const hay = [src.title, src.summary, src.url, it.notes, src.fullText].join(' ').toLowerCase();
+      const hay = [src.title, src.summary, src.url, it.notes, src.fullText, it.body].join(' ').toLowerCase();
       return words.every(w => hay.includes(w));
     });
   }
@@ -344,21 +402,25 @@ export function initSharedView({shareClient: providedClient} = {}) {
     const sources = filteredSources();
     const items = state?.itemsData?.items || {};
     const canEdit = Boolean(state?.canEdit);
+    $('.capture-desk').hidden = $('.toolbar').hidden = !state?.authorized;
+    more.hidden = !state?.authorized || !state.itemsData?.next;
 
     $('#capture-open').disabled = !canEdit;
+    $('#capture-open').hidden = !canEdit;
     $('#capture-paste').disabled = !canEdit;
     titleEl.textContent = state?.collection?.name || 'Shared collection';
     countEl.textContent = state?.authorized
-      ? `${sources.length} ${sources.length === 1 ? 'item' : 'items'}${canEdit ? ' · Editor' : ' · Read-only'}`
+      ? `${sources.length} ${sources.length === 1 ? 'item' : 'items'}${more.hidden ? '' : ' loaded'}${canEdit ? ' · Editor' : ' · Read-only'}`
       : 'Restricted';
 
     cardsEl.replaceChildren();
     rowsEl.replaceChildren();
     emptyEl.hidden = sources.length > 0 || !state?.authorized;
     if (!emptyEl.hidden) {
+      const filtered = activeCategory || searchEl.value.trim();
       emptyEl.replaceChildren(
-        el('h2', '', 'This shared collection has no items yet.'),
-        el('p', 'hint', canEdit ? 'Use Add to contribute a link, note, image, or file.' : 'Sign in with GitHub if you have editor access.')
+        el('h2', '', !more.hidden ? 'No matches in the items loaded so far.' : filtered ? 'No matching items.' : 'This shared collection has no items yet.'),
+        el('p', 'hint', !more.hidden ? 'Load more to continue browsing.' : filtered ? 'Try another search or category.' : canEdit ? 'Use Add to contribute a link, note, image, or file.' : 'Sign in with GitHub if you have editor access.')
       );
     }
 
@@ -437,7 +499,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
     if (!it?.revision || !col) return;
     const opId = crypto.randomUUID();
     if (navigator.onLine === false) {
-      createOfflineWriteQueue(localStorage, currentCollectionId).enqueue({
+      createOfflineWriteQueue(localStorage, localScope()).enqueue({
         operation_id: opId,
         kind: 'remove_membership',
         collectionId: col.collection_id,
@@ -451,7 +513,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
     }
     try {
       setStatus(`Removing from ${col.name}…`);
-      await shareClient.removeSharedMembership(col.collection_id, src.id, it.revision, opId);
+      await shareClient.removeSharedMembership(col.collection_id, src.id, it.revision, opId, guestId());
       if (editingSource?.id === src.id) editorEl.hidden = true;
       await reloadSharedState();
       setStatus(`Removed from ${col.name}. Other memberships and the item remain preserved.`);
@@ -466,6 +528,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
   }
 
   function openSharedEditor(src, mode = 'overview') {
+    setStatus('');
     editingSource = src;
     editingItem = state?.itemsData?.items?.[src.id] || {};
     $('#editor-title').textContent = src.title;
@@ -530,7 +593,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
       }
       overview.append(attSection);
     }
-    const noteText = src.fullText || editingItem.notes || src.summary || '';
+    const noteText = src.fullText || editingItem.notes || src.summary || editingItem.body || '';
     if (noteText) overview.append(el('pre', 'preview-note', noteText));
 
     if (canEdit) {
@@ -545,20 +608,58 @@ export function initSharedView({shareClient: providedClient} = {}) {
     document.body.classList.add('editor-open');
   }
 
-  async function reloadSharedState() {
+  more.addEventListener('click', async () => {
+    const current = generation, cursor = state?.itemsData?.next;
+    if (!cursor || more.disabled) return;
+    more.disabled = true;
+    more.textContent = 'Loading…';
+    try {
+      const page = await shareClient.listSharedItems(state.scope, currentCollectionId, true, cursor);
+      if (generation !== current) return;
+      state.itemsData = mergeSharedPage(state.itemsData, page);
+      renderItems();
+    } catch (error) {
+      if (generation !== current) return;
+      if (error.authRequired || error.forbidden || error.conflict) await reloadSharedState();
+      setStatus(error.message || 'Could not load more items.');
+    } finally {
+      more.disabled = false;
+      more.textContent = 'Load more items';
+    }
+  });
+
+  async function reloadSharedState(savedItem = null) {
+    const current = ++generation;
+    const previousGuest = guestId();
     revokeObjectUrls();
     try {
-      state = await loadSharedSessionState({
+      const fresh = await loadSharedSessionState({
         shareClient,
         collectionId: currentCollectionId || activeCollectionId,
         token: activeToken,
         invitation,
+        readOnly,
       });
+      if (generation !== current) return;
+      const data = fresh.itemsData;
+      if (savedItem && fresh.canEdit && data?.next && !data.items[savedItem.id]) {
+        const {source, item} = await shareClient.getSharedItem(fresh.scope, savedItem.collectionId, savedItem.id);
+        if (generation !== current) return;
+        fresh.itemsData = mergeSharedPage(data, {sources:[source], items:{[source.id]:item}, next:data.next});
+      }
+      state = fresh;
       if (state.collection?.collection_id) currentCollectionId = state.collection.collection_id;
     } catch (err) {
+      if (generation !== current) return;
       state = {authorized: false, scope: 'none', canEdit: false, message: err.message || 'Could not load shared collection.'};
     }
-    if (!state?.canEdit && editingSource) {
+    const changedAccount = previousGuest != null && previousGuest !== guestId();
+    if (changedAccount) {
+      $('#capture-form')?.reset();
+      if (captureDialog?.open) captureDialog.close();
+      $('#edit-body').value = '';
+    }
+    if ((!state?.canEdit || changedAccount) && editingSource) {
       editorEl.hidden = true;
       editingSource = null;
       editingItem = null;
@@ -573,6 +674,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
 
   $('#close-editor')?.addEventListener('click', () => {
     editorEl.hidden = true;
+    editingSource = editingItem = null;
     document.body.classList.remove('editor-open');
   });
   $('#overview-tab')?.addEventListener('click', () => {
@@ -585,7 +687,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
 
   $('#edit-form')?.addEventListener('submit', async event => {
     event.preventDefault();
-    if (!editingSource || !state?.canEdit) return;
+    if (!editingSource || !state?.canEdit || $('#save-item').disabled) return;
     const col = resolveSharedItemCollection(state.collections, editingSource, currentCollectionId, 'editor');
     if (!col) return;
     const patch = {
@@ -597,7 +699,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
     const opId = crypto.randomUUID();
     if (navigator.onLine === false) {
       saveDraftLocal(editingSource.id, {...patch, operation_id: opId});
-      createOfflineWriteQueue(localStorage, currentCollectionId).enqueue({
+      createOfflineWriteQueue(localStorage, localScope()).enqueue({
         operation_id: opId,
         kind: 'update',
         collectionId: col.collection_id,
@@ -609,18 +711,27 @@ export function initSharedView({shareClient: providedClient} = {}) {
       renderAuthControls();
       return;
     }
+    const submitted = editingSource;
+    const controls = [...event.currentTarget.elements];
+    controls.forEach(control => { control.disabled = true; });
     try {
       $('#save-status').textContent = 'Saving…';
-      await shareClient.updateSharedItem(col.collection_id, editingSource.id, patch, opId);
-      saveDraftLocal(editingSource.id, null);
-      $('#save-status').textContent = 'Saved';
-      await reloadSharedState();
-      const updated = state.itemsData?.sources?.find(s => s.id === editingSource.id);
-      if (updated) openSharedEditor(updated, 'edit');
+      await shareClient.updateSharedItem(col.collection_id, submitted.id, patch, opId, guestId());
+      if (editingSource === submitted) saveDraftLocal(submitted.id, null);
+      await reloadSharedState({id:submitted.id, collectionId:col.collection_id});
+      const updated = state.itemsData?.sources?.find(s => s.id === submitted.id);
+      if (updated && editingSource === submitted) {
+        openSharedEditor(updated, 'edit');
+        $('#save-status').textContent = 'Saved';
+      }
     } catch (err) {
-      saveDraftLocal(editingSource.id, {...patch, operation_id: opId});
-      $('#save-status').textContent = err.message || 'Could not save; draft kept safely.';
+      if (editingSource === submitted) {
+        saveDraftLocal(submitted.id, {...patch, operation_id: opId});
+        $('#save-status').textContent = err.message || 'Could not save changes.';
+      }
       if (err.authRequired || err.forbidden) await reloadSharedState();
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
     }
   });
 
@@ -629,12 +740,13 @@ export function initSharedView({shareClient: providedClient} = {}) {
     if (!file || !editingSource || !state?.canEdit) return;
     const col = resolveSharedItemCollection(state.collections, editingSource, currentCollectionId, 'editor');
     if (!col) return;
-    const opId = crypto.randomUUID();
+    const opId = crypto.randomUUID(), submitted = editingSource, actor = guestId();
     try {
       const content_base64 = await readFileAsBase64(file);
+      if (editingSource !== submitted || actor !== guestId()) return;
       const payload = {filename: file.name, content_base64, revision: editingItem.revision};
       if (navigator.onLine === false) {
-        createOfflineWriteQueue(localStorage, currentCollectionId).enqueue({
+        createOfflineWriteQueue(localStorage, localScope()).enqueue({
           operation_id: opId,
           kind: 'attachment',
           collectionId: col.collection_id,
@@ -647,10 +759,10 @@ export function initSharedView({shareClient: providedClient} = {}) {
         return;
       }
       setStatus(`Uploading ${file.name}…`);
-      await shareClient.uploadSharedAttachment(col.collection_id, editingSource.id, payload, opId);
-      await reloadSharedState();
-      const updated = state.itemsData?.sources?.find(s => s.id === editingSource.id);
-      if (updated) openSharedEditor(updated, 'overview');
+      await shareClient.uploadSharedAttachment(col.collection_id, submitted.id, payload, opId, actor);
+      await reloadSharedState({id:submitted.id, collectionId:col.collection_id});
+      const updated = state.itemsData?.sources?.find(s => s.id === submitted.id);
+      if (updated && editingSource === submitted) openSharedEditor(updated, 'overview');
       setStatus(`Attached ${file.name}.`);
     } catch (err) {
       setStatus(err.message || 'Could not upload attachment.');
@@ -668,7 +780,7 @@ export function initSharedView({shareClient: providedClient} = {}) {
   $('#capture-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     if (!state?.canEdit || !currentCollectionId) return;
-    const form = event.currentTarget;
+    const form = event.currentTarget, actor = guestId(), destination = currentCollectionId;
     const url = form.elements.url.value.trim();
     const title = form.elements.title.value.trim();
     const note = form.elements.note.value.trim();
@@ -686,9 +798,10 @@ export function initSharedView({shareClient: providedClient} = {}) {
         payload.attachment = {filename: file.name, content_base64: await readFileAsBase64(file)};
       }
     }
+    if (actor !== guestId() || destination !== currentCollectionId || !state.canEdit) return;
     const opId = crypto.randomUUID();
     if (navigator.onLine === false) {
-      createOfflineWriteQueue(localStorage, currentCollectionId).enqueue({
+      createOfflineWriteQueue(localStorage, localScope()).enqueue({
         operation_id: opId,
         kind: 'create',
         collectionId: currentCollectionId,
@@ -701,10 +814,10 @@ export function initSharedView({shareClient: providedClient} = {}) {
     }
     try {
       $('#capture-status').textContent = 'Saving…';
-      await shareClient.createSharedItem(currentCollectionId, payload, opId);
+      await shareClient.createSharedItem(currentCollectionId, payload, opId, actor);
       form.reset();
       captureDialog.close();
-      await reloadSharedState();
+      await reloadSharedState({id:payload.id, collectionId:currentCollectionId});
       setStatus('Item added to shared collection.');
     } catch (err) {
       $('#capture-status').textContent = err.message || 'Could not save item.';

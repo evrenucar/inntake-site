@@ -1,5 +1,5 @@
 // The guest reader must not load the owner store, Drive credentials or sync code.
-import {boundedBytes, decodeShareKey, encodeShareKey, openShare, parseShareFragment, safeShareUrl, SHARE_LIMITS} from './share-bundle.js';
+import {boundedBytes, decodeShareKey, encodeShareKey, openShare, parseShareFragment, safeShareUrl, SHARE_LIMITS, validShareId} from './share-bundle.js';
 
 export const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 export const FILE_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -12,7 +12,7 @@ export function googleConfig(win = globalThis, doc = win.document) {
 }
 
 function validate({fileId, shareId, resourceKey}) {
-  if (!FILE_ID_PATTERN.test(fileId || '') || !SHARE_ID_PATTERN.test(shareId || '') ||
+  if (!FILE_ID_PATTERN.test(fileId || '') || !validShareId(shareId) ||
       (resourceKey != null && !/^[a-zA-Z0-9_-]{1,256}$/.test(resourceKey))) {
     throw Error('This Google Drive share link is incomplete. Ask the owner for the full link.');
   }
@@ -23,14 +23,24 @@ export function makeDriveShareUrl(baseUrl, reference, key) {
   const safe = safeShareUrl(baseUrl);
   if (!safe) throw Error('Invalid sharing host.');
   const url = new URL(safe);
-  url.search = new URLSearchParams({provider: 'gdrive', fileId: reference.fileId, id: reference.shareId});
-  if (reference.resourceKey) url.searchParams.set('resourceKey', reference.resourceKey);
-  url.hash = 'key=' + encodeShareKey(typeof key === 'string' ? decodeShareKey(key) : key);
+  const parts = ['d',reference.fileId];
+  if (reference.resourceKey) parts.push(reference.resourceKey);
+  url.search = '';
+  url.hash = [...parts,reference.shareId,encodeShareKey(typeof key === 'string' ? decodeShareKey(key) : key)].join('/');
   return url.href;
 }
 
 export function parseDriveShareLocation(href) {
-  const {hash, searchParams: params} = new URL(href);
+  const {hash, search, searchParams: params} = new URL(href);
+  if (hash.startsWith('#d/')) {
+    if (search || hash.length > 460) throw Error('Invalid Google Drive share link.');
+    const parts = hash.slice(3).split('/');
+    if (parts.length !== 3 && parts.length !== 4) throw Error('Invalid Google Drive share link.');
+    const key = decodeShareKey(parts.pop()), shareId = parts.pop();
+    const reference = {fileId:parts[0],shareId,resourceKey:parts[1] ?? null};
+    validate(reference);
+    return {...reference,key};
+  }
   const names = [...params.keys()];
   if (params.get('provider') !== 'gdrive' || names.length !== new Set(names).size ||
       names.some(name => !['provider', 'fileId', 'id', 'resourceKey'].includes(name))) throw Error('Invalid Google Drive share link.');

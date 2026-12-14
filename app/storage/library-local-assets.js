@@ -1,3 +1,4 @@
+import {base64Bytes} from './base64.js';
 import {gitBlobId} from './library-archive.js';
 import {libraryView, readThumbnail, readValue, writeThumbnail, writeValues} from './browser-store.js';
 import {createThumbnailCache} from '../items/image-tools.js';
@@ -212,7 +213,7 @@ export function initBrowserLocalAssets({createLocalFetch, markdown, base = appBa
         if (cached?.image === image) return cached.url;
         if (cached) URL.revokeObjectURL(cached.url);
         const [header, base64] = image.split(',');
-        const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+        const bytes = base64Bytes(base64);
         const blob = new Blob([bytes], {type: header.slice(5, -7)});
         const url = URL.createObjectURL(blob);
         documents.set(path, {url, image});

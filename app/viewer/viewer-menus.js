@@ -1,8 +1,10 @@
 export const openActionMenus = '.collection-menu[open], .card-actions-menu[open]';
 export const openBrowseMenus = openActionMenus + ', #browse-options[open]';
+const menuAnchors = new WeakMap();
 
 export function attachActionMenu(menu, summary, options, above = false, {
   actionMenuLayouts,
+  onFirstOpen,
   document: doc = globalThis.document,
   window: win = globalThis.window,
   editor,
@@ -17,8 +19,14 @@ export function attachActionMenu(menu, summary, options, above = false, {
   const layout = () => {
     delete options.dataset.menuPositioned;
     if (!menu.open) {
+      menuAnchors.delete(menu);
       hideTopLayer();
       return;
+    }
+    // Build item actions only for an opened menu, before measuring it.
+    if (onFirstOpen) {
+      onFirstOpen();
+      onFirstOpen = null;
     }
     showTopLayer();
     doc.querySelectorAll(openActionMenus).forEach(other => { if (other !== menu) other.open = false; });
@@ -50,6 +58,7 @@ export function attachActionMenu(menu, summary, options, above = false, {
     options.style.left = Math.max(left + inset, Math.min(anchorX, right - options.offsetWidth - inset)) + 'px';
     options.style.top = Math.max(top + inset, Math.min(anchorY, bottom - options.offsetHeight - inset)) + 'px';
     options.dataset.menuPositioned = '';
+    menuAnchors.set(menu, {summary, x: box.left - left, y: box.top - top});
   };
   actionMenuLayouts.set(menu, layout);
   menu.addEventListener?.('toggle', () => { if (menu.isConnected !== false) layout(); });
@@ -106,11 +115,22 @@ export function createActionMenuController({
   });
   listen(win, 'resize', () => doc.querySelectorAll(openBrowseMenus).forEach(menu => { menu.open = false; }));
 
-  const closeCardMenu = () => {
+  const closeCardMenu = event => {
     const menu = doc.querySelector('.card-actions-menu[open]');
-    if (menu) menu.open = false;
+    if (!menu) return;
+    // A scroll queued before the tap can arrive after the menu opens.
+    // Only dismiss it if its trigger actually moved in the visible viewport.
+    const anchor = menuAnchors.get(menu);
+    if (event.type === 'scroll' && anchor) {
+      const box = anchor.summary.getBoundingClientRect();
+      const x = box.left - (win.visualViewport?.offsetLeft ?? 0);
+      const y = box.top - (win.visualViewport?.offsetTop ?? 0);
+      if (Math.abs(x - anchor.x) < 1 && Math.abs(y - anchor.y) < 1) return;
+    }
+    menu.open = false;
   };
   listen(win, 'scroll', closeCardMenu, {passive: true});
+  listen(doc.querySelector?.('.library-layout'), 'scroll', closeCardMenu, {passive: true});
   listen(doc.querySelector?.('#table-wrap'), 'scroll', closeCardMenu, {passive: true});
   listen(win.visualViewport, 'resize', closeCardMenu);
   listen(win.visualViewport, 'scroll', closeCardMenu, {passive: true});
@@ -125,8 +145,8 @@ export function createActionMenuController({
     panel.style.top = Math.max(12, Math.min(summary.bottom + 8, win.innerHeight - panel.offsetHeight - 12)) + 'px';
   });
 
-  function attachMenu(menu, summary, options, above = false) {
-    return attachActionMenu(menu, summary, options, above, {actionMenuLayouts, document: doc, window: win, editor});
+  function attachMenu(menu, summary, options, above = false, onFirstOpen) {
+    return attachActionMenu(menu, summary, options, above, {actionMenuLayouts, onFirstOpen, document: doc, window: win, editor});
   }
 
   function dispose() {

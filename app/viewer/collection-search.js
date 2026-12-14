@@ -3,6 +3,7 @@ const tokens=value=>[...new Set(value.match(/[\p{L}\p{N}]+/gu)||[])].filter(word
 export function collectionSearchRows(names,pathFor=name=>[name]) {
   return names.map(name=>{const path=pathFor(name),key=folded(path.join(' / ')),nameKey=folded(name);return {name,path:path.join(' / '),parent:path.slice(0,-1).join(' / '),key,nameKey,tokens:tokens(key)};});
 }
+const typoLimit = word => word.length < 4 || word.length > 64 ? 0 : word.length < 8 ? 1 : 2;
 // Banded optimal-string-alignment distance: at most two edits, including one
 // adjacent transposition. Long terms and large queries retain literal search.
 function typoDistance(a,b,max){
@@ -24,13 +25,35 @@ export function matchingCollections(rows,query,limit=60){
   rows.forEach((row,index)=>{if(words.every(word=>row.key.includes(word)))literal.push({row,index,rank:row.nameKey===q?0:row.nameKey.startsWith(q)?1:2});else pending.push({row,index});});
   literal.sort((a,b)=>a.rank-b.rank||a.index-b.index);if(literal.length>=cap||!fuzzyWords.length||fuzzyWords.length>8)return literal.slice(0,cap).map(item=>item.row);
   const fuzzy=[];
-  for(const item of pending){let score=0,match=true;for(const word of fuzzyWords){if(item.row.key.includes(word))continue;const max=word.length<4||word.length>64?0:word.length<8?1:2;if(!max){match=false;break;}let best=max+1;
+  for(const item of pending){let score=0,match=true;for(const word of fuzzyWords){if(item.row.key.includes(word))continue;const max=typoLimit(word);if(!max){match=false;break;}let best=max+1;
       for(const token of item.row.tokens||[]){if(Math.abs(token.length-word.length)<=max)best=Math.min(best,typoDistance(word,token,max));if(best===1)break;}
       if(best>max){match=false;break;}score+=best;
     }if(match)fuzzy.push({...item,score});
   }
   fuzzy.sort((a,b)=>a.score-b.score||a.index-b.index);return [...literal,...fuzzy].slice(0,cap).map(item=>item.row);
 }
+// Search collection names themselves. Matching an ancestor should not make
+// all of its children plausible destinations for an address-bar shortcut.
+export function addressCollection(name, names) {
+  const query = folded(name).trim();
+  const rows = collectionSearchRows(names);
+  const exact = rows.filter(row => row.nameKey === query);
+  if (exact.length === 1) return {collection: exact[0].name};
+  const matches = matchingCollections(rows, query);
+  if (matches.length === 1) {
+    const row = matches[0];
+    // A short substring can suggest an option, but cannot select it.
+    const words = tokens(query);
+    const strong = word => {
+      const max = typoLimit(word);
+      return word.length >= 3 && row.tokens.some(token => token.startsWith(word) ||
+        (max > 0 && typoDistance(word, token, max) <= max));
+    };
+    if (words.length && words.every(strong)) return {collection: row.name};
+  }
+  return {collection: '', suggestions: matches.map(row => row.name)};
+}
+
 export function createCollectionSearch({dialog,input,results,inlineWrap,inlineInput,inlineTree,inlineButton,getRows,icon,choose,create=null,onInlineToggle=()=>{},onInlineQuery=()=>{},getInlineButtons=()=>[]}){
   let lastFocus=null,inlineOpen=false,inlineCreate=null,creating=false;
   const overlay={field:input,list:results,rows:[],active:0,buttons:()=>[...results.children]},inline={field:inlineInput,list:inlineTree,rows:[],active:0,buttons:getInlineButtons};

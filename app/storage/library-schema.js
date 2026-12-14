@@ -1,3 +1,4 @@
+import {base64Bytes} from './base64.js';
 import '../links/link-cleanup.js';
 import {validSavedLinkPreview} from '../links/link-previews.js';
 import {exclusive, mounted} from './browser-store.js';
@@ -21,7 +22,7 @@ export const forbiddenSettingsKeys = new Set([
 ]);
 export const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash',
+  'parents', 'icons', 'appearance', 'pinned', 'playlistCollections', 'order', 'collectionIds', 'collectionTrash',
 ]);
 
 export class LocalError extends Error {
@@ -189,7 +190,7 @@ export function attachmentData(value) {
   const safeName = rawName.toLowerCase().endsWith('.pdf') ? rawName : rawName + '.pdf';
   const match = /^data:application\/pdf;base64,([A-Za-z0-9+/]+=*)$/.exec(value.data);
   if (!match || value.data.length > 33600000) throw new LocalError('Choose a PDF document up to 24 MiB.');
-  const bytes = Uint8Array.from(atob(match[1]), char => char.charCodeAt(0));
+  const bytes = base64Bytes(match[1]);
   if (bytes.length < 5 || bytes.length > 24 * 1024 * 1024 || String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') {
     throw new LocalError('Choose a valid PDF document up to 24 MiB.');
   }
@@ -271,6 +272,7 @@ export function collectionTrashRecords(settings) {
     if (value.parentId != null && !uuid.test(value.parentId)) throw new LocalError('Invalid deleted parent ID.');
     if (value.icons !== undefined) validatedIcon(value.icons);
     if (value.appearance !== undefined) validatedAppearance(value.appearance);
+    if (has(value, 'playlist') && typeof value.playlist !== 'boolean') throw new LocalError('Invalid deleted playlist collection.');
     if (!object(value.childIds) || Object.entries(value.childIds).some(([child, id]) => name(child) !== child || id !== null && !uuid.test(id))) {
       throw new LocalError('Invalid deleted child IDs.');
     }
@@ -300,6 +302,7 @@ export function normalizeLibrary(value, backup = false) {
   assertHierarchy(parents);
   const collectionIds = validatedCollectionIds(settings.collectionIds, new Set(collections));
   const pinned = names(settings.pinned ?? []).filter(collection => has(parents, collection));
+  const playlistCollections = names(settings.playlistCollections ?? []).filter(collection => has(parents, collection));
   const order = names(settings.order ?? []).filter(collection => has(parents, collection));
   const collectionTrash = collectionTrashRecords(settings);
   const extra = dictionary();
@@ -313,7 +316,7 @@ export function normalizeLibrary(value, backup = false) {
       ...extra, collectionTrash, version: 1,
       youtubePlaylists: settings.youtubePlaylists || [],
       youtubeRequests: settings.youtubeRequests || [],
-      sharedRepositories, parents, icons, appearance, pinned, order, collectionIds,
+      sharedRepositories, parents, icons, appearance, pinned, playlistCollections, order, collectionIds,
     },
     revision: typeof value.revision === 'string' ? value.revision : 'legacy',
     settingsRevision: typeof value.settingsRevision === 'string' ? value.settingsRevision : null,

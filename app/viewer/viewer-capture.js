@@ -1,4 +1,7 @@
 import {captureBatchLinks} from './capture-batch.js';
+import {takeAddressRequest} from './address-route.js';
+import {addressDefault, addressMode} from './address-settings.js';
+import {addressCollection} from './collection-search.js';
 import {readClipboardHTML, clipboardImage, validateClipboardBlocks} from '../items/entry-clipboard.js';
 import {resolveLocalEntryReference, planEntryLink} from '../items/entry-links.js';
 import {imageMarker, imageMarkdown, validateEditorImageBlob} from '../items/entry-images.js';
@@ -54,6 +57,7 @@ export function createCaptureController({
   element,
   search,
   sessionStorage: sessionStore,
+  storage,
   state,
   isReadOnly = () => globalThis.inntakeViewerCapabilities?.readOnly === true,
   browserLocalViewer = false,
@@ -61,6 +65,7 @@ export function createCaptureController({
   loadCatalog = async () => {},
   replaceSources = () => {},
   itemData = () => ({}),
+  itemCollections = source => source.collections || [],
   collectionNames = () => [],
   sortedCollections = () => [],
   collectionPath = name => (name ? [name] : []),
@@ -71,6 +76,7 @@ export function createCaptureController({
   render = () => {},
   actionStatus = () => {},
   successStatus = () => {},
+  undoStatus = successStatus,
   requestPlaylistChange,
   preferredVideoTitleLanguage = () => 'en',
   enableBackdropDismiss,
@@ -85,6 +91,7 @@ export function createCaptureController({
   const captureForm = query('#capture-form');
   const captureStatus = query('#capture-status');
   const captureCollection = query('#capture-collection');
+  const collectionHint = query('#capture-collection-hint');
   const captureCollectionButton = query('#capture-collection-button');
   const captureCollectionOptions = query('#capture-collection-options');
   const cleanups = [];
@@ -104,6 +111,8 @@ export function createCaptureController({
   let captureTypeahead = '';
   let captureTypeaheadAt = 0;
   let capturePrefillSearchValue = null;
+  const incomingLinks = [];
+  let captureMode = '';
 
   function savePendingCapture(payload) {
     if (isReadOnly()) return;
@@ -118,12 +127,14 @@ export function createCaptureController({
   function showCaptureRetry() {
     if (!captureForm?.elements?.url) return;
     const playlist = !pendingCapture && isYouTubePlaylist(captureForm.elements.url.value);
+    captureDialog?.toggleAttribute?.('data-playlist', playlist);
     const fieldsEl = query('#capture-fields');
     if (fieldsEl) fieldsEl.disabled = Boolean(pendingCapture);
     const detailsEl = query('#capture-details');
     if (detailsEl) detailsEl.hidden = playlist;
     const titleEl = query('#capture-title');
-    if (titleEl) titleEl.textContent = pendingCapture && !pendingCapture.url ? 'Save note' : 'Add item';
+    if (titleEl) titleEl.textContent = captureMode === 'address' ? (playlist ? 'Import playlist' : 'Save link')
+      : pendingCapture && !pendingCapture.url ? 'Save note' : 'Add item';
     const saveEl = query('#capture-save');
     if (saveEl) saveEl.textContent = pendingCapture ? 'Retry save' : playlist ? 'Import videos' : 'Save';
   }
@@ -232,6 +243,7 @@ export function createCaptureController({
   }
 
   function selectCaptureCollection(name) {
+    if (collectionHint) collectionHint.textContent = '';
     if (captureCollection) captureCollection.value = name;
     query('#capture-collection-value')?.replaceChildren(...captureCollectionLabel(name));
     if (captureCollectionOptions) {
@@ -241,9 +253,9 @@ export function createCaptureController({
     }
   }
 
-  function renderCaptureCollections(selected) {
+  function renderCaptureCollections(selected, suggestions = []) {
     if (!captureCollectionOptions) return;
-    const names = ['', ...sortedCollections()];
+    const names = [...new Set([...suggestions, '', ...sortedCollections()])];
     if (selected && !names.includes(selected)) names.push(selected);
     captureCollectionOptions.replaceChildren(...names.map(name => {
       const option = element('button');
@@ -273,12 +285,12 @@ export function createCaptureController({
     if (row.bottom > list.bottom) captureCollectionOptions.scrollTop += row.bottom - list.bottom;
   }
 
-  function openCaptureCollectionPicker() {
+  function openCaptureCollectionPicker(firstMatch = false) {
     if (isReadOnly() || !captureCollectionOptions) return;
     captureTypeahead = '';
     captureCollectionOptions.hidden = false;
     captureCollectionButton?.setAttribute('aria-expanded', 'true');
-    focusCaptureCollection(captureCollectionOptions.querySelector('[aria-selected="true"]') || captureCollectionOptions.firstElementChild);
+    focusCaptureCollection((!firstMatch && captureCollectionOptions.querySelector('[aria-selected="true"]')) || captureCollectionOptions.firstElementChild);
   }
 
   listen(captureCollectionButton, 'click', () => {
@@ -328,18 +340,26 @@ export function createCaptureController({
   });
   listen(captureDialog, 'close', () => {
     closeCaptureCollectionPicker();
-    if (!state.captureSaving && !pendingCapture && capturePrefillSearchValue !== null && captureForm) {
+    if (!state.captureSaving && !pendingCapture && (captureMode === 'address' || capturePrefillSearchValue !== null) && captureForm) {
       captureForm.reset();
       captureForm.elements.url.type = 'url';
       delete captureForm.elements.url._captureBatch;
       capturePrefillSearchValue = null;
+      if (captureMode === 'address') {
+        captureDestinationChanged = false;
+        query('#capture-details').open = false;
+      }
     }
+    captureMode = '';
+    reviewAddress();
   });
 
-  function openCapture({message = '', url = '', note = '', batchText = '', collection = query('#collection-filter')?.value || '', searchValue = null} = {}) {
+  function openCapture({message = '', url = '', note = '', batchText = '', collection = query('#collection-filter')?.value || '', searchValue = null, fromAddress = false, suggestions, hint} = {}) {
     restorePendingCapture();
-    const selection = pendingCapture ? pendingCapture.collection : captureDestinationChanged ? captureCollection?.value || '' : collection;
-    renderCaptureCollections(selection);
+    captureMode = fromAddress ? 'address' : 'manual';
+    const selection = pendingCapture ? pendingCapture.collection : captureDestinationChanged && !fromAddress ? captureCollection?.value || '' : collection;
+    renderCaptureCollections(selection, suggestions);
+    if (collectionHint) collectionHint.textContent = hint || '';
     capturePrefillSearchValue = null;
     if (pendingCapture && captureForm) {
       for (const key of ['url', 'title', 'note', 'category']) captureForm.elements[key].value = pendingCapture[key] || '';
@@ -360,7 +380,105 @@ export function createCaptureController({
     showCaptureRetry();
     if (captureStatus) captureStatus.textContent = message || (pendingCapture ? 'Retry to confirm the previous save.' : '');
     sizeCaptureDialog();
-    if (captureDialog && !captureDialog.open) captureDialog.showModal();
+    if (captureDialog && !captureDialog.open) {
+      // Avoid opening the phone keyboard for a link that's already complete.
+      captureDialog.toggleAttribute('data-address', fromAddress);
+      captureForm.elements.url.autofocus = !fromAddress;
+      query('#capture-save').autofocus = fromAddress;
+      captureDialog.showModal();
+      // Focusing Save can scroll the incoming URL out of view on short screens.
+      if (fromAddress) captureDialog.scrollTop = 0;
+      if (suggestions) openCaptureCollectionPicker(true);
+    }
+  }
+
+  function offerOpenItem(source) {
+    const open = element('button', 'secondary-action', 'Open item');
+    open.addEventListener('click', () => { actionStatus(''); openEditor(source); });
+    query('#action-status')?.append(doc.createTextNode(' '), open);
+  }
+
+  function showExistingLink(source, collection) {
+    actionStatus('This link is already in your library.', 6500);
+    if (collection && !itemCollections(source).includes(collection)) {
+      // Reusing an item can also share its notes. Never file it silently.
+      const add = element('button', 'secondary-action', `Add to ${collection}`);
+      add.addEventListener('click', () => {
+        const current = state.sources.find(item => item.id === source.id);
+        if (!current || itemData(current).trashed || !collectionNames().includes(collection)) {
+          actionStatus('The item or collection changed. Refresh and try again.');
+          return;
+        }
+        actionStatus('');
+        const names = itemCollections(current);
+        if (!names.includes(collection)) void changeItem(current, {collections: [...names, collection]});
+      });
+      query('#action-status')?.append(doc.createTextNode(' '), add);
+    }
+    offerOpenItem(source);
+  }
+
+  // A URL can be opened by anyone. Only the owner viewer can offer a save,
+  // and a request must never silently import a playlist or replace a draft.
+  function reviewAddress() {
+    // A native dialog stops being open before its close event resets the form.
+    // Wait for that reset before populating another link.
+    if (!incomingLinks.length || !state.libraryId || state.catalogAvailable === false || state.catalogError ||
+        captureMode || state.captureSaving || captureReading || doc.prerendering || query('dialog[open]') || isReadOnly()) return;
+    while (incomingLinks.length) {
+      const request = incomingLinks.shift();
+      const {url, collection: requested} = request;
+      if (!url) {
+        actionStatus('Enter a valid HTTP or HTTPS link in the address bar.');
+        continue;
+      }
+      const target = requested ? addressCollection(requested, collectionNames()) : {collection: addressDefault(storage, state)};
+      const collection = target.collection || '';
+      const suggestions = target.collection === null ? [] : target.suggestions;
+      const saved = globalThis.inntakeLinkCleanup.savedLink(state.sources, url, source => itemData(source).trashed);
+      if (saved) {
+        showExistingLink(saved, collection);
+        continue;
+      }
+      restorePendingCapture();
+      if (pendingCapture || pendingBatchCapture ||
+          ['url','note','title','category'].some(key => captureForm.elements[key].value)) {
+        incomingLinks.unshift(request);
+        actionStatus('Finish your previous item in Add to review the next link.');
+        return;
+      }
+      const instant = !suggestions && addressMode(storage, state) === 'instant' && !isYouTubePlaylist(url) &&
+        win.top === win && !new URLSearchParams(win.location.search).has('library');
+      if (instant) {
+        void saveItemCapture({
+          id: cryptoApi.randomUUID(), url, collection, fromAddress: true, instantRevision: state.collectionIconRevision,
+        }, {quick: true});
+      } else {
+        let hint = '';
+        if (target.collection === null) hint = 'Default collection unavailable. Choose where to save.';
+        else if (suggestions?.length) hint = `Choose a match for “${requested}”.`;
+        else if (suggestions) hint = `No match for “${requested}”. Choose where to save.`;
+        openCapture({url, collection, hint, suggestions, fromAddress: true});
+      }
+      return;
+    }
+  }
+  if (browserLocalViewer && !isReadOnly() && win?.location && captureForm) {
+    function receiveAddress() {
+      const request = takeAddressRequest(win);
+      if (request === null) return;
+      const url = captureLink(request.url);
+      const {collection} = request;
+      if (incomingLinks.some(link => link.url === url && link.collection === collection) ||
+          (captureDialog.open && url === captureForm.elements.url.value && collection === captureCollection?.value)) return;
+      incomingLinks.push({url, collection});
+      reviewAddress();
+    }
+    listen(win, 'hashchange', receiveAddress);
+    listen(win, 'inntake-viewer-ready', reviewAddress);
+    listen(doc, 'prerenderingchange', reviewAddress);
+    listen(doc, 'close', event => { if (event.target !== captureDialog) reviewAddress(); }, true);
+    receiveAddress();
   }
 
   function quickCapture(url, collection, searchValue = null) {
@@ -468,6 +586,7 @@ export function createCaptureController({
     const closeEl = query('#capture-close');
     if (closeEl) closeEl.disabled = false;
     showCaptureRetry();
+    if (incomingLinks.length) queueMicrotask(reviewAddress);
   }
 
   function closeSavedCapture() {
@@ -535,11 +654,19 @@ export function createCaptureController({
       if (search && search.value === searchValue) search.value = '';
       updateFilters();
       render();
+      if (result.duplicate) {
+        showExistingLink(result.source, payload.collection);
+        return true;
+      }
+      const message = payload.collection ? `${kind} saved in ${payload.collection}.` : `${kind} saved.`;
       if (result.warning) actionStatus(result.warning);
-      else if (!batch) successStatus(payload.collection ? `${kind} saved in ${payload.collection}.` : `${kind} saved.`);
-      const open = element('button', 'secondary-action', 'Open item');
-      open.addEventListener('click', () => { actionStatus(''); openEditor(result.source); });
-      if (!batch) query('#action-status')?.append(doc.createTextNode(' '), open);
+      else if (quick && payload.fromAddress && result.created) {
+        undoStatus(message, () => {
+          const current = state.sources.find(source => source.id === result.source.id);
+          if (current && !itemData(current).trashed) void changeItem(current, {trashed: true}, {undoing: true});
+        });
+      } else if (!batch) successStatus(message);
+      if (!batch) offerOpenItem(result.source);
       return true;
     } catch (error) {
       const message = pendingCapture ? 'Couldn’t confirm the save. Retry to finish.' : error.message;
@@ -547,7 +674,7 @@ export function createCaptureController({
       if (quick && !pendingCapture && !payload.url) actionStatus(message);
       else if (quick) {
         actionStatus('');
-        openCapture({message, url: payload.url, collection: payload.collection});
+        openCapture({message, url: payload.url, collection: payload.collection, fromAddress: payload.fromAddress});
       } else if (captureStatus) captureStatus.textContent = message;
       return false;
     } finally { endCapture(); }
@@ -587,6 +714,7 @@ export function createCaptureController({
       return;
     }
     const payload = {id: cryptoApi.randomUUID(), collection: fields.collection || ''};
+    if (captureMode === 'address') payload.fromAddress = true;
     if (cleanUrl) payload.url = cleanUrl;
     if (rawNote) payload.note = rawNote;
     if (rawTitle) payload.title = rawTitle;
@@ -861,6 +989,7 @@ export function createCaptureController({
     } finally {
       captureReading = false;
       updateCaptureButtons();
+      if (incomingLinks.length) queueMicrotask(reviewAddress);
     }
     if (state.captureSaving) return;
     if (!text.trim()) {
@@ -873,6 +1002,7 @@ export function createCaptureController({
   });
 
   function dispose() {
+    incomingLinks.length = 0;
     pendingCapture = null;
     pendingBatchCapture = null;
     for (const off of cleanups) off();

@@ -95,7 +95,7 @@ export async function syncOrFollowCanonicalJob({client, state, payload, knownJob
   }
 }
 
-export async function performSync(ctx, manual, knownJob = null) {
+export async function performSync(ctx, manual, knownJob = null, {forceCheck = false} = {}) {
   const {
     state,
     client,
@@ -183,6 +183,7 @@ export async function performSync(ctx, manual, knownJob = null) {
       binding,
       resolutions: state.resolutions,
       automatic: !manual,
+      forceCheck,
       allowAdoption: manual,
       report: reportProgress,
       onMetadataPreview: detail => window.dispatchEvent(new CustomEvent('inntake-restore-preview', {detail})),

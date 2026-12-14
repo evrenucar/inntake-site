@@ -1,8 +1,10 @@
 import {resolveServiceOrigin} from '../github/service-origin.js';
 import {
   UUID_RE,
+  SHARED_WORKSPACE_ID,
   SAFE_IMAGE_MIME,
   SHARED_QUEUE_PREFIX,
+  SHARED_DRAFTS_PREFIX,
   safeStorageGet,
   safeStorageSet,
   safeStorageRemove,
@@ -12,6 +14,7 @@ import {
 export function createShareClient({
   network = globalThis.fetch?.bind(globalThis),
   origin = resolveServiceOrigin(),
+  sharedWorkspace = '',
   getOwnerCsrfToken,
   setOwnerCsrfToken,
   getGuestCsrfToken,
@@ -20,10 +23,12 @@ export function createShareClient({
   if (typeof network !== 'function') throw new Error('Network fetch implementation is required.');
   let ownerCsrf = getOwnerCsrfToken?.() || null;
   let guestCsrf = getGuestCsrfToken?.() || null;
+  let verifiedGuestId = null;
 
   function setCsrf(role, token) {
     if (typeof token !== 'string' || !token) return;
     if (role === 'guest') {
+      if (guestCsrf !== token) verifiedGuestId = null;
       guestCsrf = token;
       setGuestCsrfToken?.(token);
     } else {
@@ -35,6 +40,9 @@ export function createShareClient({
   function urlFor(path) {
     if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
       throw new Error('Invalid service route.');
+    }
+    if (/^\/api\/share\/(editor|public)\/collections(?:\/|$)/.test(path) && SHARED_WORKSPACE_ID.test(sharedWorkspace)) {
+      path += (path.includes('?') ? '&' : '?') + 'workspace=' + sharedWorkspace;
     }
     return origin + path;
   }
@@ -63,6 +71,8 @@ export function createShareClient({
         app: data.app,
         version: data.version,
         libraryId: data.libraryId || null,
+        transport: data.capabilities?.transport,
+        collectionSharing: data.capabilities?.collectionSharing,
         providerMode: data.providerMode || 'live',
         simulated: data.simulated === true,
         liveConfigured: data.liveConfigured === true,
@@ -93,17 +103,26 @@ export function createShareClient({
     }
     setCsrf(role, data?.csrfToken);
     // The guest API keeps verified identity inside actor, separate from owner auth.
-    return role === 'guest'
-      ? {...data, githubUser: data?.actor?.githubUser ?? data?.githubUser ?? null}
-      : data;
+    if (role !== 'guest') return data;
+    const githubUser = data?.actor?.githubUser ?? data?.githubUser ?? null;
+    verifiedGuestId = data?.authenticated && data.csrfToken ? githubUser?.id ?? null : null;
+    return {...data, githubUser};
   }
 
-  async function request(role, path, {method = 'GET', body, retriedCsrf = false, timeoutMs = 30000} = {}) {
+  async function request(role, path, {method = 'GET', body, retriedCsrf = false, timeoutMs = 30000, expectedUserId} = {}) {
     const upper = method.toUpperCase();
     const mutating = !['GET', 'HEAD', 'OPTIONS'].includes(upper);
     if (mutating) {
       const activeCsrf = role === 'guest' ? guestCsrf : ownerCsrf;
-      if (!activeCsrf) await ensureSession(role, false);
+      if (!activeCsrf || (expectedUserId != null && verifiedGuestId == null)) await ensureSession(role, true);
+      // A different tab can switch users between authorization and a write.
+      // Bind retries to the identity that originally authorized the operation.
+      if (role === 'guest' && path.startsWith('/api/share/editor/')) {
+        expectedUserId ??= verifiedGuestId;
+        if (expectedUserId == null || String(verifiedGuestId) !== String(expectedUserId)) {
+          throw Object.assign(Error('Sign in with the GitHub account that started this edit.'), {authRequired:true});
+        }
+      }
     }
     const headers = {Accept: 'application/json'};
     if (mutating) {
@@ -129,7 +148,7 @@ export function createShareClient({
     if (!response.ok) {
       if (mutating && response.status === 403 && data?.code === 'csrf_failed' && !retriedCsrf) {
         await ensureSession(role, true);
-        return request(role, path, {method: upper, body, retriedCsrf: true, timeoutMs});
+        return request(role, path, {method: upper, body, retriedCsrf: true, timeoutMs, expectedUserId});
       }
       const err = new Error(data?.error || `Request failed (${response.status}).`);
       err.status = response.status;
@@ -235,9 +254,11 @@ export function createShareClient({
       return request('guest', `/api/share/${scope}/collections`);
     },
     getSharedCollection: cid => request('guest', `/api/share/public/collections/${assertUuid(cid, 'collection ID')}`),
-    listSharedItems: (scope, cid, includeDescendants = true) => {
+    listSharedItems: (scope, cid, includeDescendants = true, cursor = null) => {
       assertScope(scope);
-      return request('guest', `/api/share/${scope}/collections/${assertUuid(cid, 'collection ID')}/items?include_descendants=${includeDescendants ? 'true' : 'false'}`);
+      const params = new URLSearchParams({include_descendants: includeDescendants ? 'true' : 'false'});
+      if (cursor) params.set('cursor', cursor);
+      return request('guest', `/api/share/${scope}/collections/${assertUuid(cid, 'collection ID')}/items?${params}`);
     },
     getSharedItem: (scope, cid, itemId) => {
       assertScope(scope);
@@ -273,25 +294,25 @@ export function createShareClient({
       const safeInline = SAFE_IMAGE_MIME.has(contentType);
       return {blob, contentType, safeInline, filename: String(relativePath || '').split('/').at(-1) || 'attachment'};
     },
-    createSharedItem: (cid, data, operationId = crypto.randomUUID()) =>
+    createSharedItem: (cid, data, operationId = crypto.randomUUID(), expectedUserId) =>
       request('guest', `/api/share/editor/collections/${assertUuid(cid, 'collection ID')}/items`, {
         method: 'POST',
-        body: {...data, operation_id: operationId},
+        expectedUserId, body: {...data, operation_id: operationId},
       }),
-    updateSharedItem: (cid, itemId, patch, operationId = crypto.randomUUID()) =>
+    updateSharedItem: (cid, itemId, patch, operationId = crypto.randomUUID(), expectedUserId) =>
       request('guest', `/api/share/editor/collections/${assertUuid(cid, 'collection ID')}/items/${assertUuid(itemId, 'item ID')}`, {
         method: 'PATCH',
-        body: {...patch, operation_id: operationId},
+        expectedUserId, body: {...patch, operation_id: operationId},
       }),
-    uploadSharedAttachment: (cid, itemId, payload, operationId = crypto.randomUUID()) =>
+    uploadSharedAttachment: (cid, itemId, payload, operationId = crypto.randomUUID(), expectedUserId) =>
       request('guest', `/api/share/editor/collections/${assertUuid(cid, 'collection ID')}/items/${assertUuid(itemId, 'item ID')}/attachments`, {
         method: 'POST',
-        body: {...payload, operation_id: operationId},
+        expectedUserId, body: {...payload, operation_id: operationId},
       }),
-    removeSharedMembership: (cid, itemId, revision, operationId = crypto.randomUUID()) =>
+    removeSharedMembership: (cid, itemId, revision, operationId = crypto.randomUUID(), expectedUserId) =>
       request('guest', `/api/share/editor/collections/${assertUuid(cid, 'collection ID')}/items/${assertUuid(itemId, 'item ID')}/membership`, {
         method: 'DELETE',
-        body: {revision, operation_id: operationId},
+        expectedUserId, body: {revision, operation_id: operationId},
       }),
   };
 }
@@ -304,11 +325,11 @@ export async function prepareShareLookup({
   isBrowserLocal = false,
 } = {}) {
   const health = await shareClient.probeHealth();
-  if (!health.available) {
+  if (!health.available || health.collectionSharing === false) {
     return {
       ready: false,
       reason: 'unavailable',
-      message: 'Sharing service is unavailable here. Start the local Inntake access server to share collections.',
+      message: 'This host does not have collaborative sharing enabled.',
     };
   }
   const status = await shareClient.getOwnerStatus();
@@ -348,7 +369,7 @@ export async function prepareShareLookup({
       throw error;
     }
   }
-  if (isBrowserLocal) {
+  if (isBrowserLocal && health.transport !== 'github-direct') {
     try {
       await shareClient.syncShareWorkspace({direction: 'both'});
     } catch (error) {
@@ -365,9 +386,8 @@ export async function prepareShareLookup({
   }
   const listed = await shareClient.listOwnerCollections();
   const collections = listed?.collections || [];
-  const match = (collectionId && collections.find(c => c.collection_id === collectionId))
-    || collections.find(c => c.name === collectionName)
-    || null;
+  // A deleted collection can be replaced by another one with the same name.
+  const match = collections.find(c => collectionId ? c.collection_id === collectionId : c.name === collectionName);
   if (!match) {
     return {
       ready: false,
@@ -400,6 +420,7 @@ export async function loadSharedSessionState({
   collectionId = null,
   token = null,
   invitation = false,
+  readOnly = false,
 } = {}) {
   const health = await shareClient.probeHealth();
   if (!health.available) {
@@ -426,7 +447,8 @@ export async function loadSharedSessionState({
 
   let editorCollections = [];
   let editorDenied = false;
-  if (guest?.authenticated && guest?.githubUser) {
+  // Keep the live read link in its requested role even for a signed-in editor.
+  if (guest?.authenticated && guest?.githubUser && !readOnly && (!token || invitation)) {
     try {
       const res = await shareClient.listSharedCollections('editor');
       editorCollections = res?.collections || [];
@@ -460,7 +482,7 @@ export async function loadSharedSessionState({
   }
 
   // Never fall back to owner endpoints; only check public link scope if authorized.
-  if (!invitation && !publicCollections.length) {
+  if (!invitation && !linkError && !publicCollections.length) {
     try {
       const pubRes = await shareClient.listSharedCollections('public');
       publicCollections = pubRes?.collections || [];
@@ -480,7 +502,7 @@ export async function loadSharedSessionState({
         authorized: true,
         scope: 'public',
         canEdit: false,
-        editorNotGranted: Boolean(guest?.authenticated && !editorMatch),
+        editorNotGranted: editorDenied,
         health,
         guest,
         collection: publicMatch,
@@ -497,6 +519,8 @@ export async function loadSharedSessionState({
     ? guest?.authenticated
       ? 'This GitHub account does not have editor access to this collection.'
       : 'Sign in with the GitHub account the owner invited.'
+    : readOnly
+      ? 'This live read-only link is unavailable. Reopen the full link or ask the owner for a new one.'
     : linkError
     ? 'This share link is invalid, expired, or has been revoked. Paste a valid share link or sign in with GitHub.'
     : guest?.authenticated && editorDenied
@@ -517,6 +541,25 @@ export async function loadSharedSessionState({
     collections: [],
     message,
   };
+}
+
+// A just-saved entry can be fetched individually while it is outside the first
+// page. Keep one card per ID when its regular page arrives.
+export function mergeSharedPage(previous, page) {
+  const sources = new Map(previous.sources.map(source => [source.id, source]));
+  for (const source of page.sources) sources.set(source.id, source);
+  return {...previous, sources:[...sources.values()], items:{...previous.items, ...page.items}, next:page.next || null};
+}
+
+// Old invitations had no workspace or account selector. Only signal that
+// something is pending. Never transfer its contents into the current session.
+export function hasLegacyEdits(storage, collectionId) {
+  if (!UUID_RE.test(collectionId)) return false;
+  if (createOfflineWriteQueue(storage, collectionId).list().length) return true;
+  try {
+    const drafts = JSON.parse(safeStorageGet(storage, SHARED_DRAFTS_PREFIX + collectionId) || '{}');
+    return Object.keys(drafts).some(key => UUID_RE.test(key));
+  } catch { return false; }
 }
 
 export function createOfflineWriteQueue(storage = defaultStorage(), collectionId = 'default') {
@@ -556,7 +599,19 @@ export function createOfflineWriteQueue(storage = defaultStorage(), collectionId
     saveList(list().filter(r => r.operation_id !== operationId));
   }
 
-  async function replayAll({shareClient}) {
+  function clearSentDraft(op) {
+    if (op.kind !== 'update' || !op.operation_id) return;
+    const draftKey = SHARED_DRAFTS_PREFIX + collectionId;
+    try {
+      const drafts = JSON.parse(safeStorageGet(storage, draftKey) || '{}');
+      if (drafts[op.itemId]?.operation_id !== op.operation_id) return;
+      delete drafts[op.itemId];
+      if (Object.keys(drafts).length) safeStorageSet(storage, draftKey, JSON.stringify(drafts));
+      else safeStorageRemove(storage, draftKey);
+    } catch { /* Leave unreadable drafts untouched. */ }
+  }
+
+  async function replayAll({shareClient, expectedUserId}) {
     const pending = list();
     if (!pending.length) return {completed: 0, remaining: 0, reauthRequired: false};
     let guest;
@@ -564,6 +619,9 @@ export function createOfflineWriteQueue(storage = defaultStorage(), collectionId
       guest = await shareClient.ensureGuestSession(true);
       if (!guest?.authenticated || !guest?.githubUser) {
         return {completed: 0, remaining: pending.length, reauthRequired: true, error: 'Sign in with GitHub to replay saved offline edits.'};
+      }
+      if (expectedUserId != null && String(guest.githubUser.id) !== String(expectedUserId)) {
+        return {completed:0, remaining:pending.length, reauthRequired:true, error:'Sign in with the GitHub account that saved these edits.'};
       }
       const cols = await shareClient.listSharedCollections('editor');
       const allowedIds = new Set((cols?.collections || []).map(c => c.collection_id));
@@ -576,18 +634,22 @@ export function createOfflineWriteQueue(storage = defaultStorage(), collectionId
       return {completed: 0, remaining: pending.length, reauthRequired: true, error: error?.message || 'Reauthorization required before replaying edits.'};
     }
 
+    const actor = expectedUserId ?? guest.githubUser.id;
     let completed = 0;
     for (const op of pending) {
       try {
         if (op.kind === 'create') {
-          await shareClient.createSharedItem(op.collectionId, op.payload, op.operation_id);
+          await shareClient.createSharedItem(op.collectionId, op.payload, op.operation_id, actor);
         } else if (op.kind === 'update') {
-          await shareClient.updateSharedItem(op.collectionId, op.itemId, op.payload, op.operation_id);
+          await shareClient.updateSharedItem(op.collectionId, op.itemId, op.payload, op.operation_id, actor);
         } else if (op.kind === 'attachment') {
-          await shareClient.uploadSharedAttachment(op.collectionId, op.itemId, op.payload, op.operation_id);
+          await shareClient.uploadSharedAttachment(op.collectionId, op.itemId, op.payload, op.operation_id, actor);
         } else if (op.kind === 'remove_membership') {
-          await shareClient.removeSharedMembership(op.collectionId, op.itemId, op.payload.revision, op.operation_id);
+          await shareClient.removeSharedMembership(op.collectionId, op.itemId, op.payload.revision, op.operation_id, actor);
+        } else {
+          throw Error('This saved edit requires a newer version of Inntake.');
         }
+        clearSentDraft(op);
         remove(op.operation_id);
         completed++;
       } catch (error) {

@@ -89,6 +89,7 @@ export function createCollectionsController({
   renderLinkedPlaylists = () => {},
   openPlaylistLink = () => {},
   openShareDialog = () => {},
+  refreshLibrary = null,
   showTrash = () => {},
   saveDraft = async () => true,
   persistDrafts = () => {},
@@ -353,12 +354,40 @@ export function createCollectionsController({
     }
   }
 
+  async function setPlaylistCollection(name, playlist) {
+    if (isReadOnly() || state.organizing) return;
+    state.organizing = true;
+    try {
+      const response = await libraryFetch('/api/collections', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({
+          name, create:false, parent:state.collectionParents[name] ?? null,
+          pinned:state.pinnedCollections.includes(name), playlist, revision:state.collectionIconRevision,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        if (response.status === 409) await loadCatalog(true, {allowCollectionSave:true});
+        throw Error(result.error || 'Could not change the playlist setting.');
+      }
+      if (Boolean(result.settings?.playlistCollections?.includes(name)) !== playlist) {
+        throw Error('This library needs an update to save playlist settings.');
+      }
+      applyCollectionSettings(result);
+      const empty = playlist && name === query('#collection-filter')?.value && query('#play-collection')?.hidden;
+      const message = playlist ? 'Playlist enabled for “' + name + '”.' : 'Playlist turned off for “' + name + '”.';
+      actionStatus(empty ? message + ' Play collection appears when YouTube videos are visible.' : message, empty ? 5500 : 3000);
+    } catch (error) { actionStatus(error.message); }
+    finally { state.organizing = false; }
+  }
+
   function collectionMenu(name, inHeader = false) {
     if (isReadOnly()) return doc.createDocumentFragment();
     const menu = element('details', 'collection-menu');
     const summary = element('summary', '', '⋯');
     summary.setAttribute('aria-label', name ? `Collection actions for ${name}` : 'Library actions');
     const options = element('div', 'collection-menu-options');
+    const playlist = state.playlistCollections?.includes(name) === true;
     const actions = name ? [
       ['New subcollection', () => openCollectionDialog(true, name)],
       ['Edit collection', () => openCollectionDialog(false, null, name)],
@@ -366,17 +395,36 @@ export function createCollectionsController({
     ] : [];
     if (name) {
       actions.push(
+        ['Playlist collection', () => setPlaylistCollection(name, !playlist), 'playlist'],
         ['Link playlist…', () => openPlaylistLink(name)],
         ['Delete collection…', () => changeCollectionLifecycle('delete', name)]
       );
     }
     if (inHeader) {
       const show = query('#archive-filter')?.value !== 'trash';
+      if (refreshLibrary) actions.unshift(['Refresh library', refreshLibrary, 'refresh']);
       actions.push([show ? 'Go to trash' : 'Back to items', () => showTrash(show)]);
     }
-    for (const [label, action] of actions) {
+    for (const [label, action, kind] of actions) {
       const button = element('button', label === 'Delete collection…' ? 'delete-action' : '', label);
-      button.addEventListener('click', () => { menu.open = false; action(); });
+      if (kind === 'refresh') button.className = 'refresh-library';
+      if (kind === 'playlist') {
+        button.className = 'playlist-collection-toggle';
+        button.setAttribute('role', 'switch');
+        button.setAttribute('aria-checked', String(playlist));
+        button.title = 'Show Play collection when this collection has visible YouTube videos';
+      }
+      button.addEventListener('click', async event => {
+        menu.open = false;
+        if (kind !== 'playlist' || event.detail !== 0) return action();
+        // Saving rebuilds both menus. Preserve keyboard focus at the original trigger.
+        summary.focus({preventScroll:true});
+        await action();
+        if (summary.isConnected || doc.activeElement !== doc.body) return;
+        const owner = inHeader ? query('#current-collection-menu') :
+          [...doc.querySelectorAll('#collection-tree .collection-row')].find(row => row.dataset.folder === name);
+        owner?.querySelector('summary')?.focus({preventScroll:true});
+      });
       options.append(button);
     }
     attachMenu(menu, summary, options);
@@ -386,6 +434,7 @@ export function createCollectionsController({
   function applyCollectionSettings(result) {
     state.collectionParents = result.settings.parents;
     state.pinnedCollections = result.settings.pinned;
+    state.playlistCollections = result.settings.playlistCollections || [];
     state.collectionAppearance = result.settings.appearance || {};
     state.collectionOrder = result.settings.order || [];
     state.collectionIcons = result.settings.icons;
@@ -599,7 +648,7 @@ export function createCollectionsController({
     if (!tree) return;
     const key = JSON.stringify([
       selected, query('#archive-filter')?.value, collectionNames(), state.collectionParents,
-      state.pinnedCollections, state.collectionOrder, state.collectionAppearance, state.collectionIcons,
+      state.pinnedCollections, state.playlistCollections, state.collectionOrder, state.collectionAppearance, state.collectionIcons,
       state.iconLibraryLoaded, state.publicationStates, state.currentSharedRepositories,
       [...collapsedCollections], state.trashReturn, state.browserSharingAvailable,
       inlineCollectionSearchOpen, inlineCollectionQuery, [...inlineCollectionMatches],
@@ -934,6 +983,7 @@ export function createCollectionsController({
       if (!response.ok) throw Object.assign(new Error(result.error || 'Could not save this collection.'), {status: response.status});
       state.collectionParents = result.settings.parents;
       state.pinnedCollections = result.settings.pinned;
+      state.playlistCollections = result.settings.playlistCollections || [];
       state.collectionAppearance = result.settings.appearance || {};
       state.collectionOrder = result.settings.order || [];
       state.collectionIcons = result.settings.icons;
@@ -1202,6 +1252,7 @@ export function createCollectionsController({
       onInlineQuery: filterInlineCollections,
       getInlineButtons: () => [...(query('#collection-tree')?.querySelectorAll('.collection-chip') || [])].filter(button => button.dataset.searchMatch === 'true'),
     });
+    listen(query('#mobile-collection-search'), 'click', collectionFinder.open);
     listen(doc, 'keydown', event => {
       if (event.defaultPrevented || event.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey
           || event.key.toLowerCase() !== 's'

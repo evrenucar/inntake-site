@@ -1,3 +1,4 @@
+import {base64Bytes} from '../storage/base64.js';
 import {compactCaptureImage} from '../items/image-tools.js';
 import {youtubeVideoId, preferredVideoTitleLanguage, videoTitleLanguage} from './link-metadata.js';
 import {directPublicPageUrl, fetchPublicPagePreview} from '../sharing/public-page-preview.js';
@@ -180,7 +181,7 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
     if(!preview.title&&!preview.description)throw Error('Website returned no preview.');
     if(result.thumbnail&&['image/jpeg','image/png','image/webp'].includes(result.thumbnail.mime)&&typeof result.thumbnail.base64==='string'&&result.thumbnail.base64.length<=1400000&&/^[A-Za-z0-9+/]+=*$/.test(result.thumbnail.base64)){
       try {
-        const bytes=Uint8Array.from(atob(result.thumbnail.base64),c=>c.charCodeAt(0));
+        const bytes=base64Bytes(result.thumbnail.base64);
         if(bytes.length>1024*1024)throw Error('Preview image too large.');
         const file=await compact(new Blob([bytes],{type:result.thumbnail.mime}),{minBytes:0,maxEdge:480,quality:.8});
         if(file.size<=512*1024&&['image/jpeg','image/png','image/webp'].includes(file.type))preview.thumbnail={mime:file.type,bytes:new Uint8Array(await file.arrayBuffer())};
@@ -205,7 +206,7 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
       const fallbackRow=language!=='en'&&!directPublicPageUrl(canonicalUrl)?cache.get(enKey):null;
       const row=exactRow?.expiresAt>now()?exactRow:fallbackRow?.expiresAt>now()?fallbackRow:null;
       const cached=row;
-      const fetched=cached?{title:cached.title,description:cached.description,...(cached.thumbnail?{thumbnail:{mime:cached.thumbnail.mime,bytes:Uint8Array.from(atob(cached.thumbnail.base64),c=>c.charCodeAt(0))}}: {})}:await lookup(canonicalUrl,controller.signal,language);
+      const fetched=cached?{title:cached.title,description:cached.description,...(cached.thumbnail?{thumbnail:{mime:cached.thumbnail.mime,bytes:base64Bytes(cached.thumbnail.base64)}}: {})}:await lookup(canonicalUrl,controller.signal,language);
       if(!usable()||controller.signal.aborted)return;
       const preview={title:fetched.title,description:fetched.description,...(fetched.thumbnail?{thumbnail:fetched.thumbnail}: {})};
       if(!cached&&(!preview.thumbnail||preview.thumbnail.bytes.length<=128*1024)&&

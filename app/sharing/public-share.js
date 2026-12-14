@@ -1,16 +1,34 @@
 import {fetchPublicDriveShare, googleConfig, parseDriveShareLocation} from './drive-share.js';
-import {boundedBytes, openShare, parseShareFragment, safeShareUrl, SHARE_LIMITS} from './share-bundle.js';
-const ownerPattern = /^[a-z\d][a-z\d-]{0,38}$/i, repoPattern = /^[a-z\d][a-z\d_.-]{0,99}$/i, idPattern = /^[A-Za-z0-9_-]{22}$/;
+import {boundedBytes, decodeShareKey, DEFAULT_SHARE_REPOSITORY, openShare, parseShareFragment, safeShareUrl, SHARE_LIMITS, validShareBranch, validShareId, validShareRepository} from './share-bundle.js';
 export function parsePublicShareLocation(href) {
-  const url = new URL(href), owner = url.searchParams.get('owner'), repo = url.searchParams.get('repo'), id = url.searchParams.get('id');
-  if (!ownerPattern.test(owner || '') || !repoPattern.test(repo || '') || !idPattern.test(id || '') || ['.', '..'].includes(repo) ||
-      [...url.searchParams.keys()].some(key => !['owner', 'repo', 'id', 'branch'].includes(key)) || new Set(url.searchParams.keys()).size !== [...url.searchParams.keys()].length) throw Error('This share link is incomplete. Ask its owner for the full link.');
-  const branch = url.searchParams.get('branch') || 'main';
-  if (!/^[a-z\d][a-z\d._/-]{0,127}$/i.test(branch) || branch.includes('..') || branch.endsWith('.') || branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) throw Error('Invalid publishing branch.');
-  return {owner, repo, id, branch, key: parseShareFragment(url.hash)};
+  const url = new URL(href), invalid = () => Error('This share link is incomplete. Ask its owner for the full link.');
+  let owner, repo, branch, id, key;
+  if (url.hash.startsWith('#g/')) {
+    if (url.search || url.hash.length > 360) throw invalid();
+    const parts = url.hash.slice(3).split('/');
+    if (parts.length < 3) throw invalid();
+    key = decodeShareKey(parts.pop());
+    id = parts.pop();
+    owner = parts.shift();
+    repo = parts.length ? parts.shift() : DEFAULT_SHARE_REPOSITORY;
+    branch = parts.length ? parts.join('/') : 'main';
+  } else {
+    // Original links carry public routing fields in the query and only the key in the fragment.
+    const params = url.searchParams, names = [...params.keys()];
+    if (new Set(names).size !== names.length || names.some(name => !['owner','repo','id','branch'].includes(name))) throw invalid();
+    owner = params.get('owner');
+    repo = params.get('repo');
+    id = params.get('id');
+    branch = params.get('branch') || 'main';
+    key = parseShareFragment(url.hash);
+  }
+  if (!validShareRepository(owner,repo) || !validShareId(id)) throw invalid();
+  if (!validShareBranch(branch)) throw Error('Invalid publishing branch.');
+  return {owner, repo, id, branch, key};
 }
 export async function loadPublicShare(href, {network = globalThis.fetch?.bind(globalThis)} = {}) {
-  if (new URL(href).searchParams.get('provider') === 'gdrive') {
+  const url = new URL(href);
+  if (url.hash.startsWith('#d/') || url.searchParams.get('provider') === 'gdrive') {
     const reference = parseDriveShareLocation(href);
     const {apiKey} = googleConfig();
     if (!apiKey) throw Error('Google Drive sharing is unavailable on this host. Ask the owner for a new link.');

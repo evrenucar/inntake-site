@@ -1,9 +1,11 @@
 import {createRestorePreview} from './restore-preview.js';
 import {resolveEntryReference} from '../items/entry-reference.js';
+import {isProviderPreview, setDirectPreview} from '../items/entry-images.js';
 import {styleKey, accentOn, createThemeController} from './viewer-theme.js';
 import {createImageViewer} from './viewer-image-viewer.js';
 import {createVideoPlayer} from './viewer-player.js';
-import {createWorkspaceNavigation} from './viewer-navigation.js';
+import {youtubeVideoId} from '../links/link-metadata.js';
+import {createCatalogRefresh, createWorkspaceNavigation, refreshLibrary} from './viewer-navigation.js';
 import {createActionMenuController} from './viewer-menus.js';
 import {createPlaylistController} from './viewer-playlists.js';
 import {createIconController} from './viewer-icons.js';
@@ -130,8 +132,9 @@ function replaceSources(next) {
 }
 
 let annotations = {}, collectionIds = {}, currentSharedRepositories = {}, publicationStates = {};
-let collectionParents = {}, pinnedCollections = [], collectionAppearance = {}, collectionOrder = [];
+let collectionParents = {}, pinnedCollections = [], playlistCollections = [], collectionAppearance = {}, collectionOrder = [];
 let linkedPlaylists = [], deletedCollections = [], collectionIcons = {}, collectionIconRevision = null;
+let addressCaptureMode = 'ask', addressCaptureCollectionId = '';
 let collectionRenameAvailable = false, libraryId = null, catalogVersion = null, loading = false;
 let editing = null, saving = false, captureSaving = false, iconSaving = false, organizing = false;
 let draggingItem = null, draggingCollection = null, movingSource = null, canonicalConnectController = null;
@@ -143,7 +146,7 @@ const state = {
   activeCategory: '',
   browserSharingAvailable: !browserLocalViewer,
   view: 'cards',
-  cardSize: window.matchMedia('(max-width: 700px)').matches ? 'compact' : 'medium',
+  cardSize: 'medium',
   preferenceCollection: null,
   editorRevision: null,
   editorBaseline: null,
@@ -172,9 +175,12 @@ const state = {
   get finishingRestore() { return finishingRestore; }, set finishingRestore(v) { finishingRestore = v; },
   get collectionIcons() { return collectionIcons; }, set collectionIcons(v) { collectionIcons = v; },
   get collectionIconRevision() { return collectionIconRevision; }, set collectionIconRevision(v) { collectionIconRevision = v; },
+  get addressCaptureMode() { return addressCaptureMode; }, set addressCaptureMode(v) { addressCaptureMode = v; },
+  get addressCaptureCollectionId() { return addressCaptureCollectionId; }, set addressCaptureCollectionId(v) { addressCaptureCollectionId = v; },
   get iconSaving() { return iconSaving; }, set iconSaving(v) { iconSaving = v; },
   get collectionParents() { return collectionParents; }, set collectionParents(v) { collectionParents = v; },
   get pinnedCollections() { return pinnedCollections; }, set pinnedCollections(v) { pinnedCollections = v; },
+  get playlistCollections() { return playlistCollections; }, set playlistCollections(v) { playlistCollections = v; },
   get organizing() { return organizing; }, set organizing(v) { organizing = v; },
   get draggingItem() { return draggingItem; }, set draggingItem(v) { draggingItem = v; },
   get collectionAppearance() { return collectionAppearance; }, set collectionAppearance(v) { collectionAppearance = v; },
@@ -245,27 +251,17 @@ function setSavedImage(image, path, {thumbnail = true, lazy = true, fallback = n
     }
     offlineImageRetries.delete(image);
     image.addEventListener('load', () => { image.style.aspectRatio = ''; }, {once: true});
-    image.src = url;
+    if (url === fallback && isProviderPreview(url)) setDirectPreview(image,url,() => image._savedImageRequest === request);
+    else image.src = url;
   };
   if (lazy && lazyPreviewObserver) { pendingImageLoads.set(image, start); lazyPreviewObserver.observe(image); }
   else start();
 }
 
 function webLink(value) {
+  if (!value) return null;
   try { const url = new URL(value); return ['https:', 'http:'].includes(url.protocol) ? url : null; }
   catch { return null; }
-}
-
-function youtubeVideoId(value) {
-  const url = webLink(value);
-  if (!url) return null;
-  const host = url.hostname.toLowerCase().replace(/^(www\.|m\.)/, '');
-  let id;
-  if (host === 'youtu.be') id = url.pathname.split('/')[1];
-  else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
-    id = url.pathname === '/watch' ? url.searchParams.get('v') : /^\/(?:shorts|embed|live)\/([^/]+)/.exec(url.pathname)?.[1];
-  }
-  return typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
 }
 
 function itemData(source) {
@@ -308,7 +304,7 @@ function itemCollections(source) {
 }
 
 let collectionCountsCache = null, collectionNamesCacheKey = null, collectionNamesCached = [];
-let collectionMetaKeyCache = null, collectionMetaSig = '', collectionPathParentsRef = null, collectionPathMemo = new Map();
+let collectionMetaKeyCache = null, collectionMetaSig = '', collectionMetaRevision = 0, collectionPathParentsRef = null, collectionPathMemo = new Map();
 
 function invalidateCollectionIndexes() {
   collectionCountsCache = null;
@@ -378,11 +374,18 @@ function collectionSelect(select, selected, topLabel = null, exclude = null) {
   select.value = selected || '';
 }
 function collectionMetaSignature() {
-  const key = [collectionParents, collectionIcons, collectionAppearance, state.iconLibraryLoaded, linkedPlaylists];
-  if (collectionMetaKeyCache && key.every((v, i) => v === collectionMetaKeyCache[i])) return collectionMetaSig;
+  const key = [collectionParents, collectionIcons, collectionAppearance, linkedPlaylists];
+  if (collectionMetaKeyCache && key.every((v, i) => v === collectionMetaKeyCache[i])) return collectionMetaRevision;
   collectionMetaKeyCache = key;
-  collectionMetaSig = JSON.stringify([collectionParents, collectionIcons, collectionAppearance, state.iconLibraryLoaded, linkedPlaylists.length]);
-  return collectionMetaSig;
+  // Share one copy of the metadata across all item keys. A playlist rename
+  // or membership change also changes the badges, even with the same count.
+  const signature = JSON.stringify([collectionParents, collectionIcons, collectionAppearance,
+    linkedPlaylists.map(({id, title, collection, video_ids}) => [id, title, collection, video_ids])]);
+  if (signature !== collectionMetaSig) {
+    collectionMetaSig = signature;
+    collectionMetaRevision++;
+  }
+  return collectionMetaRevision;
 }
 
 function membershipInView(source) {
@@ -512,11 +515,9 @@ const iconController = createIconController({
   $, element, paletteFor, accentOn, getCollectionIcons: () => collectionIcons,
   getPickerIcon: () => state.pickerIcon, setPickerIcon: value => { state.pickerIcon = value; },
   isReadOnly: () => globalThis.inntakeViewerCapabilities?.readOnly === true, browserLocalViewer,
-  isBusy: () => Boolean(organizing || draggingItem || draggingCollection), hasSources: () => sources.length > 0,
-  render, onLibraryLoaded: () => { state.iconLibraryLoaded = true; },
+  onLibraryLoaded: () => { state.iconLibraryLoaded = true; },
 });
-const {collectionIconNode, renderIconPicker, loadIconLibrary} = iconController;
-renderIconPicker();
+const {collectionIconNode, renderIconPicker} = iconController;
 
 const actionMenus = createActionMenuController({editor, onEscape: () => dragController?.cancelCurrentDrag()});
 const {attachMenu} = actionMenus;
@@ -532,6 +533,7 @@ dragController = createDragController({
   orderedChildren: parent => collectionsController.orderedChildren(parent),
   moveCollection: (...args) => collectionsController.moveCollection(...args),
   navigationScrollerAt: point => collectionsController.navigationScrollerAt(point),
+  libraryScroller: () => workspaceNavigation?.libraryScroller(),
   updateDragNavigation: event => workspaceNavigation?.updateDragNavigation(event),
 });
 
@@ -544,10 +546,12 @@ collectionsController = createCollectionsController({
   renderLinkedPlaylists: collection => playlistController?.renderLinkedPlaylists(collection),
   openPlaylistLink: name => playlistController?.openPlaylistLink(name),
   openShareDialog: name => settingsController?.openShareDialog(name),
+  refreshLibrary: () => workspaceNavigation?.refresh(),
   showTrash, saveDraft, persistDrafts, undoStatus,
 });
 
 videoPlayer = createVideoPlayer({
+  libraryScroller: () => workspaceNavigation?.libraryScroller(),
   cards, element, youtubeVideoId, externalButton: (...args) => viewerRenderer.externalButton(...args), render,
 });
 
@@ -570,12 +574,19 @@ viewerRenderer = createViewerRenderer({
   preferredVideoTitleLanguage: () => preferredVideoTitleLanguage(localStorage),
 });
 
-imageViewer = createImageViewer({$, resolvedLocalPath, contextCopyButton: viewerRenderer.contextCopyButton});
+imageViewer = createImageViewer({
+  $, resolvedLocalPath:viewerRenderer.resolveFullImage, copyImage:viewerRenderer.copyImage,
+  videoThumbnail:viewerRenderer.videoThumbnail,
+  applyCrop:readOnlyViewer ? null : (...args) => editorController.applyImageCrop(...args),
+});
 
 editorController = createEditorController({
   ...shared, editor, fields, paletteFor, localPath, resolvedLocalPath, setSavedImage, youtubeVideoId,
   entryProjection, activeEntryImages: viewerRenderer.activeEntryImages, showOverview, sourceLink: viewerRenderer.sourceLink,
-  updateDraftPreview: viewerRenderer.updateDraftPreview, openImageViewer: imageViewer.openImageViewer,
+  updateDraftPreview: viewerRenderer.updateDraftPreview, refreshSavedPreview: viewerRenderer.refreshSavedPreview,
+  openImageViewer: imageViewer.openImageViewer,
+  copySingleImage: viewerRenderer.copySingleImage,
+  videoThumbnail: viewerRenderer.videoThumbnail,
   readCaptureImage: file => captureController.readCaptureImage(file),
   syncWorkspaceLayout: () => workspaceNavigation?.syncWorkspaceLayout(),
   updatePlaylistRefreshStatus, checkScheduledPlaylistRefresh,
@@ -583,6 +594,15 @@ editorController = createEditorController({
 
 workspaceNavigation = createWorkspaceNavigation({
   $, storage: localStorage, editor, browserLocalViewer,
+  onPullRefresh: readOnlyViewer ? null : () => refreshLibrary({
+    online: navigator.onLine !== false,
+    sync: () => browserLocalViewer ? window.__inntakeRefreshGitHub?.() : canonicalConnectController?.refreshConnected(),
+    reload: async () => {
+      const loaded = await loadCatalog(true);
+      if (catalogError) throw Error('Could not read the library.');
+      return loaded !== false;
+    },
+  }),
   arrangeCollectionColumns: collectionsController.arrangeCollectionColumns,
   revealSelectedCollection: collectionsController.revealSelectedCollection,
   scheduleTitleFit: collectionsController.scheduleTitleFit,
@@ -600,7 +620,7 @@ playlistController = createPlaylistController({
 });
 
 captureController = createCaptureController({
-  ...shared, search, sessionStorage, changeItem, openEditor,
+  ...shared, search, sessionStorage, changeItem, openEditor, undoStatus,
   requestPlaylistChange: playlistController.requestPlaylistChange,
   preferredVideoTitleLanguage: () => preferredVideoTitleLanguage(localStorage), enableBackdropDismiss,
 });
@@ -630,7 +650,10 @@ const requestedReference = browserLocalViewer ? new URLSearchParams(location.sea
 let requestedItem = requestedReference ? resolveEntryReference(requestedReference) || requestedReference : null;
 
 async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
-  if (loading || saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') || pendingArchives.size || pendingImpacts.size) return false;
+  const busy = () => saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) ||
+    draggingItem || draggingCollection || document.querySelector('.collection-menu[open]') ||
+    pendingArchives.size || pendingImpacts.size;
+  if (loading || busy()) return false;
   loading = true;
   const sourceSnapshot = sources, annotationSnapshot = annotations, collectionSnapshot = collectionIconRevision;
   try {
@@ -653,7 +676,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
         recoveredDraftNoticePending = drafts.size > 0;
       } catch { actionStatus('A saved browser draft could not be read. Existing library files are unaffected.'); }
     }
-    if (saving || captureSaving || iconSaving || (organizing && !allowCollectionSave) || draggingItem || draggingCollection || pendingArchives.size || pendingImpacts.size) return;
+    if (busy()) return false;
     const restoreStateChanged = browserLocalViewer && !sources.length && (finishingRestore || catalogError || !catalogAvailable || deviceSnapshotPresent !== (catalog.deviceSnapshotPresent === true));
     catalogAvailable = true;
     catalogError = false;
@@ -662,6 +685,8 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
     restorePreview.catalogAccepted(catalog);
     if (catalogVersion === catalog.version && !manual) { if (restoreStateChanged) render(); return; }
     catalogVersion = catalog.version;
+    addressCaptureMode = catalog.addressCaptureMode === 'instant' ? 'instant' : 'ask';
+    addressCaptureCollectionId = catalog.addressCaptureCollectionId || '';
     deletedCollections = catalog.deletedCollections || [];
     collectionIds = catalog.collectionIds || {};
     publicationStates = catalog.publicationStates || {};
@@ -673,6 +698,7 @@ async function loadCatalog(manual = false, {allowCollectionSave = false} = {}) {
     annotations = catalog.items;
     collectionParents = catalog.collectionParents || {};
     pinnedCollections = catalog.pinnedCollections || [];
+    playlistCollections = catalog.playlistCollections || [];
     collectionAppearance = catalog.collectionAppearance || {};
     collectionOrder = catalog.collectionOrder || [];
     linkedPlaylists = catalog.youtubePlaylists || [];
@@ -715,18 +741,15 @@ $('#refresh').addEventListener('click', () => loadCatalog(true));
 let initialStyle;
 try { initialStyle = localStorage.getItem(styleKey); } catch {}
 selectLibraryStyle(initialStyle);
-loadIconLibrary();
 loadCatalog();
 
 if (browserLocalViewer && !(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
-  let refreshTimer;
-  function queueLocalRefresh() {
-    clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(async () => { if (await loadCatalog() === false) queueLocalRefresh(); }, 250);
-  }
-  window.addEventListener('storage', event => { if (event.key === null || event.key === 'inntake-local-library-v1') queueLocalRefresh(); });
-  window.addEventListener('inntake-metadata-saved', queueLocalRefresh);
+  const refresh = createCatalogRefresh(loadCatalog);
+  window.addEventListener('storage', event => { if (event.key === null || event.key === 'inntake-local-library-v1') refresh.queue(); });
+  window.addEventListener('inntake-metadata-saved', refresh.queue);
+  window.addEventListener('inntake-library-imported', () => { refresh.imported(); settingsController.maybeResumePendingShare(); });
 } else if (!(globalThis.inntakeViewerCapabilities?.readOnly === true)) {
+  window.addEventListener('inntake-library-imported', () => { loadCatalog(true); settingsController.maybeResumePendingShare(); });
   setInterval(() => { if (!document.hidden) loadCatalog(); }, 3500);
   ensureServerCapabilities().then(caps => {
     if (!caps.accessServer) return;
@@ -738,7 +761,6 @@ if (browserLocalViewer && !(globalThis.inntakeViewerCapabilities?.readOnly === t
   });
 }
 
-window.addEventListener('inntake-library-imported', () => { loadCatalog(true); settingsController.maybeResumePendingShare(); });
 window.addEventListener('focus', () => loadCatalog());
 
 // Dispose plaintext and playback before BFCache/history can retain the page view.

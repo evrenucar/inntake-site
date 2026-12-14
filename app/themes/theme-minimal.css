@@ -186,7 +186,7 @@
   }
   & .collection-count { font-size: 11px; opacity: .6; }
 
-  & :is(dialog, #editor, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
+  & :is(dialog:not(:where(#image-viewer)), #editor, .filter-panel, .collection-menu-options, .card-actions-menu > div, #edit-collections, #action-status, #drag-feedback) {
     background: var(--card);
     border: 1px solid var(--line);
     border-radius: 10px;

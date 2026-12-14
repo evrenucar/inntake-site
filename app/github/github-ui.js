@@ -135,7 +135,7 @@ function showConflicts(conflicts) {
 async function options() {
   await writeValues('state', [['githubOptions', {automatic:automatic.checked}]]);
 }
-async function perform(manual) {
+async function perform(manual, {forceCheck = false} = {}) {
   if (busy) return {pending:true};
   if (!navigator.onLine) { report('Offline · changes saved on this device'); return; }
   busy = true; run.disabled = true;
@@ -150,7 +150,7 @@ async function perform(manual) {
       transferring = true; renderSyncState(); report(message);
       if (detail) window.dispatchEvent(new CustomEvent('inntake-sync-progress', {detail}));
     };
-    const result = await syncWorkspace({repo:repo.value, branch:branch.value.trim(), token:secret, report:progress, resolutions, automatic:!manual});
+    const result = await syncWorkspace({repo:repo.value, branch:branch.value.trim(), token:secret, report:progress, resolutions, automatic:!manual, forceCheck});
     choices.replaceChildren();
     if (result.conflicts) { showConflicts(result.conflicts); return {pause:true}; }
     if (result.retry) { dirty = true; return {pending:true}; }
@@ -232,6 +232,16 @@ forget.addEventListener('click', async () => {
 window.addEventListener('inntake-connection-changed', () => { scheduler.stop(); restoreConnection().catch(() => {}); });
 
 let serviceController;
+// Reuse Sync now's transfer path without touching the token form, saved
+// credentials, automatic schedule, connection setup or conflict decisions.
+window.__inntakeRefreshGitHub = () => {
+  if (upgrading) return {pause:true};
+  if (serviceModeActive) return serviceController?.refreshConnected() ?? null;
+  if (!connected || !bound) return null;
+  if (busy) return {pending:true};
+  if (['auth','workspace','conflict'].includes(issue)) return {pause:true};
+  return perform(false, {forceCheck:true});
+};
 async function refreshConnection() {
   await restoreConnection();
   await serviceController?.refresh();

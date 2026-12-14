@@ -4,7 +4,13 @@ import {thumbnailCacheKey} from '../items/remote-thumbnails.js';
 import {compactCaptureImage} from '../items/image-tools.js';
 import {rasterMime} from './share-bundle.js';
 
-export const PUBLICATION_PREVIEW_LIMITS=Object.freeze({videos:256,downloads:8,concurrency:2,deadlineMs:8000,downloadBytes:2*1024*1024,previewBytes:512*1024,totalBytes:4*1024*1024,imageDimension:2048,imagePixels:4*1024*1024});
+// Allow a normal playlist to publish on a cold device. Keep the aggregate
+// download ceiling of the old eight 2 MiB requests, even for large responses.
+export const PUBLICATION_PREVIEW_LIMITS=Object.freeze({
+  videos:256, downloads:32, concurrency:4, deadlineMs:8000,
+  downloadBytes:2*1024*1024, networkBytes:16*1024*1024,
+  previewBytes:512*1024, totalBytes:4*1024*1024, imageDimension:2048, imagePixels:4*1024*1024,
+});
 const types=new Set(['image/jpeg','image/png','image/webp']);
 export function youtubePreviewUrl(id) {
   return /^[A-Za-z0-9_-]{11}$/.test(id||'')?`https://i.ytimg.com/vi/${id}/hqdefault.jpg`:null;
@@ -41,7 +47,7 @@ export function createPublicationPreviewSession({readCached,writeCached,network=
   compact=compactCaptureImage,verify=decodePreview,online=()=>globalThis.navigator?.onLine!==false,assertCurrent=async()=>{},signal,
   now=Date.now,deadlineMs=PUBLICATION_PREVIEW_LIMITS.deadlineMs}={}) {
   const limits=PUBLICATION_PREVIEW_LIMITS,memo=new Map(),controller=new AbortController();
-  let bytesUsed=0,downloads=0,timer,disposed=false;
+  let bytesUsed=0,downloads=0,received=0,timer,disposed=false;
   const cancel=()=>controller.abort();signal?.addEventListener('abort',cancel,{once:true});
   async function check(){if(disposed||signal?.aborted)throw abortError();await assertCurrent();}
   async function optional(work){
@@ -60,7 +66,7 @@ export function createPublicationPreviewSession({readCached,writeCached,network=
     return null;
   }
   async function download(id) {
-    if(!online()||controller.signal.aborted||downloads>=limits.downloads)return null;
+    if(!online()||controller.signal.aborted||downloads>=limits.downloads||received>=limits.networkBytes)return null;
     downloads++;const url=youtubePreviewUrl(id);
     const preview=await optional(async()=>{
       const response=await network(url,{mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal});
@@ -68,7 +74,19 @@ export function createPublicationPreviewSession({readCached,writeCached,network=
       if(!response.ok||['opaque','opaqueredirect'].includes(response.type)||!types.has(mime)||Number(response.headers.get('content-length'))>limits.downloadBytes){await response.body?.cancel();return null;}
       const reader=response.body?.getReader();if(!reader)return null;
       const chunks=[];let size=0;
-      try {while(true){const row=await reader.read();if(row.done)break;size+=row.value.byteLength;if(controller.signal.aborted||size>limits.downloadBytes){await reader.cancel();return null;}chunks.push(row.value);}}
+      try {
+        while(true){
+          const row=await reader.read();
+          if(row.done)break;
+          size+=row.value.byteLength;
+          received+=row.value.byteLength;
+          if(controller.signal.aborted||size>limits.downloadBytes||received>limits.networkBytes){
+            await reader.cancel();
+            return null;
+          }
+          chunks.push(row.value);
+        }
+      }
       finally {reader.releaseLock();}
       const original=new Blob(chunks,{type:mime}),bytes=new Uint8Array(await original.arrayBuffer());
       if(!validPreview({bytes,mime},limits.downloadBytes))return null;
@@ -105,7 +123,7 @@ export function createPublicationPreviewSession({readCached,writeCached,network=
     }
     let cursor=0;
     await Promise.all(Array.from({length:limits.concurrency},async()=>{
-      while(cursor<missing.length&&slots>0&&remaining>0&&!controller.signal.aborted){
+      while(cursor<missing.length&&slots>0&&remaining>0&&downloads<limits.downloads&&received<limits.networkBytes&&!controller.signal.aborted){
         const id=missing[cursor++];await check();const row=await download(id);await check();
         if(row&&slots>0&&row.bytes.length<=remaining){remember(id,row);remaining-=row.bytes.length;slots--;}
       }

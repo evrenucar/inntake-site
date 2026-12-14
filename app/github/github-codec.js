@@ -1,3 +1,4 @@
+import {base64Bytes} from '../storage/base64.js';
 import {imageMarker,imageTokens} from '../items/entry-images.js';
 // The private repository uses the same Markdown and attachment paths as the Mac library.
 const encoder = new TextEncoder();
@@ -13,7 +14,7 @@ const forbiddenSettingsKeys = new Set([
 ]);
 const knownSettingsKeys = new Set([
   'version', 'youtubePlaylists', 'youtubeRequests', 'sharedRepositories',
-  'parents', 'icons', 'appearance', 'pinned', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
+  'parents', 'icons', 'appearance', 'pinned', 'playlistCollections', 'order', 'collectionIds', 'collectionTrash', 'collectionRecovery',
 ]);
 const has = (value, key) => Object.hasOwn(value, key);
 
@@ -162,6 +163,11 @@ function readSettings(files) {
   for (const [k, v] of Object.entries(settings)) {
     if (!forbiddenSettingsKeys.has(k)) cleaned[k] = v;
   }
+  if (has(cleaned, 'playlistCollections') && (!Array.isArray(cleaned.playlistCollections) ||
+      cleaned.playlistCollections.some(name => typeof name !== 'string' || !name.trim() || name.trim() !== name ||
+        name.length > 100 || /[\u0000-\u001f\u007f]/.test(name)))) {
+    throw new Error('Invalid playlist collections in collection settings.');
+  }
   if (has(cleaned, 'collectionIds') && cleaned.collectionIds !== undefined) {
     if (!cleaned.collectionIds || typeof cleaned.collectionIds !== 'object' || Array.isArray(cleaned.collectionIds)) {
       throw new Error('Invalid collectionIds in collection settings.');
@@ -295,6 +301,12 @@ function* encodeWorkspaceSteps(library, files, original) {
       changed = true;
     }
   }
+  // Only membership matters. Devices may enumerate their collections in different orders.
+  const playlists = library.settings.playlistCollections || [];
+  if (!equal([...(original.settings.playlistCollections || [])].sort(), [...playlists].sort())) {
+    settings.playlistCollections = playlists;
+    changed = true;
+  }
   for (const key of ['youtubeRequests', 'youtubePlaylists', 'collectionTrash']) {
     if (!equal(original.settings[key] || [], library.settings[key] || [])) {
       settings[key] = library.settings[key] || [];
@@ -332,7 +344,7 @@ export function encodeWorkspace(library, files, original = decodeWorkspace(files
   const steps = encodeWorkspaceSteps(library, files, original);
   let next = steps.next();
   while (!next.done) {
-    const bytes = next.value ? Uint8Array.from(atob(next.value.imageContent), c => c.charCodeAt(0)) : undefined;
+    const bytes = next.value ? base64Bytes(next.value.imageContent) : undefined;
     next = steps.next(bytes);
   }
   return next.value;

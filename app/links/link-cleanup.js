@@ -36,5 +36,15 @@
       return cleanUrl(url) + match.slice(url.length);
     });
   }
-  globalThis.inntakeLinkCleanup = Object.freeze({cleanUrl, cleanText});
+  // Compare only primary URLs. Keep query values, timestamps and page
+  // fragments distinct, even when two links refer to the same document.
+  function savedLink(items, value, isTrashed = item => item.trashed) {
+    const target = new URL(cleanUrl(value)).href;
+    // Stored URLs are normalized. Avoid parsing every unrelated URL in a
+    // large library just to remove tracking fields on older captures.
+    const path = target.split(/[?#]/, 1)[0];
+    return items.find(item => item.url?.startsWith(path) && !isTrashed(item) &&
+      (item.url === target || cleanUrl(item.url) === target));
+  }
+  globalThis.inntakeLinkCleanup = Object.freeze({cleanUrl, cleanText, savedLink});
 })();
