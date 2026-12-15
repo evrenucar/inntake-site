@@ -167,7 +167,7 @@ async function perform(manual, {forceCheck = false} = {}) {
       await options();
     }
     attention('');
-    if (!result.unchanged) window.dispatchEvent(new Event('inntake-library-imported'));
+    if (!result.unchanged && result.localChanged !== false) window.dispatchEvent(new Event('inntake-library-imported'));
     window.dispatchEvent(new Event('inntake-own-sync-complete'));
     report(result.unchanged ? 'Up to date' : 'Synced ' + result.items + (result.items === 1 ? ' item · ' : ' items · ') + showTime(result.timestamp));
     return result;
@@ -193,7 +193,7 @@ async function manualSync() {
   scheduler.stop();
   try {
     const result = await perform(true);
-    if (result?.pause) scheduler.pause(); else scheduler.resume();
+    if (result?.pause) scheduler.pause(); else scheduler.resume(result?.pending ? 1200 : 45000, {resetBackoff: true});
   } catch { scheduler.schedule(15000); }
 }
 if (mounted !== null) { repo.value = mounted; repo.readOnly = true; }
@@ -203,7 +203,8 @@ window.addEventListener('inntake-sync-retry', () => {
   if (serviceModeActive && serviceController) serviceController.manualSync();
   else manualSync();
 });
-window.addEventListener('inntake-local-edit', () => { dirty = true; renderSyncState(); scheduler.schedule(1200); });
+window.addEventListener('inntake-draft-input', scheduler.typing);
+window.addEventListener('inntake-local-edit', event => { dirty = true; renderSyncState(); scheduler.edited(event); });
 window.addEventListener('inntake-other-tab-synced', async () => {
   dirty = !!(await readValue('state', 'syncDirty'));
   if (connected && !dirty) issue = '';

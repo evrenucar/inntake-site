@@ -108,26 +108,33 @@ textarea { resize: vertical; min-height: 70px; }
 .context-copy { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border-radius: 6px; font-size: 18px; }
 .media-copy { position: absolute; bottom: 10px; right: 10px; color: white; background: #191919ed; border-color: #ffffff55; }
 .card-copy { flex: none; float: none; width: 28px; height: 28px; margin: 0 0 0 auto; font-size: 16px; color: var(--muted); }
-.player-stop, .player-fullscreen { position: absolute; top: 9px; background: #191919ed; color: white; width: 28px; height: 28px; padding: 0; border-radius: 6px; font-size: 18px; }
-.player-stop { left: 9px; }
-.player-fullscreen { right: 44px; }
 .card-media.playing { cursor: default; }
-.card-media.playing .inline-video { display: block; min-height: 210px; margin: 0; border-radius: 0; }
-.card-media:fullscreen { display: grid; place-items: center; width: 100vw; height: 100vh; margin: 0; border-radius: 0; }
-.card-media:fullscreen .inline-video { width: 100%; height: 100%; aspect-ratio: auto; }
-html.video-expanded { overflow: hidden; }
-#cards .card-media.viewport-player {
-  position: fixed; z-index: 100; inset: 0; box-sizing: border-box;
-  display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto minmax(0,1fr);
-  width: 100%; height: 100vh; height: 100dvh; max-width: none; max-height: none;
-  margin: 0; border: 0; border-radius: 0; background: #000;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+.player-toolbar {
+  display:flex; align-items:center; gap:4px; padding:2px 4px; height:44px;
+  background:#151515; box-sizing:border-box; color:white;
 }
-.viewport-player .inline-video { grid-area: 2 / 1 / 3 / 3; width: 100%; height: 100%; min-height: 0; }
-.viewport-player .player-stop { display: none; }
-.viewport-player :is(.player-fullscreen, .media-external) { position: static; margin: 4px; min-width: 44px; min-height: 44px; }
-.viewport-player .media-external { grid-area: 1 / 1; justify-self: start; }
-.viewport-player .player-fullscreen { grid-area: 1 / 2; width: auto; padding: 0 12px; font-size: 14px; }
+#cards .player-toolbar :is(button, .player-handoff) {
+  position:static; flex:none; display:inline-flex; align-items:center; justify-content:center;
+  min-height:36px; width:36px; height:36px; margin:0; padding:0; border:1px solid #ffffff36;
+  background:#242424; color:white; border-radius:6px; font-size:18px;
+}
+#cards .player-toolbar .player-handoff { width:auto; padding-inline:9px; font-size:13px; white-space:nowrap; margin-right:auto; }
+#cards .player-toolbar :is(button, .player-handoff):hover { background:#383838; }
+#cards .player-toolbar :is(button, .player-handoff):focus-visible { outline:2px solid white; }
+.video-screen { width:100%; min-width:0; min-height:200px; aspect-ratio:16/9; display:grid; place-items:center; background:black; }
+.card-media.playing .inline-video { display:block; width:100%; height:100%; min-height:0; min-width:0; margin:0; aspect-ratio:auto; border-radius:0; }
+.video-resume { padding:10px 14px; background:#242424; color:white; border:1px solid #ffffff70; border-radius:8px; }
+html.video-expanded { overflow: hidden; }
+#cards .card-media:is(.viewport-player,:fullscreen) {
+  position:fixed; z-index:100; inset:0; box-sizing:border-box;
+  display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:44px minmax(0,1fr);
+  width:100%; height:100vh; height:100dvh; max-width:none; max-height:none;
+  margin:0; border:0; border-radius:0; background:#000;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.card-media:is(.viewport-player,:fullscreen) .video-screen { aspect-ratio:auto; height:100%; min-height:0; }
+.card-media:is(.viewport-player,:fullscreen) .player-toolbar .player-stop { display:none; }
+#cards .viewport-player .player-toolbar .player-fullscreen { width:auto; padding:0 12px; font-size:14px; }
 .source { align-items: center; gap: 6px; }
 .source .external-link { flex: none; margin-left: auto; }
 .source .card-copy + .external-link { margin-left: 0; }
@@ -167,7 +174,12 @@ body.dragging-card { user-select: none; cursor: grabbing; }
 :is(.card-actions-menu, .collection-menu):not([open]) > div { display: none; }
 :is(.card-actions-menu, .collection-menu) > div { visibility: hidden; overflow-y: auto; overscroll-behavior: contain; }
 :is(.card-actions-menu, .collection-menu)[open] > div[data-menu-positioned] { visibility: visible; }
-.card-actions-menu[open] > div { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
+/* WebKit can stretch auto grid rows to the viewport limit of a popover.
+   The limit should only introduce scrolling when the actions do not fit. */
+.card-actions-menu[open] > div {
+  display: grid; height: auto; gap: 2px; align-content: start;
+  grid-template-columns: minmax(0, 1fr); grid-auto-rows: max-content;
+}
 .card-actions-menu > div > button { display: block; box-sizing: border-box; width: 100%; height: 40px; min-height: 40px; margin: 0; padding: 10px 12px; border: 0; text-align: left; background: transparent; font-size: 12px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-actions-menu > div > button:is(:hover, :focus-visible) { background: #ffffff08; }
 @media (max-width: 700px) { .card-actions-menu > div > button { height: 44px; min-height: 44px; padding-block: 12px; } }
@@ -705,6 +717,17 @@ body.compact-navigation #collection-tree .collection-children { font-size: 11px;
 .category-label { min-width: 0; max-width: 100%; }
 .card-footer > .item-actions { flex: 0 0 auto; align-self: flex-end; }
 .card-actions-menu summary { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; font-size: 18px; line-height: 1; background: transparent; border-color: #ffffff18; }
+/* A native tap highlight can paint the whole clickable card over its
+   top-layer menu. Give feedback on the control that actually opened it. */
+@media (any-pointer: coarse) {
+  .card, .card-actions-menu { -webkit-tap-highlight-color: transparent; }
+  .card :is(a, button, select) { -webkit-tap-highlight-color: color-mix(in srgb, var(--ink) 12%, transparent); }
+  .card-actions-menu[open] > summary, .card-actions-menu > summary:active {
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
+    border-color: var(--muted);
+  }
+  .card-actions-menu > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
 .card-actions-menu summary:hover { background: #ffffff09; border-color: var(--muted); }
 body[data-card-size="compact"] .card .tags { display: none; }
 body[data-card-size="compact"] .card .card-footer { margin-top: 12px; margin-right: -4px; margin-bottom: -4px; gap: 6px; }

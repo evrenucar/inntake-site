@@ -1,4 +1,5 @@
 import {createFloatingPlayer} from './floating-player.js';
+import {forgetPlayback, rememberPlayback, takePlayback} from './playback-session.js';
 
 function httpUrl(value) {
   try {
@@ -25,12 +26,19 @@ export function timeLabel(seconds) {
 
 const youtubeOrigin = 'https://www.youtube.com';
 
-// Keep the provider inside the existing cross-origin player. Only collection
-// playback needs events. No provider script runs in the library's document.
-export function youtubeFrame(element, videoId, title, start, eventOrigin) {
+export function youtubeWatchUrl(videoId, position = 0) {
+  const url = new URL(youtubeOrigin + '/watch');
+  url.searchParams.set('v', videoId);
+  if (Number.isFinite(position) && position >= 1) url.searchParams.set('t', Math.floor(position) + 's');
+  return url.href;
+}
+
+// Keep the provider inside the cross-origin player. No provider script runs
+// in the library's document.
+export function youtubeFrame(element, videoId, title, start, eventOrigin, autoplay = true) {
   const frame = element('iframe', 'inline-video');
   const url = new URL(youtubeOrigin + '/embed/' + videoId);
-  url.search = new URLSearchParams({autoplay:'1', playsinline:'1', controls:'1', fs:'1', start:String(start)});
+  url.search = new URLSearchParams({autoplay:autoplay ? '1' : '0', playsinline:'1', controls:'1', fs:'1', start:String(start)});
   if (eventOrigin) {
     url.searchParams.set('enablejsapi', '1');
     url.searchParams.set('origin', eventOrigin);
@@ -46,14 +54,14 @@ export function youtubeFrame(element, videoId, title, start, eventOrigin) {
 // Subscribe to the IFrame player's widget messages. A fresh iframe per track
 // gives every playback a distinct WindowProxy, even for two saved timestamps
 // of the same video. Never accept messages from a previous or sibling frame.
-export function watchYouTubeFrame(frame, {onEnd, onError, onBlocked, onPlaying, onTimeout}, win = window) {
+export function watchYouTubeFrame(frame, {onEnd, onError, onBlocked, onPlaying, onTimeout, onPosition, videoId}, win = window) {
   let closed = false, ready = false, attempts = 0;
   const send = message => frame.contentWindow?.postMessage(JSON.stringify({...message, id:1, channel:'widget'}), youtubeOrigin);
   function listen() {
     if (closed || ready) return;
     if (++attempts > 48) {
       win.clearInterval(timer);
-      onTimeout();
+      onTimeout?.();
       return;
     }
     send({event:'listening'});
@@ -71,11 +79,16 @@ export function watchYouTubeFrame(frame, {onEnd, onError, onBlocked, onPlaying, 
         send({event:'command', func:'addEventListener', args:[name]});
       }
     }
-    if (payload.event === 'onAutoplayBlocked') onBlocked();
+    if (payload.event === 'onAutoplayBlocked') onBlocked?.();
+    const delivery = payload.event === 'initialDelivery' || payload.event === 'infoDelivery';
+    const reportedId = delivery && payload.info?.videoData?.video_id;
+    if (videoId && reportedId && reportedId !== videoId) return;
     const state = payload.event === 'onStateChange' ? payload.info :
-      ['initialDelivery','infoDelivery'].includes(payload.event) ? payload.info?.playerState : null;
-    if (state === 1) onPlaying();
-    if (payload.event === 'onError' || state === 0) {
+      delivery ? payload.info?.playerState : null;
+    const time = delivery ? payload.info?.currentTime : null;
+    if (Number.isFinite(time) && time >= 0 && time <= 2147483647 && state !== -1) onPosition?.(Math.floor(time), state);
+    if (state === 1) onPlaying?.();
+    if ((payload.event === 'onError' && onError) || (state === 0 && onEnd)) {
       dispose();
       if (state === 0) onEnd();
       else onError(payload.info);
@@ -91,6 +104,89 @@ export function watchYouTubeFrame(frame, {onEnd, onError, onBlocked, onPlaying, 
   win.addEventListener('message', message);
   frame.addEventListener('load', listen);
   return dispose;
+}
+
+// Keep just the last reported time in this tab. The user can switch to the
+// official YouTube app or come back to this same queue without a hidden embed.
+export function mountYouTubePlayback({
+  screen, original, element, videoId, title, start, resumeAt, document:doc, window:win, ...callbacks
+}) {
+  let position = resumeAt ?? start, unsubscribe, started = false, disposed = false, tooSmall = false;
+  const undersized = box => box.width < 200 || box.height < 200;
+  const updateLink = () => {
+    original.href = youtubeWatchUrl(videoId, position);
+    const label = 'Open on YouTube' + (position ? ' at ' + timeLabel(position) : '');
+    original.setAttribute('aria-label', label);
+    original.title = label + '. For screen-off playback, use the YouTube mobile app with Premium.';
+  };
+  function onPosition(seconds, state) {
+    // An unstarted frame can report zero before seeking to a saved timestamp.
+    if (seconds === 0 && position > 0 && !started && state !== 1) return;
+    if (seconds === position) return;
+    position = seconds;
+    updateLink();
+  }
+  function suspend() {
+    if (disposed || !unsubscribe) return;
+    unsubscribe();
+    unsubscribe = null;
+    showResume();
+  }
+  function showResume() {
+    tooSmall = undersized(screen.getBoundingClientRect());
+    if (tooSmall) {
+      const link = element('a', 'video-resume', 'Open on YouTube ↗');
+      link.href = original.href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      screen.replaceChildren(link);
+    } else {
+      const resume = element('button', 'video-resume', position ? 'Resume at ' + timeLabel(position) : 'Resume video');
+      resume.type = 'button';
+      resume.addEventListener('click', play);
+      screen.replaceChildren(resume);
+    }
+    callbacks.onSuspend?.(position);
+  }
+  function play() {
+    if (disposed || unsubscribe) return;
+    const box = screen.getBoundingClientRect();
+    if (doc.hidden || undersized(box)) { showResume(); return; }
+    const width = Math.max(0, Math.min(box.right, win.innerWidth) - Math.max(box.left, 0));
+    const height = Math.max(0, Math.min(box.bottom, win.innerHeight) - Math.max(box.top, 0));
+    const visible = width * height > box.width * box.height / 2;
+    callbacks.onStart?.();
+    started = false;
+    const frame = youtubeFrame(element, videoId, title, position, win.location.origin, visible);
+    unsubscribe = watchYouTubeFrame(frame, {
+      ...callbacks, videoId, onPosition,
+      onPlaying() { started = true; callbacks.onPlaying?.(); },
+    }, win);
+    screen.replaceChildren(frame);
+  }
+  const visibility = () => { if (doc.hidden) suspend(); };
+  // Rotation, split screen and floating-player resizing can change a running
+  // player's usable viewport. Growing again must not start playback by itself.
+  const observer = win.ResizeObserver && new win.ResizeObserver(() => {
+    if (disposed || undersized(screen.getBoundingClientRect()) === tooSmall) return;
+    if (unsubscribe) suspend();
+    else showResume();
+  });
+  observer?.observe(screen);
+  updateLink();
+  doc.addEventListener('visibilitychange', visibility);
+  win.addEventListener('pagehide', suspend);
+  original.addEventListener('click', suspend);
+  if (resumeAt != null) showResume();
+  else play();
+  return () => {
+    disposed = true;
+    observer?.disconnect();
+    unsubscribe?.();
+    doc.removeEventListener('visibilitychange', visibility);
+    win.removeEventListener('pagehide', suspend);
+    original.removeEventListener('click', suspend);
+  };
 }
 
 export function createVideoPlayer({
@@ -125,7 +221,9 @@ export function createVideoPlayer({
 
   function clearPlayer() {
     if (!activeVideo) return;
+    forgetPlayback(win);
     activeVideo.layoutObserver.disconnect();
+    activeVideo.releasePlayback?.();
     activeVideo.floating.dispose();
     activeVideo.exitViewport(false);
     activeVideo.media.replaceChildren();
@@ -153,7 +251,10 @@ export function createVideoPlayer({
     const id = youtubeVideoId(source.url);
     if (!id) return;
     clearPlayer();
-    const frame = youtubeFrame(element, id, source.title, videoStart(source.url));
+    const screen = element('div', 'video-screen');
+    const toolbar = element('div', 'player-toolbar');
+    const original = externalButton(source, 'player-handoff');
+    original.textContent = 'YouTube ↗';
     const stop = element('button', 'player-stop', '×');
     stop.setAttribute('aria-label', `Stop ${source.title}`);
     stop.title = 'Stop video'; stop.addEventListener('click', stopVideo);
@@ -209,15 +310,25 @@ export function createVideoPlayer({
       if (activeVideo?.media === media && !placeholder) enterViewport();
     });
     media.classList.add('playing');
-    media.replaceChildren(frame, externalButton(source, 'media-external'), stop, handle, resize, fullscreen);
+    toolbar.append(handle, original, resize, fullscreen, stop);
+    media.replaceChildren(toolbar, screen);
     const sizePlayer = () => fitVideoCard(card);
     const layoutObserver = new ResizeObserverCtor(sizePlayer);
     // Row spans change the grid height in another observer. The player
     // only needs the available width, which the main column already tracks.
     layoutObserver.observe(cards.parentElement?.querySelector(':scope > .layout-width-probe') || cards);
     const previousTop = media.getBoundingClientRect().top;
-    activeVideo = {id: source.id, media, card, floating, exitViewport, updateFullscreen, sizePlayer, layoutObserver};
+    const playback = {id: source.id, media, card, floating, exitViewport, updateFullscreen, sizePlayer, layoutObserver};
+    activeVideo = playback;
     render();
+    if (activeVideo !== playback) return;
+    const track = {id:source.id, videoId:id, start:videoStart(source.url)};
+    const saved = takePlayback(win, 'single', [track]);
+    playback.releasePlayback = mountYouTubePlayback({
+      screen, original, element, videoId:id, title:source.title, start:track.start, document:doc, window:win,
+      resumeAt:saved?.position, onStart:() => forgetPlayback(win),
+      onSuspend:seconds => rememberPlayback(win, 'single', [track], track, seconds),
+    });
     raf(() => {
       if (activeVideo?.media === media && !placeholder && !floating.floating) {
         (libraryScroller() || win).scrollBy(0, media.getBoundingClientRect().top - previousTop);

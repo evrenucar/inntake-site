@@ -1,4 +1,7 @@
-import {INDEX_PATH, MAX_ADAPTER_FILE_BYTES, isLibraryDataPath, isMetadataPath, isSourcePath, isSyncFilePath, parseCatalogIndex} from './sync-adapter.js';
+import {
+  preflightUploads, validateEncryptionHooks, uploadDataPhases, sameUploadBytes, INDEX_PATH,
+  MAX_ADAPTER_FILE_BYTES, isLibraryDataPath, isMetadataPath, isSourcePath, isSyncFilePath, parseCatalogIndex,
+} from './sync-adapter.js';
 
 function assertSafePath(path) {
   if (!isSyncFilePath(path)) throw new Error(`Invalid library path: ${path}`);
@@ -126,7 +129,17 @@ function serializeCursor(entries) {
   return JSON.stringify(map);
 }
 
+function checkFolderChanges(previous, current, written, removed = new Set()) {
+  const before = cursorMap(previous), after = cursorMap(current);
+  for (const path of new Set([...before.keys(), ...after.keys(), ...written])) {
+    const changed = removed.has(path) ? after.has(path) :
+      written.has(path) ? !after.has(path) : before.get(path) !== after.get(path);
+    if (changed) throw Error('The folder changed while syncing. Sync again to review the latest files.');
+  }
+}
+
 export function createFolderSyncAdapter({driver, encrypt = null, decrypt = null} = {}) {
+  validateEncryptionHooks(encrypt, decrypt);
   if (!driver || typeof driver.listFiles !== 'function' || typeof driver.readFile !== 'function' ||
       typeof driver.writeFile !== 'function' || typeof driver.deleteFile !== 'function') {
     throw new Error('Folder sync adapter requires a valid filesystem driver.');
@@ -135,13 +148,18 @@ export function createFolderSyncAdapter({driver, encrypt = null, decrypt = null}
   async function readDecoded(path) {
     let bytes = await driver.readFile(path);
     if (!bytes) return null;
-    if (decrypt && path !== INDEX_PATH) bytes = await decrypt(bytes, path);
+    if (decrypt) bytes = await decrypt(bytes, path);
     return bytes;
   }
 
-  async function writeEncoded(path, bytes) {
-    const payload = encrypt && path !== INDEX_PATH ? await encrypt(bytes, path) : bytes;
+  async function writeEncoded(path, bytes, sizes) {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_ADAPTER_FILE_BYTES) throw Error(`Invalid upload: ${path}`);
+    const compare = !sizes || (sizes.has(path) && (decrypt || sizes.get(path) === bytes.length));
+    if (compare && sameUploadBytes(await readDecoded(path), bytes)) return false;
+    const payload = encrypt ? await encrypt(bytes, path) : bytes;
+    if (!(payload instanceof Uint8Array) || payload.byteLength > MAX_ADAPTER_FILE_BYTES) throw Error(`Invalid encrypted upload: ${path}`);
     await driver.writeFile(path, payload);
+    return true;
   }
 
   return {
@@ -187,28 +205,28 @@ export function createFolderSyncAdapter({driver, encrypt = null, decrypt = null}
     },
 
     async pushChanges({changes = new Map(), deletions = [], expectedCursor} = {}) {
-      if (expectedCursor && serializeCursor(await driver.listFiles()) !== expectedCursor) {
+      preflightUploads(changes, deletions);
+      const initial = expectedCursor ? await driver.listFiles() : null;
+      if (initial && serializeCursor(initial) !== expectedCursor) {
         throw new Error('The folder changed while syncing. Sync again to review the latest files.');
       }
-      for (const [path, bytes] of changes) {
-        if (!isSyncFilePath(path)) throw new Error(`Unsupported library path: ${path}`);
-        await writeEncoded(path, bytes);
-      }
+      const sizes = initial && new Map(initial.map(row => [row.path, row.size]));
+      const written = new Set();
+      const write = async (path, bytes) => { if (await writeEncoded(path, bytes, sizes)) written.add(path); };
+      await uploadDataPhases(changes, write);
       for (const path of deletions) {
         if (!isLibraryDataPath(path)) throw new Error(`Refused invalid deletion: ${path}`);
         await driver.deleteFile(path);
       }
-      const listing = await driver.listFiles();
-      const cursor = serializeCursor(listing);
-      if (expectedCursor) {
-        // Do not advance past an external edit made while we wrote other files.
-        const before = cursorMap(expectedCursor), after = cursorMap(cursor);
-        const removed = new Set(deletions);
-        for (const path of new Set([...before.keys(), ...after.keys(), ...changes.keys()])) {
-          if (removed.has(path) ? after.has(path) : changes.has(path) ? !after.has(path) : before.get(path) !== after.get(path)) {
-            throw Error('The folder changed while syncing. Sync again to review the latest files.');
-          }
-        }
+      let cursor = serializeCursor(await driver.listFiles());
+      if (expectedCursor) checkFolderChanges(expectedCursor, cursor, written, new Set(deletions));
+      if (changes.has(INDEX_PATH)) {
+        const beforeIndex = cursor;
+        written.clear();
+        await write(INDEX_PATH, changes.get(INDEX_PATH));
+        cursor = serializeCursor(await driver.listFiles());
+        // A peer may have edited a different file while we published the index.
+        if (expectedCursor) checkFolderChanges(beforeIndex, cursor, written);
       }
       return {cursor};
     },

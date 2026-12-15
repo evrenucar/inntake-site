@@ -29,12 +29,16 @@ export function initBrowserLocalAssets({createLocalFetch, markdown, base = appBa
     loadingAssets = (async () => {
       const state = await readValue('state', 'assets');
       if (!force && assetIndexReady && state?.head === loadedAssets) return;
+      const previous = assetPaths;
       assetPaths = state?.paths || Object.create(null);
       for (const [key, asset] of assets) if (!(asset.capturedValue && !assetPaths[asset.path]) && assetPaths[asset.path] !== asset.sha) {
         URL.revokeObjectURL(asset.url);
         assets.delete(key);
       }
       loadedAssets = state?.head;
+      if (assetIndexReady && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('inntake-asset-index', {detail: {previous, current: assetPaths}}));
+      }
       assetIndexReady = true;
     })();
     try { await loadingAssets; } finally { loadingAssets = null; }

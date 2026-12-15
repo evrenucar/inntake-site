@@ -7,6 +7,7 @@ const decode = value => value.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (whole, en
   const hex = entity[1].toLowerCase() === 'x', code = parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
   return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : '';
 });
+export {decode as decodePreviewText};
 export function directPublicPageUrl(value) {
   try {
     const url = new URL(value);
@@ -45,7 +46,7 @@ export function publicPageMetadata(html, pageUrl) {
   const raw = fields.get('og:image:secure_url') || fields.get('og:image') || fields.get('twitter:image');
   return {title, description, ...(raw ? {image: new URL(raw, pageUrl).href} : {})};
 }
-async function boundedBytes(response, limit) {
+export async function boundedBytes(response, limit) {
   if (Number(response.headers.get('Content-Length')) > limit) { await response.body?.cancel(); throw Error('Public preview is too large.'); }
   const reader = response.body?.getReader(); if (!reader) throw Error('Public preview has no body.');
   const chunks = []; let size = 0;

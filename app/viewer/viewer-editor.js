@@ -2,6 +2,7 @@ import {collectionSearchRows, matchingCollections} from './collection-search.js'
 import {createEntryImageEditor} from '../items/entry-image-editor.js';
 import {fitVideoThumbnail,isProviderPreview} from '../items/entry-images.js';
 import {renderEntryReference} from '../items/entry-reference.js';
+import {setupEntryTranslation} from './entry-translation.js';
 
 export function editorSnapshot(data) {
   return {
@@ -246,6 +247,8 @@ export function createEditorController({
   }
 
   const richContainer = query('#entry-rich');
+  const translation = setupEntryTranslation({query, doc, win, listen, sourceLink, entryProjection, state});
+  if (translation) cleanups.push(translation.close);
   const undoCropButton = query('#entry-undo-crop');
   let undoCrop = null;
   function showCropUndo(action = null) {
@@ -360,6 +363,7 @@ export function createEditorController({
     if (state.editing && state.editing.id !== source.id && !await prepareEditorNavigation(state.editing)) return false;
     if (transition !== editorTransition) return false;
     if (state.editing?.id !== source.id) {
+      translation?.close();
       showCropUndo();
       if (editor) editor.scrollTop = 0;
       const entryMedia = query('#entry-media');
@@ -490,6 +494,7 @@ export function createEditorController({
       return;
     }
     drafts.set(state.editing.id, data);
+    win?.dispatchEvent?.(new Event('inntake-draft-input'));
     updateDraftPreview(state.editing);
     persistDrafts();
     editorSaveState('Waiting to save…');
@@ -524,6 +529,7 @@ export function createEditorController({
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(draft),
+          inntakeDraft: true,
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Could not save. Your draft is still here.');
@@ -579,6 +585,7 @@ export function createEditorController({
     if (state.editing && !await prepareEditorNavigation(state.editing)) return false;
     if (transition !== editorTransition) return false;
     if (editor) editor.hidden = true;
+    translation?.close();
     doc?.body?.classList.remove('editor-open');
     syncWorkspaceLayout();
     state.editing = null;

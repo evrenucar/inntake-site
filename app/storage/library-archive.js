@@ -39,6 +39,12 @@ function checkSources(data, files) {
 export async function makeArchive(data, storage, index = undefined) {
   if (index === undefined) index = await storage.archiveIndex?.();
   const refs = {...index?.paths, ...index?.files};
+  // The index preserves original Markdown bytes for unchanged records. It
+  // cannot add records back to the snapshot, even if an old ref still exists.
+  const entries = new Set(data.items.map(item => 'entries/' + item.id + '.md'));
+  for (const path of Object.keys(refs)) {
+    if (entry.test(path) && !entries.has(path)) delete refs[path];
+  }
   const files = await readFiles(refs, id => storage.getBlob(id));
   for (const [path,content] of encodeWorkspace(data,files)) files.set(path,content);
   checkSources(data, files);
@@ -79,6 +85,11 @@ export async function parseArchive(input, normalize) {
     if (value.format!==manifest.format || value.version!==manifest.version) throw Error('Unsupported Inntake ZIP version.');
     files.delete('manifest.json');
     for (const path of files.keys()) allowed(path);
+    // The browser always writes settings, including for an empty library.
+    // Older native ZIPs may contain entries without a settings file.
+    if (!files.has('collections.json') && ![...files.keys()].some(path => entry.test(path))) {
+      throw Error('The ZIP contains no library entries or collection settings.');
+    }
   } else {
     const raw=JSON.parse(decoder.decode(bytes));
     if (raw.format==='inntake-local-library') {

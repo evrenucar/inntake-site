@@ -82,7 +82,7 @@ async function canonicalFetch(input, init = {}) {
     }
   }
   if (mutating && response.ok && !url.pathname.startsWith('/api/github/') && !url.pathname.startsWith('/api/auth/')) {
-    window.dispatchEvent(new Event('inntake-local-edit'));
+    window.dispatchEvent(new CustomEvent('inntake-local-edit', {detail: {draft: init.inntakeDraft === true}}));
   }
   return response;
 }
@@ -227,7 +227,7 @@ const lazyPreviewObserver = typeof IntersectionObserver === 'function' ? new Int
 
 function setSavedImage(image, path, {thumbnail = true, lazy = true, fallback = null, entryId} = {}) {
   offlineImageRetries.delete(image);
-  const request = {};
+  const request = {path, thumbnail, lazy, fallback, entryId};
   image._savedImageRequest = request;
   image.decoding = 'async';
   image.loading = lazy ? 'lazy' : 'eager';
@@ -257,6 +257,17 @@ function setSavedImage(image, path, {thumbnail = true, lazy = true, fallback = n
   if (lazy && lazyPreviewObserver) { pendingImageLoads.set(image, start); lazyPreviewObserver.observe(image); }
   else start();
 }
+
+// A sibling tab can receive new bytes at an existing path without changing
+// the entry revision. Refresh only those images, even in an open editor.
+if (browserLocalViewer && !readOnlyViewer) window.addEventListener('inntake-asset-index', ({detail: {previous, current}}) => {
+  for (const image of document.images) {
+    const request = image._savedImageRequest;
+    if (request?.path && current[request.path] !== previous[request.path]) {
+      setSavedImage(image, request.path, request);
+    }
+  }
+});
 
 function webLink(value) {
   if (!value) return null;

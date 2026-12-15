@@ -1,7 +1,10 @@
+import {
+  preflightUploads, validateEncryptionHooks, uploadDataPhases, sameUploadBytes, INDEX_PATH,
+  MAX_ADAPTER_FILE_BYTES, isLibraryDataPath, isMetadataPath, isSyncFilePath, parseCatalogIndex,
+} from './sync-adapter.js';
 import {boundedBytes, sealShare} from '../sharing/share-bundle.js';
 import {DRIVE_API, FILE_ID_PATTERN, SHARE_ID_PATTERN, makeDriveShareUrl} from '../sharing/drive-share.js';
 export {fetchPublicDriveShare} from '../sharing/drive-share.js';
-import {INDEX_PATH, MAX_ADAPTER_FILE_BYTES, isLibraryDataPath, isMetadataPath, isSyncFilePath, parseCatalogIndex} from './sync-adapter.js';
 
 export const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
@@ -45,6 +48,7 @@ export function createGoogleDriveAdapter({
   encrypt = null,
   decrypt = null,
 } = {}) {
+  validateEncryptionHooks(encrypt, decrypt);
   if (typeof getAccessToken !== 'function') throw new Error('Google Drive adapter requires getAccessToken().');
   let resolvedRootId = rootFolderId;
   const folderIds = new Map();
@@ -169,16 +173,19 @@ export function createGoogleDriveAdapter({
   async function downloadFile(fileId, path) {
     let bytes = await api(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, {raw: true});
     if (bytes.byteLength > MAX_ADAPTER_FILE_BYTES) throw new Error(`File exceeds size limit: ${path}`);
-    if (decrypt && path !== INDEX_PATH) bytes = await decrypt(bytes, path);
+    if (decrypt) bytes = await decrypt(bytes, path);
     return bytes;
   }
 
   async function uploadFile(path, bytes) {
     if (!isSyncFilePath(path)) throw new Error(`Unsupported library path: ${path}`);
     if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_ADAPTER_FILE_BYTES) throw new Error(`Invalid file size for ${path}`);
-    const payload = encrypt && path !== INDEX_PATH ? await encrypt(bytes, path) : bytes;
-    const mime = encrypt && path !== INDEX_PATH ? 'application/octet-stream' : mimeForPath(path);
     const existing = pathToMeta.get(path);
+    const compare = existing?.id && (decrypt || existing.size == null || Number(existing.size) === bytes.length);
+    if (compare && sameUploadBytes(await downloadFile(existing.id, path), bytes)) return existing.id;
+    const payload = encrypt ? await encrypt(bytes, path) : bytes;
+    if (!(payload instanceof Uint8Array) || payload.byteLength > MAX_ADAPTER_FILE_BYTES) throw Error(`Invalid encrypted upload: ${path}`);
+    const mime = encrypt ? 'application/octet-stream' : mimeForPath(path);
     if (existing?.id) {
       const updated = await api(`${DRIVE_UPLOAD}/files/${encodeURIComponent(existing.id)}?uploadType=media&fields=id,name,md5Checksum,modifiedTime,size`, {
         method: 'PATCH',
@@ -305,8 +312,11 @@ export function createGoogleDriveAdapter({
     },
 
     async pushChanges({changes = new Map(), deletions = [], expectedCursor} = {}) {
+      preflightUploads(changes, deletions);
       await ensureRoot();
-      for (const [path, bytes] of changes) await uploadFile(path, bytes);
+      // Resolve folders sequentially before workers create files under them.
+      for (const path of changes.keys()) if (!pathToMeta.has(path)) await ensureParentFolder(path);
+      await uploadDataPhases(changes, uploadFile);
       for (const path of deletions) {
         if (!isLibraryDataPath(path)) throw new Error(`Refused invalid deletion: ${path}`);
         const existing = pathToMeta.get(path);
@@ -315,6 +325,7 @@ export function createGoogleDriveAdapter({
           forgetFile(path);
         }
       }
+      if (changes.has(INDEX_PATH)) await uploadFile(INDEX_PATH, changes.get(INDEX_PATH));
       // Revisit changes during upload, including writes from other devices.
       if (expectedCursor) return {cursor: expectedCursor};
       const start = await api(`${DRIVE_API}/changes/startPageToken`);

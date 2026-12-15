@@ -145,6 +145,7 @@
       <div class="field entry-writing">
         <div class="entry-writing-header">
           <span id="entry-body-label">Full entry</span>
+          <button type="button" class="secondary-action" id="entry-translate" aria-haspopup="dialog" aria-controls="translation-dialog" hidden>Translate</button>
           <span id="editor-media-actions" hidden><button id="editor-fullscreen-image" class="secondary-action" type="button" aria-label="Fullscreen image">⛶ Fullscreen</button></span>
           <div id="entry-media" hidden></div>
         </div>
@@ -181,6 +182,34 @@
     <div id="entry-reference" class="entry-reference" hidden></div>
     <details id="entry-context"><summary>Source &amp; preview</summary><div id="entry-overview"></div></details>
   </aside>
+  <dialog id="translation-dialog" aria-labelledby="translation-title" closedby="any">
+    <button type="button" class="close" id="translation-close" aria-label="Close translation">×</button>
+    <h2 id="translation-title">Translate entry</h2>
+    <p class="hint">Preview the visible text of this entry. Your saved text stays unchanged.</p>
+    <div id="translation-controls" hidden>
+      <label class="field"><span id="translation-from">From</span><select id="translation-source"><option value="">Choose language</option></select></label>
+      <label class="field">To<select id="translation-target"></select></label>
+      <div class="translation-actions">
+        <button type="button" id="translation-detect" class="secondary-action" hidden>Detect language</button>
+        <button type="button" id="translation-run" disabled>Translate</button>
+      </div>
+    </div>
+    <p class="hint" id="translation-status" role="status"></p>
+    <div class="translation-readings">
+      <section id="translation-result" hidden>
+        <h3 id="translation-result-title">Translation</h3>
+        <div id="translation-output" dir="auto" tabindex="0" aria-labelledby="translation-result-title"></div>
+      </section>
+      <section>
+        <h3 id="translation-original-title">Original</h3>
+        <div id="translation-original" dir="auto" tabindex="0" aria-labelledby="translation-original-title"></div>
+      </section>
+    </div>
+    <div class="translation-actions">
+      <button type="button" class="secondary-action" id="translation-select">Select original</button>
+      <span id="translation-publisher"></span>
+    </div>
+  </dialog>
   <dialog id="capture-dialog" aria-labelledby="capture-title" closedby="any">
     <button class="close" id="capture-close" aria-label="Close add item form">×</button>
     <h2 id="capture-title">Add item</h2>
@@ -331,6 +360,11 @@
             <p id="video-title-language-hint" class="hint">Preferred when available. Existing titles stay unchanged.</p>
           </div>
           <div class="settings-group">
+            <h3>Playlist collections</h3>
+            <p class="hint" id="playlist-collection-help">Choose which collections can play their YouTube videos as a queue. This choice syncs with your library.</p>
+            <button type="button" class="secondary-action" id="playlist-collection-settings" aria-describedby="playlist-collection-help">Choose a collection…</button>
+          </div>
+          <div class="settings-group">
             <label class="field" for="playlist-refresh-schedule">YouTube playlist auto-refresh<select id="playlist-refresh-schedule" aria-describedby="playlist-refresh-status"><option value="0">Manual only</option><option value="1">Every 1 hour</option><option value="6">Every 6 hours</option><option value="24">Daily (24 hours)</option><option value="168">Weekly</option></select></label>
             <p id="playlist-refresh-status" class="hint">Automatic refresh runs while Inntake is open and online.</p>
           </div>
@@ -346,6 +380,32 @@
             <p class="hint">Export a full ZIP archive of your collections, notes, and saved images.</p>
             <a id="backup-download" href="/api/backup.zip" download>Download ZIP backup</a>
             <p id="backup-status" class="hint" role="status"></p>
+          </div>
+          <div class="settings-group" id="encrypted-backup" hidden>
+            <h3>Encrypted backup</h3>
+            <p class="hint">Protect a downloaded copy of your library with a new recovery key. Your browser library and sync settings stay as they are.</p>
+            <button type="button" id="encrypted-backup-create">Create encrypted backup…</button>
+            <div class="backup-step" id="encrypted-backup-export" hidden>
+              <label class="field">Recovery key<input id="encrypted-backup-key" readonly autocomplete="off" spellcheck="false" autocapitalize="off"></label>
+              <button type="button" class="secondary-action" id="encrypted-backup-copy">Copy key</button>
+              <p class="hint">Save this key separately, for example in your password manager. Inntake cannot recover a lost key.</p>
+              <label class="backup-check"><input type="checkbox" id="encrypted-backup-saved" autocomplete="off">I saved this key separately</label>
+              <button type="button" id="encrypted-backup-download" disabled>Download encrypted backup</button>
+            </div>
+            <label id="encrypted-backup-choose" class="field">Verify or import an encrypted backup<input type="file" id="encrypted-backup-file" accept=".inntake" autocomplete="off"></label>
+            <div class="backup-step" id="encrypted-backup-import" hidden>
+              <label class="field">Recovery key for this file<input type="password" id="encrypted-restore-key" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128"></label>
+              <p class="hint">Verify checks the file without changing your library. Import adds missing items. Imported items follow your normal sync settings.</p>
+              <div class="backup-actions">
+                <button type="button" class="secondary-action" id="encrypted-backup-verify" disabled>Verify backup</button>
+                <button type="button" id="encrypted-backup-restore" disabled>Unlock and import</button>
+              </div>
+            </div>
+            <div class="backup-step" id="encrypted-backup-session" hidden>
+              <p class="hint">The key clears when you leave this panel, finish a download or import, or after five minutes of inactivity.</p>
+              <button type="button" id="encrypted-backup-lock" class="secondary-action">Lock and clear key</button>
+            </div>
+            <p id="encrypted-backup-status" class="hint" role="status"></p>
           </div>
           <div class="settings-group" id="markdown-library" hidden>
             <h3>Readable library copy</h3>
@@ -442,6 +502,12 @@
             </details>
             <div id="github-mounts"></div>
           </div>
+          <div class="settings-group" id="playlist-comparison" hidden>
+            <h3>Compare playlist settings</h3>
+            <p class="hint">After sync finishes on both devices, check each one. The code compares the names of collections marked as playlists. It doesn’t check videos or start a sync.</p>
+            <button type="button" class="secondary-action" id="playlist-comparison-check">Check this device</button>
+            <p id="playlist-comparison-result" class="hint" role="status"></p>
+          </div>
         </section>
         <section class="settings-pane" data-settings-pane="sharing" hidden>
           <div class="settings-group" id="settings-sharing-panel">
@@ -488,6 +554,8 @@
     <label class="field" id="new-collection-label"><span id="collection-name-label">Name</span><input id="new-collection-name" maxlength="100" placeholder="e.g. Tutorials" autocomplete="off"></label>
     <label class="field">Parent collection<select id="collection-parent"></select></label>
     <label class="check field"><input id="collection-pinned" type="checkbox">Pin for quick access</label>
+    <label class="check field"><input id="collection-playlist" type="checkbox" aria-describedby="collection-playlist-help">Playlist collection</label>
+    <p class="hint" id="collection-playlist-help">Show Play collection when YouTube videos are visible. This setting syncs with the collection.</p>
     <details id="collection-appearance-details" class="collection-appearance-details">
       <summary>Customize icon &amp; colors</summary>
       <details class="icon-editor"><summary><span id="icon-preview" aria-label="Icon preview"></span>Collection icon</summary><label class="field icon-search-field">Find an icon<input id="icon-search" type="search" placeholder="Search icons: robot, camera, code…" autocomplete="off"></label><p id="icon-results" class="hint" role="status">Loading icon library…</p><div id="icon-options" aria-label="Choose an icon"></div><button id="icon-more" class="secondary-action" hidden>Show more icons</button><p class="hint icon-credit">Icons by <a href="https://lucide.dev/guide/" target="_blank" rel="noopener noreferrer">Lucide</a> · available offline</p><label class="field">Or use an emoji or symbol<input id="icon-custom" maxlength="32" placeholder="e.g. 🌱"></label><button id="icon-reset" class="secondary-action">Use suggested icon</button></details>
@@ -558,13 +626,16 @@
       <div class="queue-track">
         <div aria-live="polite" aria-atomic="true"><p id="queue-position"></p><h3 id="queue-title"></h3></div>
         <a id="queue-original" href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer" aria-label="Open on YouTube" title="Open on YouTube">
+          YouTube
           <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4H4v12h12v-4M10 10l7-7m-6 0h6v6"/></svg>
         </a>
       </div>
       <div class="queue-controls">
         <button id="queue-previous" type="button"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M1 1h2v12H1zM13 1 4 7l9 6z"/></svg>Previous</button>
         <button id="queue-next" type="button" title="Skip to the next included video">Next<svg aria-hidden="true" width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><path d="M11 1h2v12h-2zM1 1l9 6-9 6z"/></svg></button>
+        <button id="queue-shuffle" type="button" title="Shuffle upcoming included videos">Shuffle</button>
       </div>
+      <p class="queue-handoff-help">For screen-off playback, open this video in the YouTube mobile app with Premium. Your queue stays here.</p>
       <p id="queue-notice" role="status" hidden></p>
     </div>
     <section class="queue-panel" aria-label="Playback queue">

@@ -1,8 +1,9 @@
 import {base64Bytes} from '../storage/base64.js';
 import {compactCaptureImage} from '../items/image-tools.js';
 import {youtubeVideoId, preferredVideoTitleLanguage, videoTitleLanguage} from './link-metadata.js';
-import {directPublicPageUrl, fetchPublicPagePreview} from '../sharing/public-page-preview.js';
+import {boundedBytes, decodePreviewText, directPublicPageUrl, fetchPublicPagePreview} from '../sharing/public-page-preview.js';
 import {getSharedCsrfToken, setSharedCsrfToken} from '../github/github-service-client.js';
+import {genericSocialTitle, socialLink} from './social-links.js';
 const text=(value,max)=>typeof value==='string'?value.replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim().slice(0,max):'';
 export const previewImagePath=(id,blob,mime)=>`sources/${id}/preview-${blob}.${mime==='image/jpeg'?'jpg':mime.slice(6)}`;
 export function validSavedLinkPreview(value,id,url) {
@@ -26,6 +27,8 @@ export function isPublicPreviewUrl(value, ownHosts = []) {
 }
 function canonicalUrlFor(value) {
   const parsed = new URL(value);
+  const social = socialLink(parsed);
+  if (social) return social.previewUrl;
   parsed.hash = '';
   return parsed.href;
 }
@@ -63,6 +66,7 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
       if (/^https?:/.test(url)&&url.length<=4096&&Number.isInteger(row.attempts)&&row.attempts>=0&&row.attempts<=3&&Number.isFinite(row.nextAt)&&row.nextAt>now()&&row.nextAt<=now()+86400000) {
         let key = url;
         try { key = canonicalUrlFor(url); } catch {}
+        if (!key) continue;
         const prev = failures.get(key);
         if (!prev || row.nextAt > prev.nextAt) failures.set(key, row);
       }
@@ -122,18 +126,20 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
         }
       } catch(error) {if(signal.aborted)throw error;} // Fall back to Worker on non-200/network errors.
     }
-    if (/^(?:(?:www|old|new|m)\.)?reddit\.com$|^redd\.it$/.test(parsed.hostname)) {
+    if (socialLink(parsed)?.platform === 'reddit') {
       try {
         const endpoint=new URL('https://www.reddit.com/oembed');
         endpoint.searchParams.set('url',parsed.origin+parsed.pathname);endpoint.searchParams.set('format','json');
         const response=await network(endpoint,{mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal});
         if(!response.ok)throw Error('Reddit metadata unavailable.');
-        const raw=await response.text();if(raw.length>100000)throw Error('Reddit metadata too large.');
+        const raw=new TextDecoder().decode(await boundedBytes(response,100000));
         const data=JSON.parse(raw);let title=text(data.title,200);
-        if(!title||/^reddit(?:$|\s*[-:|])/i.test(title)) {
-          title=typeof DOMParser==='function'?text(new DOMParser().parseFromString(typeof data.html==='string'?data.html:'','text/html').querySelector('blockquote a')?.textContent,200):'';
+        if (genericSocialTitle(parsed,title) && typeof data.html === 'string') {
+          // Accept just the leading plain-text link. No provider HTML enters a DOM.
+          const label = /^\s*<blockquote\b[^<>]*>\s*(?:<p>\s*)?<a\b[^<>]*>([^<>]+)<\/a>/i.exec(data.html);
+          title = label ? text(decodePreviewText(label[1]),200) : '';
         }
-        if(title&&!['reddit','comment','view post'].includes(title.toLowerCase()))return {title,description:text(data.description,500)};
+        if(!genericSocialTitle(parsed,title))return {title,description:text(data.description,500)};
       } catch(error) {if(signal.aborted)throw error;} // Reuse public HTML fallback within the same bounded request.
     }
 
@@ -209,6 +215,11 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
       const fetched=cached?{title:cached.title,description:cached.description,...(cached.thumbnail?{thumbnail:{mime:cached.thumbnail.mime,bytes:base64Bytes(cached.thumbnail.base64)}}: {})}:await lookup(canonicalUrl,controller.signal,language);
       if(!usable()||controller.signal.aborted)return;
       const preview={title:fetched.title,description:fetched.description,...(fetched.thumbnail?{thumbnail:fetched.thumbnail}: {})};
+      if (genericSocialTitle(canonical, preview.title)) {
+        cache.delete(key);
+        cache.delete(enKey);
+        throw Object.assign(Error('No useful public preview.'), {permanent:true});
+      }
       if(!cached&&(!preview.thumbnail||preview.thumbnail.bytes.length<=128*1024)&&
         (preview.description||preview.title&&![canonical.href,canonical.hostname].includes(preview.title))){
         let thumbnail;
@@ -249,6 +260,7 @@ export function createLinkPreviewQueue({fetch:network=globalThis.fetch?.bind(glo
       if(added>=6||pending.size>=24)break;
       if(!candidate(item)||!isPublicPreviewUrl(item.url,ownHosts))continue;
       const canonicalUrl=canonicalUrlFor(item.url);
+      if (!canonicalUrl) continue;
       if(failures.get(canonicalUrl)?.attempts>=3&&failures.get(canonicalUrl).nextAt>now())continue;
       if(!pending.has(item.id))added++;pending.set(item.id,{id:item.id,url:item.url,canonicalUrl,title:item.title,titleSource:item.titleSource,revision:item.revision});
     }void ready.then(pump);},

@@ -1,6 +1,6 @@
 import {base64Bytes} from '../storage/base64.js';
-import {createSyncCheckpoint, decodeWorkspaceAsync, encodeWorkspaceAsync} from './github-codec.js';
-import {exclusive, libraryView, mounted, namespace, pruneBlobs, readValue, readValues, writeValues} from '../storage/browser-store.js';
+import {createSyncCheckpoint, decodeWorkspace, decodeWorkspaceAsync, encodeWorkspaceAsync} from './github-codec.js';
+import {exclusive, libraryView, mounted, namespace, pruneBlobs, readValue, readValues, sameValue, writeValues} from '../storage/browser-store.js';
 import {workspaceAccount, checkTokenAccount} from '../storage/workspace-owner.js';
 import {gitBlobId} from '../storage/library-archive.js';
 import {createDirectArchiveClient} from './github-direct.js';
@@ -126,6 +126,26 @@ function mergeEntryFields(base,left,right,legacy=false) {
 }
 function canKeepBoth(item){return item&&!item.image&&!item.sourcePaths?.length&&!item.linkPreview?.image&&!/(?:!\[[^\]]*\]\(|(?:\.\.\/|\/files\/)?sources\/)/.test(item.body||'');}
 function conflictDetails(key,left,right,fields){const summary=item=>item?{title:item.title||'',text:String(item.body||''),updatedAt:item.updatedAt||''}:null;return{key,kind:key.startsWith('item:')?'entry':'setting',fields,mine:summary(left),github:summary(right),canKeepBoth:key.startsWith('item:')&&canKeepBoth(left)&&canKeepBoth(right)};}
+
+// Folder and Drive keep the last acknowledged collections.json by destination.
+// Decode only when concurrent collection edits need a three-way merge. The
+// merge still verifies each row against its previous fingerprint.
+export function cachedCollectionBase(files) {
+  let rows;
+  return key => {
+    if (!key.startsWith('collection:') || !files?.has('collections.json')) return null;
+    if (!rows) {
+      try {
+        const settings = new Map([['collections.json', files.get('collections.json')]]);
+        rows = snapshot(normalizeLibrary(decodeWorkspace(settings)));
+      } catch {
+        // An unreadable baseline cannot justify choosing either side.
+        rows = new Map();
+      }
+    }
+    return rows.get(key);
+  };
+}
 
 export function cachedSyncBase(cached, prior, readBlob, checkpoint=createSyncCheckpoint(), imageCache=new Map()) {
   const pending=new Map();
@@ -522,7 +542,12 @@ async function finalizeSyncCommit({store, accountCheck, remoteFiles, remotePaths
       data = rebase.library;
       pending = stringify(rebase.hashes) !== stringify(hashes);
     }
-    save(view, data, true);
+    // Sync bookkeeping must not manufacture a new local edit. Compare the full
+    // normalized representation, including canonical metadata and all settings.
+    const content = ({revision, settingsRevision, ...value}) => value;
+    const present = view.hasSnapshot ? view.hasSnapshot() : view.getItem() !== null;
+    const libraryChanged = !present || !sameValue(content(latest), content(data));
+    if (libraryChanged) save(view, data, true);
     const current = await store.readValue('state', 'assets') || {};
     const remaining = Object.fromEntries(Object.entries(current.pending || {}).filter(([path, id]) => imports[path] !== id));
     const originals = Object.fromEntries([...remotePaths].filter(([path]) => !sourcePath(path)));
@@ -531,16 +556,18 @@ async function finalizeSyncCommit({store, accountCheck, remoteFiles, remotePaths
       if (!sourcePath(path) || Object.hasOwn(remaining, path)) paths[path] = id;
     }
     for (const [path, id] of Object.entries(remaining)) if (!sourcePath(path)) originals[path] = id;
-    const assets = {head: crypto.randomUUID(), syncHead:stateBase.head, syncBinding:stateBase.binding, files: originals, paths, pending: remaining};
+    const sourcePaths = index => Object.fromEntries(Object.entries({...index.paths, ...index.pending}).filter(([path]) => sourcePath(path)));
+    const assetsChanged = !sameValue(sourcePaths(current), sourcePaths({paths, pending: remaining}));
+    const assets = {head: assetsChanged || !current.head ? crypto.randomUUID() : current.head, syncHead:stateBase.head, syncBinding:stateBase.binding, files: originals, paths, pending: remaining};
     await accountCheck?.();
-    await view.flush([['sync', state], ['syncDirty', pending || Object.keys(remaining).length > 0], ['assets', assets]], true);
+    await view.flush([['sync', state], ['syncDirty', pending || Object.keys(remaining).length > 0], ['assets', assets]], true, {assetsChanged});
     if (!pending && !Object.keys(remaining).length && typeof store.pruneBlobs === 'function') {
       const keep = new Set([...Object.values(originals), ...Object.values(paths), ...Object.values(remaining)]);
       const upload = await store.readValue('state', 'directUpload').catch(() => null);
       if (upload?.blobs) for (const id of Object.keys(upload.blobs)) keep.add(id);
       await store.pruneBlobs(keep).catch(() => {});
     }
-    return {changed: changedCount, items: data.items.length, timestamp, pending};
+    return {changed: changedCount, items: data.items.length, timestamp, pending, libraryChanged, assetsChanged, localChanged: libraryChanged || assetsChanged};
   });
 }
 

@@ -29,7 +29,7 @@ window.__inntakeSyncBoundWorkspace = async () => {
     binding: status.binding,
     automatic: false,
   });
-  if (result && !result.unchanged && !result.conflicts) {
+  if (result && !result.unchanged && !result.conflicts && !result.retry && result.localChanged !== false) {
     window.dispatchEvent(new Event('inntake-library-imported'));
   }
   return result;

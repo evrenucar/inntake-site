@@ -1,6 +1,7 @@
 import {base64Bytes} from './base64.js';
 import '../items/entry-text.js';
 import '../links/link-cleanup.js';
+import {genericSocialTitle} from '../links/social-links.js';
 import {entryImages, imageMarker, imageTokens} from '../items/entry-images.js';
 import {gitBlobId, prepareFiles} from './library-archive.js';
 import {playlistRows} from '../links/playlist-requests.js';
@@ -10,7 +11,7 @@ import {isYouTubePlaceholder, youtubeVideoId} from '../links/link-metadata.js';
 import {
   LocalError, address, assertHierarchy, attachmentData, category, collectionTrashRecords,
   dictionary, fallbackTitle, field, forbiddenSettingsKeys, has, imageData, knownSettingsKeys,
-  libraryId, load, name, names, normalizeLibrary, normalizeRecord, object, redditPost, save,
+  libraryId, load, name, names, normalizeLibrary, normalizeRecord, object, save,
   section, unique, uuid, validatedAppearance, validatedIcon, withSection,
 } from './library-schema.js';
 
@@ -21,7 +22,8 @@ export function display(record, imagePaths = null) {
     strengths: section(body, 'Strengths'), limitations: section(body, 'Limitations'), archived: record.archived, trashed: record.trashed,
     core: record.core, impact: record.impact, titleSource: record.titleSource, revision: record.revision,
   };
-  const title = /^(?:(?:www|old|new|m)\.)?reddit\.com$|^redd\.it$/i.test(record.title) && record.url && redditPost(new URL(record.url))
+  const title = record.url && record.titleSource !== 'manual' && (record.titleSource || record.captureHash)
+    && genericSocialTitle(record.url, record.title)
     ? fallbackTitle(record.url) : record.title;
   const source = {
     id: record.id, title, summary: section(body, 'Summary') || record.youtubeAuthor || '', category: record.category, collection: record.collection,

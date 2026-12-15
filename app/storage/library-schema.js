@@ -1,6 +1,7 @@
 import {base64Bytes} from './base64.js';
 import '../links/link-cleanup.js';
 import {validSavedLinkPreview} from '../links/link-previews.js';
+import {socialLink} from '../links/social-links.js';
 import {exclusive, mounted} from './browser-store.js';
 
 export const libraryKey = 'inntake-local-library-v1';
@@ -71,34 +72,19 @@ export function metadataText(value) {
 }
 
 export function redditPost(url) {
-  if (url.hostname === 'redd.it') return /^\/[a-z0-9]+\/?$/i.test(url.pathname);
-  return /^(?:www\.|old\.|new\.|m\.)?reddit\.com$/i.test(url.hostname)
-    && /^\/(?:r\/[a-z0-9_]+\/)?(?:s|comments)\/[a-z0-9]+(?:\/|$)/i.test(url.pathname);
+  const link = socialLink(url);
+  return link?.platform === 'reddit' && Boolean(link.kind);
 }
 
 export function fallbackTitle(value) {
   const url = new URL(value);
   if (youtubeId(value)) return 'YouTube video';
-  const host = url.hostname.toLowerCase().replace(/^(?:www\.|mobile\.|m\.)/, '');
-  if (host === 'x.com' || host === 'twitter.com') {
-    const status = /^\/([A-Za-z0-9_]{1,30})\/status\/\d+/.exec(url.pathname);
-    if (status && !['i', 'web'].includes(status[1].toLowerCase())) return `Post by @${status[1]} on X`;
-    if (/^\/(?:i\/(?:web\/)?)?status\/\d+/.test(url.pathname)) return 'Post on X';
-  }
-  if (host === 'instagram.com') {
-    if (/^\/(?:[A-Za-z0-9_.]+\/)?reels?\/[^/]+/.test(url.pathname)) return 'Instagram reel';
-    if (/^\/(?:[A-Za-z0-9_.]+\/)?p\/[^/]+/.test(url.pathname)) return 'Instagram post';
-  }
-  const reddit = url.hostname === 'reddit.com' || url.hostname.endsWith('.reddit.com');
-  const post = reddit && /^\/(?:r\/[A-Za-z0-9_]+\/)?comments\/[A-Za-z0-9]+\/([^/]+)/.exec(url.pathname);
-  const tail = post ? post[1] : url.pathname.split('/').filter(Boolean).at(-1) || '';
+  const social = socialLink(url);
+  if (social) return social.title;
+  const tail = url.pathname.split('/').filter(Boolean).at(-1) || '';
   let title = '';
   try { title = metadataText(decodeURIComponent(tail).replace(/\.html?$/i, '').replace(/[-_]+/g, ' ')); } catch {}
-  if (title && ((post && post[1] !== 'comment') || (title.includes(' ') && /\p{L}{3}/u.test(title)))) return title[0].toUpperCase() + title.slice(1);
-  if (redditPost(url)) {
-    const sub = /^\/r\/([a-z0-9_]+)\//i.exec(url.pathname);
-    return sub ? 'Post in r/' + sub[1] : 'Reddit post';
-  }
+  if (title.includes(' ') && /\p{L}{3}/u.test(title)) return title[0].toUpperCase() + title.slice(1);
   return url.hostname;
 }
 
@@ -324,11 +310,11 @@ export function normalizeLibrary(value, backup = false) {
 }
 
 // Serialize read-modify-write operations across tabs sharing this library.
-export function writeLibrary(storage, operation) {
+export function writeLibrary(storage, operation, {draft = false} = {}) {
   if (storage.refresh) return exclusive(async () => {
     await storage.refresh();
     const result = await operation();
-    await storage.flush();
+    await storage.flush([], false, {draft});
     return result;
   });
   const locks = globalThis.navigator?.locks;

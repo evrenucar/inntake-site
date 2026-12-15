@@ -1,10 +1,11 @@
 // The live iframe stays in its original card. Only the card's presentation
 // changes, so browsing never reloads the cross-origin player.
 export function floatingPlayerRect(rect, viewport) {
-  const margin=8,bar=32,availableWidth=Math.max(1,viewport.width-margin*2),availableHeight=Math.max(1,viewport.height-margin*2);
+  // The card border and toolbar sit outside the minimum 200px video viewport.
+  const margin=8,bar=44+2,availableWidth=Math.max(1,viewport.width-margin*2),availableHeight=Math.max(1,viewport.height-margin*2);
   const maximum=Math.max(1,Math.min(720,availableWidth,Math.max(1,availableHeight-bar)*16/9));
   const minimum=Math.min(220,maximum),width=Math.max(minimum,Math.min(maximum,rect?.width||Math.min(360,maximum)));
-  const height=Math.min(availableHeight,width*9/16+bar);
+  const height=Math.min(availableHeight,Math.max(200,(width-2)*9/16)+bar);
   const left=Math.max(margin,Math.min(viewport.width-width-margin,rect?.left??viewport.width-width-16));
   const top=Math.max(margin,Math.min(viewport.height-height-margin,rect?.top??viewport.height-height-16));
   return {left,top,width,height};

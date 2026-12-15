@@ -2,7 +2,26 @@
 #editor .entry-writing { margin-top:0; }
 .entry-writing-header { display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-height:44px;margin-right:52px;margin-bottom:8px; }
 #entry-body-label { margin-right:auto;font-size:15px;font-weight:600; }
-#editor-fullscreen-image { font-size:13px;min-height:36px;padding:6px 10px; }
+#editor-fullscreen-image, #entry-translate { font-size:13px;min-height:36px;padding:6px 10px; }
+#translation-dialog {
+  width:min(780px, calc(100vw - 28px)); padding:clamp(16px, 4vw, 26px);
+  color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:14px;
+}
+#translation-dialog::backdrop { background:#0009; }
+#translation-dialog h2 { margin:0 40px 0 0; font-size:20px; }
+#translation-dialog h3 { margin:0 0 8px; font-size:14px; }
+#translation-dialog .hint { line-height:1.55; font-size:13px; }
+#translation-controls:not([hidden]) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 12px; }
+#translation-controls select { min-width:0; max-width:100%; min-height:40px; }
+.translation-actions { display:flex; flex-wrap:wrap; gap:10px; align-items:center; grid-column:1/-1; margin-top:14px; }
+#translation-publisher a { color:var(--accent); text-decoration:underline; font-size:14px; }
+.translation-readings { display:grid; gap:14px; margin-top:16px; grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr)); }
+.translation-readings section { min-width:0; }
+.translation-readings section > div {
+  white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.55; font-size:16px; padding:14px;
+  background:var(--background); border:1px solid var(--line); border-radius:10px; max-height:40dvh;
+  overflow:auto; user-select:text; -webkit-user-select:text;
+}
 #entry-rich { border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--card);min-height:240px; }
 #entry-rich { white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55; }
 #entry-rich .entry-text-line { min-height:1.55em;white-space:pre-wrap; }

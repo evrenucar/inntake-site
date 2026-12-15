@@ -1,6 +1,7 @@
 import {fitVideoThumbnail} from '../items/entry-images.js';
 import {youtubeVideoId} from '../links/link-metadata.js';
-import {timeLabel, videoStart, watchYouTubeFrame, youtubeFrame} from './viewer-player.js';
+import {mountYouTubePlayback, timeLabel, videoStart} from './viewer-player.js';
+import {forgetPlayback, rememberPlayback, takePlayback} from './playback-session.js';
 
 // A queue is a snapshot of the visible collection in its current sort order.
 // Copies keep moves, errors and exclusions out of both the catalog and sync.
@@ -15,9 +16,9 @@ export function collectionVideos(sources, itemData) {
   return videos;
 }
 
-export function createPlaybackQueue(videos) {
-  const tracks = videos.map(video => ({...video, included:true, failed:false}));
-  let current = tracks[0] || null;
+export function createPlaybackQueue(videos, saved = null) {
+  const tracks = saved?.tracks ?? videos.map(video => ({...video, included:true, failed:false}));
+  let current = saved?.current ?? tracks[0] ?? null;
 
   function adjacent(direction) {
     if (direction !== 1 && direction !== -1) return null;
@@ -55,6 +56,22 @@ export function createPlaybackQueue(videos) {
       tracks.splice(to, 0, track);
       return true;
     },
+    shuffleUpNext(random = Math.random) {
+      if (!current) return false;
+      const positions = [];
+      for (let index = tracks.indexOf(current) + 1; index < tracks.length; index++) {
+        if (tracks[index].included && !tracks[index].failed) positions.push(index);
+      }
+      if (positions.length < 2) return false;
+      // Fisher-Yates over playable positions leaves history, current track,
+      // exclusions and failed rows exactly where they were.
+      for (let index = positions.length - 1; index > 0; index--) {
+        const other = Math.floor(random() * (index + 1));
+        const left = positions[index], right = positions[other];
+        [tracks[left], tracks[right]] = [tracks[right], tracks[left]];
+      }
+      return true;
+    },
     replay() {
       for (const track of tracks) track.failed = false;
       current = tracks.find(track => track.included) || null;
@@ -72,9 +89,10 @@ export function createCollectionPlayer({
   const get = selector => dialog.querySelector(selector);
   const screen = get('#queue-screen'), list = get('#queue-list');
   const previous = get('#queue-previous'), next = get('#queue-next'), includeAll = get('#queue-include-all');
+  const shuffle = get('#queue-shuffle');
   const notice = get('#queue-notice'), original = get('#queue-original');
   const rows = new Map();
-  let collection = '', candidates = [], queue, unsubscribe, pendingAdvance, dragged, dropTarget;
+  let collection = '', scope, candidates = [], queue, unsubscribe, pendingAdvance, dragged, dropTarget, suspendedAt;
 
   function announce(text = '') {
     notice.textContent = text;
@@ -85,6 +103,8 @@ export function createCollectionPlayer({
     unsubscribe?.();
     unsubscribe = null;
     pendingAdvance = null;
+    if (suspendedAt != null) forgetPlayback(win);
+    suspendedAt = null;
     screen.replaceChildren();
   }
 
@@ -102,7 +122,7 @@ export function createCollectionPlayer({
     reset();
   }
 
-  function update(name, videos) {
+  function update(name, videos, collectionId) {
     if (queue) {
       // Ignore background metadata updates and additions during playback.
       // A removed entry, changed URL or collection change invalidates the snapshot.
@@ -110,6 +130,7 @@ export function createCollectionPlayer({
       if (name !== collection || queue.tracks.some(track => urls.get(track.id) !== track.url)) close();
     }
     collection = name;
+    scope = 'queue:' + (collectionId || '');
     const countChanged = candidates.length !== videos.length;
     candidates = videos;
     if (!countChanged) return;
@@ -128,6 +149,7 @@ export function createCollectionPlayer({
 
   function refresh() {
     const {tracks, current} = queue;
+    if (suspendedAt != null) rememberPlayback(win, scope, tracks, current, suspendedAt);
     const included = tracks.filter(track => track.included);
     const upNext = current && queue.adjacent(1);
     const selected = included.length;
@@ -138,12 +160,8 @@ export function createCollectionPlayer({
       : selected ? 'End of queue' : 'Queue paused';
     get('#queue-title').textContent = current?.title || (selected ? 'No more videos' : 'No videos selected');
     original.hidden = !current;
-    if (current) {
-      const watch = new URL('https://www.youtube.com/watch');
-      watch.searchParams.set('v', current.videoId);
-      if (current.start) watch.searchParams.set('t', current.start + 's');
-      original.href = watch.href;
-    }
+    shuffle.disabled = !current || tracks.slice(tracks.indexOf(current) + 1)
+      .filter(track => track.included && !track.failed).length < 2;
     previous.disabled = !queue.adjacent(-1);
     next.disabled = !upNext;
     for (const [index, track] of tracks.entries()) {
@@ -158,7 +176,7 @@ export function createCollectionPlayer({
       down.disabled = index === tracks.length - 1;
       jump.disabled = !track.included;
       const label = !track.included ? 'Excluded' : track.failed ? 'Unavailable · Retry' :
-        active ? 'Now playing' : track === upNext ? 'Up next' : '';
+        active ? (suspendedAt != null ? 'Paused' : 'Now playing') : track === upNext ? 'Up next' : '';
       const offset = track.start ? 'From ' + timeLabel(track.start) : '';
       status.textContent = [label, offset].filter(Boolean).join(' · ');
       status.hidden = !status.textContent;
@@ -187,15 +205,15 @@ export function createCollectionPlayer({
     if (failed) announce('YouTube could not play “' + last.title + '”. Select it in the queue to retry.');
   }
 
-  function play() {
+  function play(resumeAt) {
     clearFrame();
     announce();
     refresh();
     const track = queue.current;
     if (!track) return;
     showCurrentRow();
-    const frame = youtubeFrame(element, track.videoId, track.title, track.start, win.location.origin);
-    unsubscribe = watchYouTubeFrame(frame, {
+    unsubscribe = mountYouTubePlayback({
+      screen, original, element, videoId:track.videoId, title:track.title, start:track.start, resumeAt, document:doc, window:win,
       onEnd: () => advance(),
       onError: code => {
         if (code === 153) announce('YouTube blocked embedded playback. Open on YouTube or choose another video.');
@@ -203,9 +221,12 @@ export function createCollectionPlayer({
       },
       onBlocked: () => announce('Press Play in the video to continue.'),
       onTimeout: () => announce('No response from YouTube. Check your connection, select this video to retry or choose Next.'),
+      onSuspend: seconds => { suspendedAt = seconds; refresh(); announce(); },
+      onStart: () => {
+        if (suspendedAt != null) { forgetPlayback(win); suspendedAt = null; refresh(); }
+      },
       onPlaying: () => announce(),
-    }, win);
-    screen.replaceChildren(frame);
+    });
   }
 
   function move(track, index) {
@@ -305,16 +326,18 @@ export function createCollectionPlayer({
   function open() {
     if (!candidates.length || dialog.open) return;
     if (videoPlayer.activeVideo) videoPlayer.stopVideo();
-    queue = createPlaybackQueue(candidates.map(({source, videoId}) => ({
+    const videos = candidates.map(({source, videoId}) => ({
       ...getPreview(source), id:source.id, videoId, url:source.url, start:videoStart(source.url),
-    })));
+    }));
+    const saved = takePlayback(win, scope, videos);
+    queue = createPlaybackQueue(videos,saved);
     get('#queue-collection').textContent = collection;
     const fragment = doc.createDocumentFragment();
     for (const track of queue.tracks) fragment.append(buildRow(track));
     list.replaceChildren(fragment);
     list.scrollTop = 0;
     dialog.showModal();
-    play();
+    play(saved?.position);
   }
 
   const handlers = new AbortController();
@@ -325,12 +348,19 @@ export function createCollectionPlayer({
   listen(dialog, 'cancel', event => { event.preventDefault(); close(); });
   listen(previous, 'click', () => { queue.select(queue.adjacent(-1)); play(); });
   listen(next, 'click', () => advance());
+  listen(shuffle, 'click', () => {
+    if (!queue?.shuffleUpNext()) return;
+    const scrollTop = list.scrollTop;
+    list.replaceChildren(...queue.tracks.map(track => rows.get(track).row));
+    list.scrollTop = scrollTop;
+    refresh();
+    announce('Shuffled upcoming videos. The current video stays in place.');
+  });
   listen(includeAll, 'click', () => {
     queue.includeAll();
     refresh();
   });
   listen(doc, 'visibilitychange', () => { if (!doc.hidden) pendingAdvance?.(); });
-  listen(win, 'pagehide', close);
 
   return {update, dispose() { handlers.abort(); close(); }};
 }

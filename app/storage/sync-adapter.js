@@ -1,5 +1,5 @@
 import {decodeWorkspace, encodeWorkspace} from '../github/github-codec.js';
-import {mergeLibraries} from '../github/github-sync.js';
+import {cachedCollectionBase, mergeLibraries} from '../github/github-sync.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {fatal: true});
@@ -29,6 +29,21 @@ export async function sha256Hex(bytes) {
   const data = bytes instanceof Uint8Array ? bytes : encoder.encode(String(bytes));
   const digest = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Reuse a digest only for the exact bytes from the prior local checkpoint.
+// A downloaded remote index is never a substitute for the local calculation.
+export async function catalogDigests(files, cachedFiles, previous, computeMissing = true) {
+  const hashes = {}, missing = [];
+  for (const [path, bytes] of files) {
+    if (!entryPattern.test(path)) continue;
+    const saved = previous?.[path];
+    if (cachedFiles.get(path) === bytes && typeof saved === 'string' && /^[a-f0-9]{64}$/.test(saved)) {
+      hashes[path] = saved;
+    } else if (computeMissing) missing.push([path, bytes]);
+  }
+  await runBatch(missing, async (path, bytes) => { hashes[path] = await sha256Hex(bytes); });
+  return hashes;
 }
 
 export function buildCatalogIndex(library, fileHashes = {}) {
@@ -94,7 +109,7 @@ export async function syncWorkspaceWithAdapter({
   }
   const hasRemoteMetadata = [...remoteFiles.keys()].some(isMetadataPath);
   const decodedRemote = hasRemoteMetadata ? decodeWorkspace(remoteFiles) : {version: 1, collections: [], settings: {version: 1, parents: {}, icons: {}, appearance: {}, pinned: [], order: []}, items: []};
-  const merged = await merge(localLibrary, decodedRemote, priorState?.hashes || {}, resolutions);
+  const merged = await merge(localLibrary, decodedRemote, priorState?.hashes || {}, resolutions, {baseRow: cachedCollectionBase(cachedFiles)});
   if (merged.conflicts) return {conflicts: merged.conflicts, cursor: pulled.cursor ?? priorState?.cursor ?? null};
 
   const changes = encodeWorkspace(merged.library, remoteFiles, decodedRemote);
@@ -106,16 +121,14 @@ export async function syncWorkspaceWithAdapter({
   }
 
   let cursor = pulled.cursor ?? priorState?.cursor ?? null;
-  if (changes.size || deletions.length) {
+  const shouldPush = changes.size > 0 || deletions.length > 0;
+  for (const [path, bytes] of changes) remoteFiles.set(path, bytes);
+  for (const path of deletions) remoteFiles.delete(path);
+  const entryDigests = await catalogDigests(remoteFiles, cachedFiles, priorState?.entryDigests, shouldPush && writeIndex);
+  if (shouldPush) {
     const pushPayload = new Map(changes);
-    for (const [path, bytes] of changes) remoteFiles.set(path, bytes);
-    for (const path of deletions) remoteFiles.delete(path);
     if (writeIndex) {
-      const hashes = {};
-      for (const [path, bytes] of remoteFiles) {
-        if (entryPattern.test(path)) hashes[path] = await sha256Hex(bytes);
-      }
-      pushPayload.set(INDEX_PATH, buildCatalogIndex(merged.library, hashes));
+      pushPayload.set(INDEX_PATH, buildCatalogIndex(merged.library, entryDigests));
     }
     const pushed = await adapter.pushChanges({changes: pushPayload, deletions, expectedCursor: cursor});
     if (pushed?.cursor !== undefined) cursor = pushed.cursor;
@@ -124,9 +137,55 @@ export async function syncWorkspaceWithAdapter({
   return {
     library: merged.library,
     hashes: merged.hashes,
+    entryDigests,
     cursor,
     remoteFiles,
     remoteIndex: pulled.remoteIndex || null,
     changedCount: changes.size + deletions.length,
   };
+}
+
+// Validate the whole request before any provider mutation. Keep the final index
+// out of worker batches so interrupted uploads cannot advertise completion.
+export function preflightUploads(changes, deletions) {
+  for (const [path, bytes] of changes) {
+    if (!isSyncFilePath(path) || !(bytes instanceof Uint8Array) || bytes.byteLength > MAX_ADAPTER_FILE_BYTES)
+      throw Error(`Invalid upload: ${path}`);
+  }
+  const removed = new Set();
+  for (const path of deletions) {
+    if (!isLibraryDataPath(path) || changes.has(path) || removed.has(path)) throw Error(`Invalid deletion: ${path}`);
+    removed.add(path);
+  }
+}
+
+export function validateEncryptionHooks(encrypt, decrypt) {
+  if ((encrypt !== null && typeof encrypt !== 'function') || (decrypt !== null && typeof decrypt !== 'function') || Boolean(encrypt) !== Boolean(decrypt))
+    throw Error('Private encryption requires both encrypt and decrypt functions.');
+}
+
+async function runBatch(entries, write, limit = 4) {
+  let next = 0, failure;
+  await Promise.all(Array.from({length: Math.min(limit, entries.length)}, async () => {
+    while (!failure && next < entries.length) {
+      const entry = entries[next++];
+      try { await write(...entry); } catch (error) { failure ||= {error}; }
+    }
+  }));
+  if (failure) throw failure.error;
+}
+
+export async function uploadDataPhases(changes, write) {
+  const rows = [...changes];
+  for (const phase of [isSourcePath, isMetadataPath]) {
+    const entries = rows.filter(([path]) => phase(path));
+    // Large attachments can require extra buffers for native and multipart writes.
+    const large = 8 * 1024 * 1024;
+    await runBatch(entries.filter(([, bytes]) => bytes.length < large), write);
+    await runBatch(entries.filter(([, bytes]) => bytes.length >= large), write, 1);
+  }
+}
+
+export function sameUploadBytes(left, right) {
+  return left instanceof Uint8Array && left.length === right.length && left.every((value, i) => value === right[i]);
 }

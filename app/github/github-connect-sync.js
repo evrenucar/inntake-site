@@ -205,7 +205,7 @@ export async function performSync(ctx, manual, knownJob = null, {forceCheck = fa
     state.dirty = Boolean(await readSyncDirty?.());
     state.issue = '';
     setAttention('');
-    if (!result?.unchanged) onSyncImported?.();
+    if (!result?.unchanged && result?.localChanged !== false) onSyncImported?.();
     await onSyncComplete?.();
     // Direct sync polls GitHub itself; the authentication service is needed only when opening setup or renewing the in-memory token.
     if (await client.getTransport?.() !== 'github-direct') state.serviceStatus = await client.getStatus();

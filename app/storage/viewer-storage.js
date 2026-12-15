@@ -127,7 +127,7 @@ export function createLocalFetch(storage, nativeFetch, base = appBase, {metadata
       const titleRoute = /^\/api\/items\/([0-9a-f-]{36})\/video-title$/.exec(route);
       if (titleRoute) return json(await writeLibrary(storage, () => refreshVideoTitle(storage, titleRoute[1], data, imagePaths)));
       const itemRoute = /^\/api\/items\/([0-9a-f-]{36})$/.exec(route);
-      if (itemRoute) return json(await writeLibrary(storage, () => edit(storage, itemRoute[1], data, imagePaths)));
+      if (itemRoute) return json(await writeLibrary(storage, () => edit(storage, itemRoute[1], data, imagePaths), {draft: init.inntakeDraft === true}));
       return json({error: 'This feature is unavailable in the browser library.'}, 404);
     } catch (error) {
       if (error instanceof LocalError) return json({error: error.message}, error.status);

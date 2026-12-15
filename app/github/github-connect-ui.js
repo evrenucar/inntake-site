@@ -220,7 +220,7 @@ export function mountGitHubConnect(container, {
     try {
       const res = await runSync(true);
       if (res?.pause) scheduler.pause();
-      else scheduler.resume(mode === 'canonical' ? (res?.pending ? 1200 : 45000) : 0, {resetBackoff: true});
+      else scheduler.resume(res?.pending ? 1200 : 45000, {resetBackoff: true});
     } catch { scheduler.schedule(15000); }
   }
 
@@ -629,11 +629,12 @@ export function mountGitHubConnect(container, {
     return true;
   }
 
-  window.addEventListener('inntake-local-edit', () => {
+  window.addEventListener('inntake-draft-input', scheduler.typing);
+  window.addEventListener('inntake-local-edit', event => {
     state.dirty = true;
     state.editGeneration++;
     dispatchSyncState();
-    scheduler.schedule(1200);
+    scheduler.edited(event);
   });
   window.addEventListener('online', () => {
     if (state.issue === 'offline') state.issue = '';

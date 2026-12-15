@@ -16,7 +16,10 @@ export function attachActionMenu(menu, summary, options, above = false, {
   if (topLayer) options.setAttribute('popover', 'manual');
   const hideTopLayer = () => { if (topLayer) try { if (options.matches(':popover-open')) options.hidePopover(); } catch {} };
   const showTopLayer = () => { if (topLayer) try { if (!options.matches(':popover-open')) options.showPopover(); } catch {} };
-  const layout = () => {
+  let retryFrame;
+  const layout = (attempt = 0) => {
+    if (retryFrame != null) win.cancelAnimationFrame?.(retryFrame);
+    retryFrame = null;
     delete options.dataset.menuPositioned;
     if (!menu.open) {
       menuAnchors.delete(menu);
@@ -47,6 +50,22 @@ export function attachActionMenu(menu, summary, options, above = false, {
     options.style.setProperty('--action-menu-space', width + 'px');
     options.style.maxHeight = '';
     const height = options.offsetHeight;
+    // A just-promoted WebKit popover can report only its padding until the
+    // details contents participate in layout. Never expose that empty box.
+    // The desktop header hides its first action (Refresh library).
+    const empty = options.children?.length && !Array.from(options.children).some(child => child.offsetHeight);
+    if (!height || !options.offsetWidth || empty) {
+      if (attempt < 3 && win.requestAnimationFrame) {
+        retryFrame = win.requestAnimationFrame(() => {
+          retryFrame = null;
+          if (menu.isConnected !== false && menu.open) layout(attempt + 1);
+        });
+      } else {
+        hideTopLayer();
+        menu.open = false;
+      }
+      return;
+    }
     const roomAbove = box.top - top - inset - gap, roomBelow = bottom - box.bottom - inset - gap;
     const preferredRoom = above ? roomAbove : roomBelow;
     const otherRoom = above ? roomBelow : roomAbove;

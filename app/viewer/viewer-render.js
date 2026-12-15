@@ -1046,14 +1046,26 @@ export function createViewerRenderer({
     }
   }
 
+  function searchPredicate(value) {
+    const id = resolveEntryReference(value);
+    if (id) return source => source.id === id;
+    const words = value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    return (source, item) => {
+      if (!words.length) return true;
+      const text = searchTextFor(source, item);
+      return words.every(word => text.includes(word) || (word.length >= 8 && source.id.includes(word)));
+    };
+  }
+
   function refreshSavedPreview(source) {
-    // The browse order is held while editing. For text-only saves, update just
-    // this card or row. A search or a changed membership can affect visibility.
-    if (state.editing?.id !== source.id || state.collectionsOverviewOpen || search.value) return false;
+    // Keep the existing browse order for text saves. Reconcile the list only
+    // if this item enters/leaves a search or its structure changed.
+    if (state.editing?.id !== source.id || state.collectionsOverviewOpen) return false;
     const current = state.sources.find(item => item.id === source.id);
     const container = state.view === 'table' ? rows : cards;
     const node = [...container.children].find(child => child.dataset.sourceId === source.id);
-    if (!current || !node || node._renderKey !== itemRenderKey(current)) return false;
+    if (!current || !node || node._renderKey !== itemRenderKey(current) ||
+        (search.value && !searchPredicate(search.value)(current))) return false;
     updateDraftPreview(current);
     return true;
   }
@@ -1296,7 +1308,9 @@ export function createViewerRenderer({
     const item = itemData(source);
     return JSON.stringify([
       source.url, source.urls, source.path, source.sourceType,
-      source.images?.map(({title, ...image}) => image), source.attachments, source.tags, source.linkPreview?.image,
+      // Markdown offsets move with every keystroke before an image. Only the
+      // image identity/order belongs here. Captions are patched by updateCardText.
+      source.images?.map(image => image.path), source.attachments, source.tags, source.linkPreview?.image,
       state.view === 'table' ? state.cardSize : null,
       item.category, item.collections, item.collection, item.core, item.impact, item.archived, item.trashed,
       query('#collection-filter').value, collectionMetaSignature(),
@@ -1547,8 +1561,7 @@ export function createViewerRenderer({
     sizeSelect.setAttribute('aria-label', state.view === 'table' ? 'Table size' : 'Card size');
     drawTreeContext();
     globalThis.inntakeViewerCapabilities?.refreshPublicationBadge?.();
-    const searchedEntryId = resolveEntryReference(search.value);
-    const words = searchedEntryId ? [] : search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matchesSearch = searchPredicate(search.value);
     const collection = query('#collection-filter').value;
     const archiveFilter = query('#archive-filter').value;
     if (state.libraryId && archiveFilter !== 'trash') {
@@ -1570,16 +1583,13 @@ export function createViewerRenderer({
     const sortMode = query('#sort-by').value;
     const visible = scoped.filter(source => {
       const item = itemData(source);
-      if (coreOnly && !item.core || state.activeCategory && item.category !== state.activeCategory || searchedEntryId && source.id !== searchedEntryId) return false;
-      if (!words.length) return true;
-      const text = searchTextFor(source, item);
-      // Still accept a pasted UUID fragment as long as its first group.
-      return words.every(word => text.includes(word) || (word.length >= 8 && source.id.includes(word)));
+      if (coreOnly && !item.core || state.activeCategory && item.category !== state.activeCategory) return false;
+      return matchesSearch(source, item);
     }).sort((a,b) => compareSources(a, b, sortMode));
     if (collectionPlayer) {
       const name = !state.collectionsOverviewOpen && archiveFilter !== 'trash' && state.playlistCollections?.includes(collection)
         ? collection : '';
-      collectionPlayer.update(name, name ? collectionVideos(visible, itemData) : []);
+      collectionPlayer.update(name, name ? collectionVideos(visible, itemData) : [], state.collectionIds?.[name]);
     }
     const playingVideo = videoPlayer.activeVideo;
     if (playingVideo) {

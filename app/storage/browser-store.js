@@ -6,9 +6,10 @@ const dbVersion = 2;
 let opening;
 const changes = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel('inntake:' + namespace) : null;
 if (changes) changes.onmessage = event => {
-  window.dispatchEvent(new Event('inntake-metadata-saved'));
-  if (event.data === 'sync') window.dispatchEvent(new Event('inntake-other-tab-synced'));
-  if (event.data === 'edit') window.dispatchEvent(new Event('inntake-local-edit'));
+  const edited = event.data === 'edit' || event.data === 'draft';
+  if (edited || event.data === 'sync') window.dispatchEvent(new Event('inntake-metadata-saved'));
+  if (event.data === 'sync' || event.data === 'checkpoint') window.dispatchEvent(new Event('inntake-other-tab-synced'));
+  if (edited) window.dispatchEvent(new CustomEvent('inntake-local-edit', {detail: {draft: event.data === 'draft'}}));
   if (event.data === 'options') window.dispatchEvent(new Event('inntake-sync-options'));
   if (event.data === 'connection') window.dispatchEvent(new Event('inntake-connection-changed'));
   if (event.data === 'mounts') window.dispatchEvent(new Event('inntake-mounts-changed'));
@@ -26,7 +27,7 @@ function hasNormalizedStores(database) {
   return hasStore(database, 'items') && hasStore(database, 'meta');
 }
 
-function sameValue(a, b) {
+export function sameValue(a, b) {
   if (a === b) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
@@ -337,7 +338,7 @@ export async function libraryView() {
       this.revisionToken = this.data?.revision ?? value;
       this.changed = true;
     },
-    async flush(more = [], syncWrite = false) {
+    async flush(more = [], syncWrite = false, {draft = false, assetsChanged = false} = {}) {
       if (this.changed && !syncWrite) more = [...more, ['syncDirty', true]];
       if (this.restoreId) more = [...more, [restoreReviewKey, this.restoreId]];
       if (this.archive) more = [...more, ['assets', this.archive.index]];
@@ -375,9 +376,12 @@ export async function libraryView() {
       }
       this.archive = null;
       this.restoreId = null;
-      if (this.changed) {
-        changes?.postMessage(syncWrite ? 'sync' : 'edit');
-        if (!syncWrite) window.dispatchEvent(new Event('inntake-local-edit'));
+      if (syncWrite) {
+        if (this.changed || assetsChanged) changes?.postMessage('sync');
+        else if (more.some(([key]) => key === 'sync')) changes?.postMessage('checkpoint');
+      } else if (this.changed) {
+        changes?.postMessage(draft ? 'draft' : 'edit');
+        window.dispatchEvent(new CustomEvent('inntake-local-edit', {detail: {draft}}));
       }
       this.changed = false;
     },

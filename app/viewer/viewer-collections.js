@@ -36,6 +36,7 @@ export function placedOrder(name, target, position, opts = {}) {
 export function collectionSettingsState({
   collectionParents,
   pinnedCollections = [],
+  playlistCollections = [],
   collectionAppearance,
   collectionOrder = [],
   collectionIcons,
@@ -46,6 +47,7 @@ export function collectionSettingsState({
   return JSON.stringify([
     entries(collectionParents),
     [...pinnedCollections].sort(),
+    [...playlistCollections].sort(),
     entries(collectionAppearance),
     collectionOrder,
     entries(collectionIcons),
@@ -443,7 +445,7 @@ export function createCollectionsController({
     render();
   }
 
-  async function maybeConfirmServiceReparent(name, oldParent, newParent) {
+  async function maybeConfirmServiceReparent(name, oldParent, newParent, playlistChanged = false) {
     if (customConfirmReparent) return customConfirmReparent(name, oldParent, newParent);
     if ((oldParent || null) === (newParent || null)) return {handled: false, proceed: true};
     if (!state.browserSharingAvailable) return {handled: false, proceed: true};
@@ -465,6 +467,11 @@ export function createCollectionsController({
         ? ((state.collectionIds[newParent] && cols.find(c => c.collection_id === state.collectionIds[newParent])) || cols.find(c => c.name === newParent))
         : null;
       if (newParent && !newParentObj) return {handled: false, proceed: true};
+      // A server-side move completes without submitting the local settings form.
+      if (playlistChanged && !isBrowserLocal()) {
+        query('#collection-save-status').textContent = 'Save the playlist setting and move this shared collection separately.';
+        return {handled: true, proceed: false};
+      }
       const res = await mod.confirmOwnerReparent({
         collectionId: col.collection_id,
         collectionName: name,
@@ -824,6 +831,8 @@ export function createCollectionsController({
     }
     collectionSelect(query('#collection-parent'), name ? state.collectionParents[name] : parent, 'Top level', name);
     query('#collection-pinned').checked = name ? state.pinnedCollections.includes(name) : false;
+    const playlist = query('#collection-playlist');
+    if (playlist) playlist.checked = Boolean(name && state.playlistCollections?.includes(name));
     const appearance = state.collectionAppearance[name];
     query('#collection-theme').value = appearance?.theme || '';
     query('#collection-motion').value = appearance ? !appearance.motion ? 'off' : appearance.motionOverride ? 'on' : 'system' : 'on';
@@ -888,6 +897,17 @@ export function createCollectionsController({
   }
 
   listen(query('#collection-new'), 'click', () => openCollectionDialog(true));
+  listen(query('#playlist-collection-settings'), 'click', () => {
+    if (isReadOnly()) return;
+    const name = query('#collection-filter')?.value || sortedCollections()[0];
+    query('#settings-dialog')?.close();
+    openCollectionDialog(!name, null, name);
+    if (name) query('#collection-playlist')?.focus();
+    else {
+      query('#collection-playlist').checked = true;
+      query('#new-collection-name')?.focus();
+    }
+  });
   listen(query('#collection-theme'), 'change', () => refreshThemePreview(true));
   listen(query('#collection-parent'), 'change', () => refreshThemePreview(!glowEdited));
   listen(query('#collection-motion'), 'change', () => refreshThemePreview());
@@ -937,6 +957,8 @@ export function createCollectionsController({
     try {
       const nextParent = query('#collection-parent').value || null;
       const oldParent = selected ? (state.collectionParents[selected] || null) : null;
+      const playlist = query('#collection-playlist')?.checked;
+      const playlistChanged = typeof playlist === 'boolean' && playlist !== Boolean(selected && state.playlistCollections?.includes(selected));
       if (selected && name !== selected && nextParent !== oldParent) throw Error('Rename the collection first, then move it.');
       if (selected && name !== selected && state.editing && !await saveDraft(state.editing)) {
         query('#collection-save-status').textContent = 'Save or recover the open item before renaming its collection.';
@@ -944,7 +966,7 @@ export function createCollectionsController({
       }
       let reparentHandled = false;
       if (selected && nextParent !== oldParent) {
-        const check = await maybeConfirmServiceReparent(selected, oldParent, nextParent);
+        const check = await maybeConfirmServiceReparent(selected, oldParent, nextParent, playlistChanged);
         if (!check.proceed) { state.organizing = false; query('#collection-save').disabled = false; return; }
         reparentHandled = check.handled;
       }
@@ -973,6 +995,7 @@ export function createCollectionsController({
           ...(selected && name !== selected ? {previousName: selected} : {}),
           parent: nextParent,
           pinned: query('#collection-pinned').checked,
+          ...(playlistChanged ? {playlist} : {}),
           appearance,
           icon: state.pickerIcon,
           create: !selected,

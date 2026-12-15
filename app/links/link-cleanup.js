@@ -14,6 +14,7 @@
     if (within('youtube.com') || within('youtu.be') || within('youtube-nocookie.com')) youtube.forEach(key => tracking.add(key));
     if (within('instagram.com')) instagram.forEach(key => tracking.add(key));
     if (within('x.com') || within('twitter.com')) twitter.forEach(key => tracking.add(key));
+    if ((within('reddit.com') && /\/(?:comments|s|gallery)\//i.test(url.pathname)) || host === 'redd.it') tracking.add('share_id');
     // Filter the original query rather than re-encoding timestamps, selectors or signed values.
     const hashAt = value.indexOf('#');
     const fragment = hashAt < 0 ? '' : value.slice(hashAt);

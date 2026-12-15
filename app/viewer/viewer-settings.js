@@ -1,5 +1,6 @@
 import {downloadCopy, setupCollectionExports} from './collection-export-ui.js';
 import {collectionSearchRows, matchingCollections} from './collection-search.js';
+import {setupEncryptedBackup} from './encrypted-backup-ui.js';
 import {setupAddressSettings} from './address-settings.js';
 
 // Keep account details, notes and collection names out of the search index.
@@ -7,15 +8,18 @@ const destinations = [
   ['Library style', '#library-style', 'appearance colors theme motion'],
   ['Save from the address bar', '#address-capture-settings', 'library shortcut capture links url ask save immediately device override default collection'],
   ['Video title language', '#video-title-language', 'library youtube translation'],
+  ['Playlist collections', '#playlist-collection-settings', 'library youtube play collection queue videos'],
   ['Playlist auto-refresh', '#playlist-refresh-schedule', 'library youtube schedule'],
   ['Refresh library', '#refresh', 'library data reload'],
   ['Full ZIP backup', '#backup-download', 'library download export'],
+  ['Encrypted backup', '#encrypted-backup', 'recovery key verify unlock download private archive'],
   ['Readable Markdown copy', '#markdown-library', 'backup export all obsidian vault download'],
   ['Export collections', '#collection-export', 'backup subcollection pdf print html png image markdown obsidian zip'],
   ['Import backup', '#backup-import', 'restore zip json'],
   ['Local folder', '#folder-sync-panel', 'sync icloud permission reconnect automatic'],
   ['Google Drive', '#gdrive-sync-panel', 'sync account connect sign in'],
   ['GitHub', '#github-sync-panel', 'sync repository account connect sign in'],
+  ['Compare playlist settings', '#playlist-comparison', 'sync check devices diagnostic'],
   ['Shared collections', '#settings-sharing-panel', 'sharing links access manage revoke'],
   ['Report an issue', '#settings-report', 'about support feedback bug version'],
 ];
@@ -26,6 +30,17 @@ const searchRows = collectionSearchRows(destinations.map(([label]) => label), la
 
 export function settingsMatches(text) {
   return text.trim() ? matchingCollections(searchRows, text) : [];
+}
+
+// A local comparison of the playlist switches only. This deliberately ignores
+// all item content, provider details, sort order and unrelated collections.
+export async function playlistComparison(names) {
+  const enabled = [...new Set(names)].sort();
+  if (!enabled.length) return 'No playlist collections enabled.';
+  const input = new TextEncoder().encode(JSON.stringify(enabled));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+  const code = Array.from(hash.slice(0, 6), byte => byte.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return enabled.length + (enabled.length === 1 ? ' playlist' : ' playlists') + ' · ' + code.match(/.{4}/g).join(' ');
 }
 
 export function enableBackdropDismiss(dialog, canClose = () => true) {
@@ -61,7 +76,10 @@ export function activateSettingsSection(section, settingsDialog = globalThis.doc
   if (!panes.length) return false;
   const active = panes.find(pane => pane.dataset.settingsPane === section) ||
     panes.find(pane => pane.dataset.settingsPane === 'appearance') || panes[0];
-  for (const pane of panes) pane.hidden = pane !== active;
+  for (const pane of panes) {
+    if (!pane.hidden && pane !== active) pane.dispatchEvent?.(new Event('inntake-leave-settings'));
+    pane.hidden = pane !== active;
+  }
   for (const button of settingsDialog.querySelectorAll('#settings-nav button[data-settings-section]')) {
     if (button.dataset.settingsSection === active.dataset.settingsPane) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -417,7 +435,58 @@ export function createSettingsController({
   const backupRestore = query('#backup-restore');
   const backupStatus = query('#backup-status');
 
+  const comparison = query('#playlist-comparison');
+  if (comparison && !isReadOnly() && win?.crypto?.subtle) {
+    comparison.hidden = false;
+    const result = query('#playlist-comparison-result');
+    let request = 0;
+    const clear = () => { request++; result.textContent = ''; };
+    listen(settingsDialog, 'close', clear);
+    listen(comparison.closest('[data-settings-pane]'), 'inntake-leave-settings', clear);
+    listen(query('#playlist-comparison-check'), 'click', async () => {
+      const id = ++request;
+      if (!state.catalogAvailable || state.organizing) {
+        result.textContent = 'Wait for the library to finish loading and saving, then check again.';
+        return;
+      }
+      const snapshot = state.playlistCollections;
+      try {
+        const summary = await playlistComparison(snapshot);
+        if (id !== request) return;
+        result.textContent = snapshot === state.playlistCollections
+          ? (win.inntakeVersion ? 'v' + win.inntakeVersion + ' · ' : '') + summary
+          : 'Settings changed. Check again.';
+      } catch {
+        if (id === request) result.textContent = 'Could not compare settings on this device.';
+      }
+    });
+  }
+
+  function checkSaved() {
+    if (state.saving || state.captureSaving || drafts?.size) throw Error('Finish saving your edits before continuing.');
+  }
+  async function exportZip() {
+    checkSaved();
+    const response = await libraryFetch('/api/backup.zip');
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.error || 'Could not export this library.');
+    }
+    return response.blob();
+  }
+  async function importZip(file, type) {
+    const response = await libraryFetch('/api/restore', {
+      method: 'POST', headers: {'Content-Type': type}, body: file,
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !Number.isSafeInteger(result?.added)) throw new Error(result?.error || 'Could not import this backup.');
+    await loadCatalog(true);
+    return result.added ? `Imported ${result.added} ${result.added === 1 ? 'item' : 'items'}.` : 'No new items to import.';
+  }
+
   if (browserLocalViewer && !isReadOnly() && backupDownload) {
+    const clearBackup = setupEncryptedBackup({query, doc, win, listen, dialog:settingsDialog, exportZip, importZip, checkSaved});
+    if (clearBackup) cleanups.push(clearBackup);
     let exportingBackup = false;
     listen(backupDownload, 'click', async event => {
       event.preventDefault();
@@ -425,12 +494,7 @@ export function createSettingsController({
       exportingBackup = true;
       if (backupStatus) backupStatus.textContent = 'Preparing ZIP backup…';
       try {
-        const response = await libraryFetch('/api/backup.zip');
-        if (!response.ok) {
-          const error = await response.json().catch(() => null);
-          throw new Error(error?.error || 'Could not export this library.');
-        }
-        downloadCopy(doc, await response.blob(), 'library', 'zip');
+        downloadCopy(doc, await exportZip(), 'library', 'zip');
         if (backupStatus) backupStatus.textContent = 'ZIP download started.';
       } catch (error) { if (backupStatus) backupStatus.textContent = error.message; }
       finally { exportingBackup = false; }
@@ -444,13 +508,8 @@ export function createSettingsController({
     backupRestore.disabled = true;
     if (backupStatus) backupStatus.textContent = 'Importing backup…';
     try {
-      const response = await libraryFetch('/api/restore', {
-        method: 'POST', headers: {'Content-Type': type}, body: file,
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok || !Number.isSafeInteger(result?.added)) throw new Error(result?.error || 'Could not import this backup.');
-      await loadCatalog(true);
-      if (backupStatus) backupStatus.textContent = result.added ? `Imported ${result.added} ${result.added === 1 ? 'item' : 'items'}.` : 'No new items to import.';
+      const message = await importZip(file, type);
+      if (backupStatus) backupStatus.textContent = message;
     } catch (error) { if (backupStatus) backupStatus.textContent = error.message; }
     finally {
       backupRestore.disabled = false;

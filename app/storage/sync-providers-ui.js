@@ -1,11 +1,11 @@
 import {decodeWorkspace, encodeWorkspace} from '../github/github-codec.js';
-import {mergeLibraries} from '../github/github-sync.js';
+import {cachedCollectionBase, mergeLibraries} from '../github/github-sync.js';
 import {autoSync} from '../github/github-schedule.js';
 import {renderSyncConflict} from '../github/sync-conflicts.js';
 import {exclusive, libraryView, namespace, readValue, readValues, writeValues} from './browser-store.js';
 import {gitBlobId} from './library-archive.js';
 import {load, normalizeLibrary, save} from './library-schema.js';
-import {INDEX_PATH, buildCatalogIndex, isLibraryDataPath, isMetadataPath, isSourcePath, sha256Hex, validateSyncAdapter} from './sync-adapter.js';
+import {INDEX_PATH, buildCatalogIndex, catalogDigests, isLibraryDataPath, isMetadataPath, isSourcePath, sha256Hex, validateSyncAdapter} from './sync-adapter.js';
 import {createBrowserFolderDriver, createFolderSyncAdapter, createNativeFolderDriver} from './folder-sync-adapter.js';
 import {googleConfig} from '../sharing/drive-share.js';
 import {DRIVE_SCOPE, createGoogleDriveAdapter} from './google-drive-adapter.js';
@@ -46,6 +46,7 @@ async function syncOnce({
   resolutions = {},
   restoreKey = null,
   writeIndex = true,
+  fromEdit = false,
 } = {}) {
   validateSyncAdapter(adapter);
   const stateKey = 'sync:' + providerKey;
@@ -57,6 +58,15 @@ async function syncOnce({
     ? Boolean(saved?.destination?.isSameEntry) && await destination.isSameEntry(saved.destination)
     : destination === saved?.destination;
   const prior = sameDestination && saved?.provider === adapter.kind ? saved : null;
+  // Automatic edits fan out to all visible tabs. Under the provider lock,
+  // skip a second pull for the same revision and destination. Manual refresh,
+  // watcher events and regular polls still look for remote changes.
+  if (fromEdit && prior?.localRevision && Date.now() - Date.parse(prior.timestamp) < 12000) {
+    const meta = await store.readValue('meta', 'libraryMeta');
+    if (meta?.revision === prior.localRevision) {
+      return {changed: 0, remoteChanged: false, items: meta.itemOrder.length, timestamp: prior.timestamp, cursor: prior.cursor};
+    }
+  }
   const cachedFiles = new Map();
   let cacheComplete = true;
   if (prior?.files) {
@@ -122,7 +132,7 @@ async function syncOnce({
     localAssets: (await store.readValue('state', 'assets')) || {},
   }));
   const local = load(view);
-  const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes || {}, resolutions);
+  const merged = await mergeLibraries(local, remoteLibrary, prior?.hashes || {}, resolutions, {baseRow: cachedCollectionBase(cachedFiles)});
   if (merged.conflicts) return {conflicts: merged.conflicts};
 
   const changes = encodeWorkspace(merged.library, remoteFiles, decodedRemote);
@@ -198,19 +208,16 @@ async function syncOnce({
 
   let cursor = pulled.cursor ?? prior?.cursor ?? null;
   const pushedCount = changes.size + deletions.length;
+  for (const [path, bytes] of changes) {
+    if (isMetadataPath(path)) remoteFiles.set(path, bytes);
+  }
+  for (const path of deletions) remoteFiles.delete(path);
+  const entryDigests = await catalogDigests(remoteFiles, cachedFiles, prior?.entryDigests, pushedCount && writeIndex);
   if (pushedCount) {
     report('Saving changes…');
     const pushPayload = new Map(changes);
-    for (const [path, bytes] of changes) {
-      if (isMetadataPath(path)) remoteFiles.set(path, bytes);
-    }
-    for (const path of deletions) remoteFiles.delete(path);
     if (writeIndex) {
-      const hashes = {};
-      for (const [path, bytes] of remoteFiles) {
-        if (/^entries\/[0-9a-f-]{36}\.md$/.test(path)) hashes[path] = await sha256Hex(bytes);
-      }
-      pushPayload.set(INDEX_PATH, buildCatalogIndex(merged.library, hashes));
+      pushPayload.set(INDEX_PATH, buildCatalogIndex(merged.library, entryDigests));
     }
     const pushed = await adapter.pushChanges({changes: pushPayload, deletions, expectedCursor: cursor});
     if (pushed?.cursor !== undefined) cursor = pushed.cursor;
@@ -231,14 +238,19 @@ async function syncOnce({
     destination,
     cursor,
     hashes: merged.hashes,
+    entryDigests,
     files: persistedFiles,
     uploadedSources,
     timestamp,
   };
 
+  let pending = false;
   await store.exclusive(async () => {
     await view.refresh();
-    if (load(view).revision !== local.revision) {
+    pending = load(view).revision !== local.revision;
+    // A completed upload is still a valid base for the next local edit.
+    // Never install downloaded rows over changes that arrived in flight.
+    if (pending && remoteChanged) {
       throw new Error('The library changed during sync. Your edits are saved. Sync again to include them.');
     }
     const extraState = [[stateKey, nextState]];
@@ -247,6 +259,7 @@ async function syncOnce({
       // GitHub has its own checkpoint. A folder/Drive sync cannot clear it.
       extraState.push(['syncDirty', true]);
     }
+    nextState.localRevision = remoteChanged ? merged.library.revision : local.revision;
     if (blobsToStore.size) {
       const current = (await store.readValue('state', 'assets')) || {};
       view.stageArchive({
@@ -265,6 +278,7 @@ async function syncOnce({
 
   return {
     changed: pushedCount,
+    pending,
     remoteChanged,
     items: merged.library.items.length,
     timestamp,
@@ -424,7 +438,7 @@ function mountFolderSync({panel, doc, win, store}) {
     conflictsEl?.replaceChildren();
   }
 
-  async function perform(manual = false, restoreKey = null) {
+  async function perform(manual = false, restoreKey = null, fromEdit = false) {
     if (busy || (!handle && !nativeConfig) || (!manual && paused)) return;
     busy = true;
     render();
@@ -439,6 +453,7 @@ function mountFolderSync({panel, doc, win, store}) {
       if (manual) signal('syncing');
       const result = await runAdapterSync({
         adapter,
+        fromEdit,
         providerKey: nativeConfig ? 'icloud-drive' : 'folder',
         store,
         report,
@@ -465,7 +480,12 @@ function mountFolderSync({panel, doc, win, store}) {
       paused = false;
       resolutions = Object.create(null);
       lastTimestamp = result.timestamp;
-      if (manual && autoBox?.checked) scheduler.resume();
+      if (manual && autoBox?.checked) scheduler.resume(result.pending ? 1200 : pollMs, {resetBackoff: true});
+      if (result.pending) {
+        report('New edits saved on this device');
+        signal(autoBox?.checked ? 'pending' : 'paused');
+        return {pending: true};
+      }
       report(`Synced ${result.items} items · ${showTime(result.timestamp)}`);
       signal('synced');
     } catch (error) {
@@ -487,10 +507,11 @@ function mountFolderSync({panel, doc, win, store}) {
     }
   }
 
+  const pollMs = 15000;
   const scheduler = autoSync({
-    work: () => perform(false),
+    work: ({fromEdit}) => perform(false, null, fromEdit),
     available: () => Boolean((handle || nativeConfig) && !paused && !needsPermission && autoBox?.checked && !doc.hidden),
-    intervalMs: 15000,
+    intervalMs: pollMs,
   });
 
   chooseBtn?.addEventListener('click', async () => {
@@ -555,10 +576,11 @@ function mountFolderSync({panel, doc, win, store}) {
     render();
   });
 
-  win.addEventListener('inntake-local-edit', () => {
+  win.addEventListener('inntake-draft-input', scheduler.typing);
+  win.addEventListener('inntake-local-edit', event => {
     if (!(handle || nativeConfig) || paused || needsPermission || conflictsEl?.childElementCount) return;
     signal(autoBox?.checked ? 'pending' : 'paused');
-    if (autoBox?.checked) scheduler.schedule(1500);
+    if (autoBox?.checked) scheduler.edited(event);
   });
 
   async function restore() {
@@ -718,7 +740,7 @@ function mountGoogleDriveSync({panel, doc, win, store}) {
     });
   }
 
-  async function perform(manual = false) {
+  async function perform(manual = false, fromEdit = false) {
     if (busy || signingIn) return;
     if (win.navigator?.onLine === false) {
       if (accessToken) signal('offline');
@@ -747,6 +769,7 @@ function mountGoogleDriveSync({panel, doc, win, store}) {
       if (manual) signal('syncing');
       const result = await runAdapterSync({
         adapter: ensureAdapter(),
+        fromEdit,
         providerKey: 'google-drive',
         store,
         report,
@@ -773,7 +796,12 @@ function mountGoogleDriveSync({panel, doc, win, store}) {
         await store.writeValues('state', [['gdriveOptions', {automatic: autoBox?.checked !== false, folderName}]]);
         if (tokenInput) tokenInput.value = '';
       }
-      if (manual && autoBox?.checked) scheduler.resume();
+      if (manual && autoBox?.checked) scheduler.resume(result.pending ? 1200 : pollMs, {resetBackoff: true});
+      if (result.pending) {
+        report('New edits saved on this device');
+        signal(autoBox?.checked ? 'pending' : 'paused');
+        return {pending: true};
+      }
       report(`Synced ${result.items} items · ${showTime(result.timestamp)}`);
       signal('synced');
     } catch (error) {
@@ -796,10 +824,11 @@ function mountGoogleDriveSync({panel, doc, win, store}) {
     }
   }
 
+  const pollMs = 20000;
   const scheduler = autoSync({
-    work: () => perform(false),
+    work: ({fromEdit}) => perform(false, fromEdit),
     available: () => Boolean(accessToken && autoBox?.checked && win.navigator?.onLine !== false && !doc.hidden),
-    intervalMs: 20000,
+    intervalMs: pollMs,
   });
 
   connectBtn?.addEventListener('click', async () => {
@@ -847,10 +876,11 @@ function mountGoogleDriveSync({panel, doc, win, store}) {
     else scheduler.stop();
   });
 
-  win.addEventListener('inntake-local-edit', () => {
+  win.addEventListener('inntake-draft-input', scheduler.typing);
+  win.addEventListener('inntake-local-edit', event => {
     if (!accessToken || conflictsEl?.childElementCount) return;
     signal(autoBox?.checked ? 'pending' : 'paused');
-    if (autoBox?.checked) scheduler.schedule(1500);
+    if (autoBox?.checked) scheduler.edited(event);
   });
 
   async function restore() {
